@@ -73,8 +73,35 @@ function normalizeIncomingUrl(rawUrl: string): { pathname: string; search: strin
   return { pathname, search, normalized: `${pathname}${search}` };
 }
 
+function decodeQueryKey(segment: string): string {
+  const eqIdx = segment.indexOf("=");
+  const rawKey = eqIdx >= 0 ? segment.slice(0, eqIdx) : segment;
+  try {
+    return decodeURIComponent(rawKey.replace(/\+/g, " "));
+  } catch {
+    return rawKey;
+  }
+}
+
+function mergeUpstreamSearch(baseSearch: string, requestSearch: string): string {
+  const rawBase = baseSearch.startsWith("?") ? baseSearch.slice(1) : baseSearch;
+  const rawReq = requestSearch.startsWith("?") ? requestSearch.slice(1) : requestSearch;
+  if (!rawBase) return requestSearch;
+  if (!rawReq) return baseSearch;
+
+  const baseSegments = rawBase.split("&").filter(Boolean);
+  const reqSegments = rawReq.split("&").filter(Boolean);
+  if (baseSegments.length === 0) return requestSearch;
+  if (reqSegments.length === 0) return baseSearch;
+
+  const reqKeys = new Set(reqSegments.map(decodeQueryKey));
+  const keptBase = baseSegments.filter((seg) => !reqKeys.has(decodeQueryKey(seg)));
+  return `?${[...keptBase, ...reqSegments].join("&")}`;
+}
+
 function buildUpstreamUrl(upstreamBase: string, pathname: string, search: string, isClientBase = false): URL {
   const base = new URL(upstreamBase);
+  const baseSearch = base.search;
   const basePath = base.pathname.replace(/\/+$/, "");
   let reqPath = pathname;
 
@@ -87,8 +114,125 @@ function buildUpstreamUrl(upstreamBase: string, pathname: string, search: string
 
   const joinedPath = `${basePath}${reqPath.startsWith("/") ? reqPath : `/${reqPath}`}`.replace(/\/{2,}/g, "/");
   base.pathname = joinedPath;
-  base.search = search;
+  base.search = mergeUpstreamSearch(baseSearch, search);
   return base;
+}
+
+function unwrapIpv4MappedHost(host: string): string {
+  if (!host.startsWith("::ffff:")) return host;
+  const v4Part = host.slice(7);
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(v4Part)) {
+    return v4Part;
+  }
+  const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(v4Part);
+  if (!hexMatch) return host;
+  const hi = Number.parseInt(hexMatch[1], 16);
+  const lo = Number.parseInt(hexMatch[2], 16);
+  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+}
+
+function normalizeHostLiteral(rawHost: string): string {
+  const trimmed = rawHost.trim();
+  const unbracketed =
+    trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.slice(1, -1) : trimmed;
+  const lowered = unbracketed.toLowerCase();
+  const withoutTrailingDot = lowered.endsWith(".") ? lowered.slice(0, -1) : lowered;
+  return unwrapIpv4MappedHost(withoutTrailingDot);
+}
+
+function isIpv4Loopback(host: string): boolean {
+  if (!/^127(?:\.\d{1,3}){3}$/.test(host)) return false;
+  return host.split(".").every((octet) => Number(octet) <= 255);
+}
+
+function isWildcardOrLoopbackHost(host: string): boolean {
+  return (
+    host === "localhost" ||
+    host === "0.0.0.0" ||
+    host === "::" ||
+    host === "::1" ||
+    isIpv4Loopback(host)
+  );
+}
+
+function canReachListenerHost(targetHost: string, listenerHost: string): boolean {
+  if (targetHost === listenerHost) return true;
+  if (targetHost === "localhost") return isWildcardOrLoopbackHost(listenerHost);
+  if (listenerHost === "localhost") return targetHost === "::1" || isIpv4Loopback(targetHost);
+  if (listenerHost === "0.0.0.0") return targetHost === "0.0.0.0" || isIpv4Loopback(targetHost);
+  if (listenerHost === "::") return isWildcardOrLoopbackHost(targetHost);
+  return false;
+}
+
+function hostsCanShareListener(targetHost: string, listenerHosts: readonly string[]): boolean {
+  const th = normalizeHostLiteral(targetHost);
+  if (!th) return false;
+  return listenerHosts.some((rawLh) => {
+    const lh = normalizeHostLiteral(rawLh);
+    return Boolean(lh) && canReachListenerHost(th, lh);
+  });
+}
+
+function isSelfTargetUrl(url: string, listenerHosts: readonly string[], listenerPort: number): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  const defaultPort = parsed.protocol === "https:" ? 443 : 80;
+  const targetPort = parsed.port ? Number(parsed.port) : defaultPort;
+  return targetPort === listenerPort && hostsCanShareListener(parsed.hostname, listenerHosts);
+}
+
+function assertNoSelfTargetUpstream(
+  upstreams: ReadonlyArray<{ label: string; url: string | undefined }>,
+  listenerHosts: readonly string[],
+  listenerPort: number
+): void {
+  if (listenerPort <= 0) return;
+  for (const { label, url } of upstreams) {
+    if (url && isSelfTargetUrl(url, listenerHosts, listenerPort)) {
+      throw new Error(
+        `Refusing self-target ${label} upstream "${url}": matches local kvdiff listener (${listenerHosts[0]}:${listenerPort})`
+      );
+    }
+  }
+}
+
+async function listenAndVerifyProxyServer(
+  server: http.Server,
+  host: string,
+  port: number,
+  upstreams: ReadonlyArray<{ label: string; url: string | undefined }>
+): Promise<number> {
+  if (port > 0) {
+    assertNoSelfTargetUpstream(upstreams, [host], port);
+  }
+
+  await new Promise<void>((resolveListen, reject) => {
+    server.once("error", reject);
+    server.listen(port, host, () => {
+      server.off("error", reject);
+      resolveListen();
+    });
+  });
+
+  const addr = server.address();
+  if (!addr || typeof addr === "string") {
+    throw new Error("Failed to resolve listening port");
+  }
+
+  try {
+    assertNoSelfTargetUpstream(upstreams, [host, addr.address], addr.port);
+  } catch (err) {
+    server.closeIdleConnections?.();
+    await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    throw err;
+  }
+
+  return addr.port;
 }
 
 function decompressIfNeeded(buf: Buffer, encodingHeader: string | string[] | undefined): Buffer {
@@ -164,6 +308,20 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
   close: () => Promise<void>;
 }> {
   const host = opts.host ?? "127.0.0.1";
+  const configuredOptions: ProxyServerOptions = {
+    ...opts,
+    upstreamAnthropic: opts.upstreamAnthropic,
+    upstreamOpenAi: opts.upstreamOpenAi,
+    upstreamOpenAiIsClientBase: opts.upstreamOpenAiIsClientBase,
+    upstreamGemini: opts.upstreamGemini,
+    upstreamLocal: opts.upstreamLocal,
+  };
+  const configuredUpstreams = [
+    { label: "anthropic", url: configuredOptions.upstreamAnthropic },
+    { label: "openai", url: configuredOptions.upstreamOpenAi },
+    { label: "gemini", url: configuredOptions.upstreamGemini },
+    { label: "local-openai", url: configuredOptions.upstreamLocal },
+  ];
   const resolvedUiDir = resolve(opts.uiDir ?? resolveDefaultUiDir());
   const uiDirPrefix = resolvedUiDir.endsWith(sep) ? resolvedUiDir : `${resolvedUiDir}${sep}`;
   const sseClients = new Set<http.ServerResponse>();
@@ -273,13 +431,13 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
       const startedAt = Date.now();
       const rawReqBuf = await readStreamToBuffer(req);
       const inspectReqBuf = decompressIfNeeded(rawReqBuf, req.headers["content-encoding"]);
-      const provider = detectProvider(normalized, req.headers, Boolean(opts.upstreamLocal));
-      const upstreamBase = resolveUpstreamBase(provider, opts);
+      const provider = detectProvider(normalized, req.headers, Boolean(configuredOptions.upstreamLocal));
+      const upstreamBase = resolveUpstreamBase(provider, configuredOptions);
       const upstreamUrl = buildUpstreamUrl(
         upstreamBase,
         pathname,
         search,
-        provider === "openai" && Boolean(opts.upstreamOpenAiIsClientBase)
+        provider === "openai" && Boolean(configuredOptions.upstreamOpenAiIsClientBase)
       );
 
       let forwardReqBuf = rawReqBuf;
@@ -473,20 +631,12 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
     }
   });
 
-  await new Promise<void>((resolveListen, reject) => {
-    server.once("error", reject);
-    server.listen(opts.port, host, () => resolveListen());
-  });
-
-  const addr = server.address();
-  if (!addr || typeof addr === "string") {
-    throw new Error("Failed to resolve listening port");
-  }
+  const boundPort = await listenAndVerifyProxyServer(server, host, opts.port, configuredUpstreams);
 
   return {
     server,
-    port: addr.port,
-    url: `http://${host}:${addr.port}`,
+    port: boundPort,
+    url: `http://${host}:${boundPort}`,
     close: async () => {
       for (const client of sseClients) {
         client.end();

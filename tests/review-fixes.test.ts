@@ -189,6 +189,219 @@ describe("Review Fix Regression Suite", () => {
     expect(seenPath).toBe("/api/v1/responses");
   });
 
+  it("preserves inherited OpenAI base query parameters, caller query overrides, raw body, headers, and streaming SSE", async () => {
+    const seenRequests: Array<{ path: string; headers: http.IncomingHttpHeaders; body: Buffer }> = [];
+    const firstFrame = `event: response.created\ndata: {"type":"response.created"}\n\n`;
+    const finalFrame =
+      `event: response.completed\n` +
+      `data: {"type":"response.completed","response":{"usage":{"input_tokens":96,"input_tokens_details":{"cached_tokens":48},"output_tokens":5}}}\n\n`;
+
+    let releaseStream: (() => void) | null = null;
+    const upstream = await startMockUpstream((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c) => chunks.push(Buffer.from(c)));
+      req.on("end", () => {
+        seenRequests.push({
+          path: req.url ?? "",
+          headers: req.headers,
+          body: Buffer.concat(chunks),
+        });
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(firstFrame);
+        if ((req.url ?? "").includes("synthetic=")) {
+          releaseStream = () => res.end(finalFrame);
+        } else {
+          res.end(finalFrame);
+        }
+      });
+    });
+    cleanups.push(() => closeServer(upstream.server));
+
+    const inheritedUrl = `${upstream.url}/codex?relay_route=synthetic-only&tag=a&tag=b&api-version=2024-10-01`;
+    const parentEnv = { OPENAI_BASE_URL: inheritedUrl };
+    const args = parseArgs(["--", "codex"], parentEnv);
+
+    const store = new KvStore(":memory:");
+    cleanups.push(async () => store.close());
+    const proxy = await createProxyServer({
+      store,
+      port: 0,
+      heal: false,
+      defaultSessionId: "s-inherited-query",
+      upstreamOpenAi: args.upstreamOpenAi,
+      upstreamOpenAiIsClientBase: args.upstreamOpenAiIsClientBase,
+    });
+    cleanups.push(() => proxy.close());
+
+    const childEnv = buildProxyEnv(proxy.url, "s-inherited-query", parentEnv);
+    const rawBody = Buffer.from('{"model":"kvdiff-synthetic-route",  "stream":true, "input":"query-check"}');
+
+    // 1. Base query survives when caller sends no query string
+    const baseOnlyRes = await fetch(`${childEnv.OPENAI_BASE_URL}/responses`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer kvdiff-synthetic-route-only",
+        "openai-beta": "responses=v1",
+      },
+      body: rawBody,
+    });
+    expect(baseOnlyRes.status).toBe(200);
+    expect(await baseOnlyRes.text()).toBe(firstFrame + finalFrame);
+    expect(seenRequests[0].path).toBe("/codex/responses?relay_route=synthetic-only&tag=a&tag=b&api-version=2024-10-01");
+
+    // 2. Caller query merges with base query, overrides colliding key without duplication,
+    // preserves raw %2F encoding, and flushes the first SSE frame before upstream closes
+    const mergedRes = await fetch(
+      `${childEnv.OPENAI_BASE_URL}/responses?api-version=2025-03-01&synthetic=encoded%2Fpath`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer kvdiff-synthetic-route-only",
+          "openai-beta": "responses=v1",
+        },
+        body: rawBody,
+      }
+    );
+    expect(mergedRes.status).toBe(200);
+    const reader = mergedRes.body!.getReader();
+    const decoder = new TextDecoder();
+    let streamed = "";
+    while (!streamed.includes("\n\n")) {
+      const chunk = await reader.read();
+      expect(chunk.done).toBe(false);
+      streamed += decoder.decode(chunk.value, { stream: true });
+    }
+    expect(streamed).toBe(firstFrame);
+    expect(releaseStream).not.toBeNull();
+    releaseStream!();
+
+    for (;;) {
+      const rest = await reader.read();
+      if (rest.done) break;
+      streamed += decoder.decode(rest.value, { stream: true });
+    }
+    streamed += decoder.decode();
+    expect(streamed).toBe(firstFrame + finalFrame);
+
+    expect(seenRequests[1].path).toBe(
+      "/codex/responses?relay_route=synthetic-only&tag=a&tag=b&api-version=2025-03-01&synthetic=encoded%2Fpath"
+    );
+    expect(seenRequests[1].body.equals(rawBody)).toBe(true);
+    expect(seenRequests[1].headers.authorization).toBe("Bearer kvdiff-synthetic-route-only");
+    expect(seenRequests[1].headers["openai-beta"]).toBe("responses=v1");
+
+    // 3. Explicit --upstream-openai takes precedence and never leaks inherited query parameters
+    const explicitArgs = parseArgs(
+      ["--upstream-openai", `${upstream.url}/explicit?flag_route=1`, "--", "codex"],
+      parentEnv
+    );
+    const explicitProxy = await createProxyServer({
+      store,
+      port: 0,
+      heal: false,
+      defaultSessionId: "s-explicit-query",
+      upstreamOpenAi: explicitArgs.upstreamOpenAi,
+      upstreamOpenAiIsClientBase: explicitArgs.upstreamOpenAiIsClientBase,
+    });
+    cleanups.push(() => explicitProxy.close());
+
+    const explicitChildEnv = buildProxyEnv(explicitProxy.url, "s-explicit-query", parentEnv);
+    const explicitRes = await fetch(`${explicitChildEnv.OPENAI_BASE_URL}/responses?caller=1`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: rawBody,
+    });
+    expect(explicitRes.status).toBe(200);
+    await explicitRes.text();
+    expect(seenRequests[2].path).toBe("/explicit/v1/responses?flag_route=1&caller=1");
+  });
+
+  it("rejects self-target inherited upstreams matching the local listener while permitting distinct ports and explicit overrides", async () => {
+    const upstream = await startMockUpstream((req, res) => {
+      req.resume();
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end('{"usage":{"input_tokens":10,"output_tokens":2}}');
+    });
+    cleanups.push(() => closeServer(upstream.server));
+
+    const probe = await startMockUpstream((_req, res) => res.end());
+    const fixedPort = Number(new URL(probe.url).port);
+    await closeServer(probe.server);
+
+    const store = new KvStore(":memory:");
+    cleanups.push(async () => store.close());
+
+    const selfOpenAiIp = parseArgs(["--port", String(fixedPort), "--", "codex"], {
+      OPENAI_BASE_URL: `http://127.0.0.1:${fixedPort}/v1`,
+    });
+    await expect(
+      createProxyServer({
+        store,
+        port: selfOpenAiIp.port,
+        host: selfOpenAiIp.host,
+        heal: false,
+        defaultSessionId: "s-loop-ip",
+        upstreamOpenAi: selfOpenAiIp.upstreamOpenAi,
+        upstreamOpenAiIsClientBase: selfOpenAiIp.upstreamOpenAiIsClientBase,
+      })
+    ).rejects.toThrow(/self-target openai upstream/i);
+
+    const selfOpenAiLocalhost = parseArgs(["--port", String(fixedPort), "--", "codex"], {
+      OPENAI_BASE_URL: `http://localhost:${fixedPort}/codex?relay_route=synthetic-only`,
+    });
+    await expect(
+      createProxyServer({
+        store,
+        port: selfOpenAiLocalhost.port,
+        host: selfOpenAiLocalhost.host,
+        heal: false,
+        defaultSessionId: "s-loop-localhost",
+        upstreamOpenAi: selfOpenAiLocalhost.upstreamOpenAi,
+        upstreamOpenAiIsClientBase: selfOpenAiLocalhost.upstreamOpenAiIsClientBase,
+      })
+    ).rejects.toThrow(/self-target openai upstream/i);
+
+    const selfAnthropic = parseArgs(["--port", String(fixedPort), "--", "claude"], {
+      ANTHROPIC_BASE_URL: `http://127.0.0.1:${fixedPort}`,
+    });
+    await expect(
+      createProxyServer({
+        store,
+        port: selfAnthropic.port,
+        host: selfAnthropic.host,
+        heal: false,
+        defaultSessionId: "s-loop-anthropic",
+        upstreamAnthropic: selfAnthropic.upstreamAnthropic,
+      })
+    ).rejects.toThrow(/self-target anthropic upstream/i);
+
+    // Explicit flag overriding a self-targeting env var succeeds and routes to the explicit relay
+    const overridden = parseArgs(
+      ["--port", String(fixedPort), "--upstream-openai", `${upstream.url}/v1`, "--", "codex"],
+      { OPENAI_BASE_URL: `http://127.0.0.1:${fixedPort}/v1` }
+    );
+    const proxy = await createProxyServer({
+      store,
+      port: overridden.port,
+      host: overridden.host,
+      heal: false,
+      defaultSessionId: "s-loop-overridden",
+      upstreamOpenAi: overridden.upstreamOpenAi,
+      upstreamOpenAiIsClientBase: overridden.upstreamOpenAiIsClientBase,
+    });
+    cleanups.push(() => proxy.close());
+
+    const res = await fetch(`${proxy.url}/v1/responses`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: '{"model":"kvdiff-synthetic-route","input":"ok"}',
+    });
+    expect(res.status).toBe(200);
+    await res.text();
+  });
+
   it("Fix #2: decompresses gzip SSE streams in tee parser without losing token usage", async () => {
     const sseText =
       `event: message_start\n` +

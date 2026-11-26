@@ -41,6 +41,12 @@ describe("launcher & terminal HUD", () => {
       expected: "https://explicit.example/v1",
     },
     {
+      name: "retains query parameters on inherited OPENAI_BASE_URL and OPENAI_API_BASE",
+      flags: [],
+      env: { OPENAI_BASE_URL: "", OPENAI_API_BASE: "https://alias.example/codex?relay_route=synthetic-only" },
+      expected: "https://alias.example/codex?relay_route=synthetic-only",
+    },
+    {
       name: "retains the OpenAI default when no destination is inherited",
       flags: [],
       env: {},

@@ -154,83 +154,85 @@ async function main(): Promise<void> {
   }
 
   const store = new KvStore(args.dbPath);
+  try {
+    if (args.mode === "serve" || args.mode === "ui") {
+      const sessionId = `serve-${randomUUID().slice(0, 8)}`;
+      const proxy = await createProxyServer({
+        store,
+        port: args.port,
+        host: args.host,
+        heal: args.heal,
+        defaultSessionId: sessionId,
+        upstreamAnthropic: args.upstreamAnthropic,
+        upstreamOpenAi: args.upstreamOpenAi,
+        upstreamGemini: args.upstreamGemini,
+        upstreamLocal: args.upstreamLocal,
+        onTurnRecorded: (turn) => {
+          const hitPct = Math.round(turn.diagnosis.cacheHitRate * 100);
+          const tag = turn.diagnosis.kind !== "NONE" && turn.diagnosis.kind !== "FIRST_TURN" ? ` ⚠ ${turn.diagnosis.kind}` : "";
+          process.stderr.write(
+            `[kvdiff] Turn #${turn.turnIndex} (${turn.provider}/${turn.model}) | Hit ${hitPct}% | $${turn.costUsd.toFixed(4)}${tag}\n`
+          );
+        },
+      });
+      console.log(`[kvdiff] Listening on ${proxy.url} (${args.heal ? "HEAL ON" : "strict passthrough"})`);
+      console.log(`[kvdiff] Waterfall UI: ${proxy.url}`);
+      if (args.mode === "serve") {
+        console.log(`[kvdiff] Point clients via ANTHROPIC_BASE_URL=${proxy.url} | OPENAI_BASE_URL=${proxy.url}/v1 | GOOGLE_GEMINI_BASE_URL=${proxy.url}`);
+      }
+      await new Promise<void>((resolve) => {
+        process.once("SIGINT", resolve);
+        process.once("SIGTERM", resolve);
+      });
+      await proxy.close();
+      return;
+    }
 
-  if (args.mode === "serve" || args.mode === "ui") {
-    const sessionId = `serve-${randomUUID().slice(0, 8)}`;
+    // Wrap mode: kvdiff -- <cmd...>
+    const sessionId = `run-${randomUUID().slice(0, 8)}`;
+    const cmdLabel = args.wrappedCommand.join(" ");
+
     const proxy = await createProxyServer({
       store,
-      port: args.port,
+      port: args.portProvided ? args.port : 0,
       host: args.host,
       heal: args.heal,
       defaultSessionId: sessionId,
       upstreamAnthropic: args.upstreamAnthropic,
       upstreamOpenAi: args.upstreamOpenAi,
+      upstreamOpenAiIsClientBase: args.upstreamOpenAiIsClientBase,
       upstreamGemini: args.upstreamGemini,
       upstreamLocal: args.upstreamLocal,
-      onTurnRecorded: (turn) => {
-        const hitPct = Math.round(turn.diagnosis.cacheHitRate * 100);
-        const tag = turn.diagnosis.kind !== "NONE" && turn.diagnosis.kind !== "FIRST_TURN" ? ` ⚠ ${turn.diagnosis.kind}` : "";
-        process.stderr.write(
-          `[kvdiff] Turn #${turn.turnIndex} (${turn.provider}/${turn.model}) | Hit ${hitPct}% | $${turn.costUsd.toFixed(4)}${tag}\n`
-        );
-      },
     });
-    console.log(`[kvdiff] Listening on ${proxy.url} (${args.heal ? "HEAL ON" : "strict passthrough"})`);
-    console.log(`[kvdiff] Waterfall UI: ${proxy.url}`);
-    if (args.mode === "serve") {
-      console.log(`[kvdiff] Point clients via ANTHROPIC_BASE_URL=${proxy.url} | OPENAI_BASE_URL=${proxy.url}/v1 | GOOGLE_GEMINI_BASE_URL=${proxy.url}`);
+
+    store.createSession({
+      id: sessionId,
+      label: cmdLabel,
+      command: cmdLabel,
+      healed: args.heal,
+    });
+
+    process.stderr.write(
+      `[kvdiff] Wrapping \`${cmdLabel}\` via ${proxy.url} (${args.heal ? "HEAL ON" : "passthrough"})\n`
+    );
+
+    let exitCode = 0;
+    try {
+      exitCode = await runWrappedCommand({
+        command: args.wrappedCommand,
+        proxyUrl: proxy.url,
+        sessionId,
+      });
+    } finally {
+      const turns = store.getSessionTurns(sessionId);
+      process.stderr.write(`${formatExitSummary(turns, `kvdiff ui --db "${args.dbPath}"`)}\n`);
+      await proxy.close();
     }
-    await new Promise<void>((resolve) => {
-      process.once("SIGINT", resolve);
-      process.once("SIGTERM", resolve);
-    });
-    await proxy.close();
-    store.close();
-    return;
-  }
 
-  // Wrap mode: kvdiff -- <cmd...>
-  const sessionId = `run-${randomUUID().slice(0, 8)}`;
-  const cmdLabel = args.wrappedCommand.join(" ");
-  store.createSession({
-    id: sessionId,
-    label: cmdLabel,
-    command: cmdLabel,
-    healed: args.heal,
-  });
-
-  const proxy = await createProxyServer({
-    store,
-    port: args.portProvided ? args.port : 0,
-    host: args.host,
-    heal: args.heal,
-    defaultSessionId: sessionId,
-    upstreamAnthropic: args.upstreamAnthropic,
-    upstreamOpenAi: args.upstreamOpenAi,
-    upstreamOpenAiIsClientBase: args.upstreamOpenAiIsClientBase,
-    upstreamGemini: args.upstreamGemini,
-    upstreamLocal: args.upstreamLocal,
-  });
-
-  process.stderr.write(
-    `[kvdiff] Wrapping \`${cmdLabel}\` via ${proxy.url} (${args.heal ? "HEAL ON" : "passthrough"})\n`
-  );
-
-  let exitCode = 0;
-  try {
-    exitCode = await runWrappedCommand({
-      command: args.wrappedCommand,
-      proxyUrl: proxy.url,
-      sessionId,
-    });
+    process.exitCode = exitCode;
   } finally {
-    const turns = store.getSessionTurns(sessionId);
-    process.stderr.write(`${formatExitSummary(turns, `kvdiff ui --db "${args.dbPath}"`)}\n`);
-    await proxy.close();
     store.close();
   }
-
-  process.exitCode = exitCode;
 }
 
 function isDirectEntry(): boolean {
