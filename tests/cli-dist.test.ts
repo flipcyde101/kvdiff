@@ -5,6 +5,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 describe("built dist/cli.js smoke check", () => {
   const tempDirs: string[] = [];
@@ -158,5 +159,94 @@ describe("built dist/cli.js smoke check", () => {
     expect(stderr).toMatch(/self-target openai upstream/i);
     expect(stdout).not.toContain("CHILD_EXECUTED");
     expect(existsSync(sentinelPath)).toBe(false);
+  });
+
+  it.each(["http://0.0.0.0:4318/v1", "http://[::]:4318/v1"])(
+    "fails fast without spawning the wrapped command when a wildcard target (%s) can reach the loopback listener",
+    async (wildcardUrl) => {
+      const cliPath = resolve(process.cwd(), "dist", "cli.js");
+      const workDir = mkdtempSync(join(tmpdir(), "kvdiff-cli-wildcard-loop-"));
+      tempDirs.push(workDir);
+      const sentinelPath = join(workDir, "child-ran.txt");
+
+      const childScript = `process.stdout.write("CHILD_EXECUTED\\n"); import("node:fs").then((fs) => fs.writeFileSync(${JSON.stringify(sentinelPath)}, "ran"));`;
+      const cp = spawn(
+        process.execPath,
+        [cliPath, "--port", "4318", "--db", join(workDir, "loop.db"), "--", process.execPath, "-e", childScript],
+        {
+          stdio: ["ignore", "pipe", "pipe"],
+          env: {
+            ...process.env,
+            OPENAI_BASE_URL: wildcardUrl,
+          },
+        }
+      );
+
+      let stdout = "";
+      let stderr = "";
+      cp.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+        stdout += chunk;
+      });
+      cp.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+        stderr += chunk;
+      });
+      const [code] = (await once(cp, "close")) as [number | null, NodeJS.Signals | null];
+      expect(code).toBe(1);
+      expect(stderr).toMatch(/self-target openai upstream/i);
+      expect(stdout).not.toContain("CHILD_EXECUTED");
+      expect(existsSync(sentinelPath)).toBe(false);
+    }
+  );
+
+  it("closes the proxy listener and exits promptly when store.createSession fails in wrap mode", async () => {
+    const cliPath = resolve(process.cwd(), "dist", "cli.js");
+    const workDir = mkdtempSync(join(tmpdir(), "kvdiff-cli-session-fail-"));
+    tempDirs.push(workDir);
+    const dbPath = join(workDir, "failing.db");
+
+    const seedDb = new DatabaseSync(dbPath);
+    seedDb.exec(`
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        command TEXT,
+        healed INTEGER NOT NULL DEFAULT 0,
+        created_at_ms INTEGER NOT NULL
+      );
+      CREATE TRIGGER reject_session_insert
+      BEFORE INSERT ON sessions
+      BEGIN
+        SELECT RAISE(ROLLBACK, 'synthetic_session_insert_failure');
+      END;
+    `);
+    seedDb.close();
+
+    const probe = http.createServer((_req, res) => res.end());
+    probe.listen(0, "127.0.0.1");
+    await once(probe, "listening");
+    const addr = probe.address();
+    if (!addr || typeof addr === "string") throw new Error("Failed to resolve probe port");
+    const fixedPort = addr.port;
+    await new Promise<void>((done) => probe.close(() => done()));
+
+    const cp = spawn(
+      process.execPath,
+      [cliPath, "--port", String(fixedPort), "--db", dbPath, "--", process.execPath, "-e", "process.exit(0)"],
+      { stdio: ["ignore", "pipe", "pipe"], timeout: 8000 }
+    );
+
+    let stderr = "";
+    cp.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+    const [code, signal] = (await once(cp, "close")) as [number | null, NodeJS.Signals | null];
+    expect(signal).toBeNull();
+    expect(code).toBe(1);
+    expect(stderr).toContain("synthetic_session_insert_failure");
+
+    const rebind = http.createServer((_req, res) => res.end());
+    rebind.listen(fixedPort, "127.0.0.1");
+    await once(rebind, "listening");
+    await new Promise<void>((done) => rebind.close(() => done()));
   });
 });

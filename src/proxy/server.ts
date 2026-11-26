@@ -133,11 +133,28 @@ function unwrapIpv4MappedHost(host: string): string {
 
 function normalizeHostLiteral(rawHost: string): string {
   const trimmed = rawHost.trim();
+  if (!trimmed) return "";
   const unbracketed =
     trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.slice(1, -1) : trimmed;
   const lowered = unbracketed.toLowerCase();
   const withoutTrailingDot = lowered.endsWith(".") ? lowered.slice(0, -1) : lowered;
-  return unwrapIpv4MappedHost(withoutTrailingDot);
+  const withoutZone = withoutTrailingDot.includes(":")
+    ? withoutTrailingDot.split("%")[0]
+    : withoutTrailingDot;
+  if (!withoutZone) return "";
+  let canonical = withoutZone;
+  try {
+    const parsedHost = new URL(
+      withoutZone.includes(":") ? `http://[${withoutZone}]` : `http://${withoutZone}`
+    ).hostname;
+    canonical =
+      parsedHost.startsWith("[") && parsedHost.endsWith("]")
+        ? parsedHost.slice(1, -1)
+        : parsedHost;
+  } catch {
+    // Keep normalized literal if not a URL-parseable host
+  }
+  return unwrapIpv4MappedHost(canonical);
 }
 
 function isIpv4Loopback(host: string): boolean {
@@ -157,9 +174,11 @@ function isWildcardOrLoopbackHost(host: string): boolean {
 
 function canReachListenerHost(targetHost: string, listenerHost: string): boolean {
   if (targetHost === listenerHost) return true;
-  if (targetHost === "localhost") return isWildcardOrLoopbackHost(listenerHost);
+  if (targetHost === "localhost" || targetHost === "0.0.0.0" || targetHost === "::") {
+    return isWildcardOrLoopbackHost(listenerHost);
+  }
   if (listenerHost === "localhost") return targetHost === "::1" || isIpv4Loopback(targetHost);
-  if (listenerHost === "0.0.0.0") return targetHost === "0.0.0.0" || isIpv4Loopback(targetHost);
+  if (listenerHost === "0.0.0.0") return isIpv4Loopback(targetHost);
   if (listenerHost === "::") return isWildcardOrLoopbackHost(targetHost);
   return false;
 }
@@ -221,6 +240,8 @@ async function listenAndVerifyProxyServer(
 
   const addr = server.address();
   if (!addr || typeof addr === "string") {
+    server.closeIdleConnections?.();
+    await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
     throw new Error("Failed to resolve listening port");
   }
 

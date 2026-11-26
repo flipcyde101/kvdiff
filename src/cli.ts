@@ -124,8 +124,11 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env):
   return parsed;
 }
 
-async function main(): Promise<void> {
-  const args = parseArgs(process.argv.slice(2));
+export async function main(
+  argv: string[] = process.argv.slice(2),
+  env: NodeJS.ProcessEnv = process.env
+): Promise<void> {
+  const args = parseArgs(argv, env);
   if (args.mode === "help") {
     printHelp();
     return;
@@ -205,31 +208,56 @@ async function main(): Promise<void> {
       upstreamLocal: args.upstreamLocal,
     });
 
-    store.createSession({
-      id: sessionId,
-      label: cmdLabel,
-      command: cmdLabel,
-      healed: args.heal,
-    });
-
-    process.stderr.write(
-      `[kvdiff] Wrapping \`${cmdLabel}\` via ${proxy.url} (${args.heal ? "HEAL ON" : "passthrough"})\n`
-    );
-
-    let exitCode = 0;
     try {
-      exitCode = await runWrappedCommand({
-        command: args.wrappedCommand,
-        proxyUrl: proxy.url,
-        sessionId,
+      store.createSession({
+        id: sessionId,
+        label: cmdLabel,
+        command: cmdLabel,
+        healed: args.heal,
       });
+
+      process.stderr.write(
+        `[kvdiff] Wrapping \`${cmdLabel}\` via ${proxy.url} (${args.heal ? "HEAL ON" : "passthrough"})\n`
+      );
+
+      let exitCode = 0;
+      let commandErr: unknown;
+      let hasCommandErr = false;
+      try {
+        exitCode = await runWrappedCommand({
+          command: args.wrappedCommand,
+          proxyUrl: proxy.url,
+          sessionId,
+          env,
+        });
+      } catch (err) {
+        hasCommandErr = true;
+        commandErr = err;
+      } finally {
+        try {
+          const turns = store.getSessionTurns(sessionId);
+          process.stderr.write(`${formatExitSummary(turns, `kvdiff ui --db "${args.dbPath}"`)}\n`);
+        } catch (summaryErr) {
+          if (!hasCommandErr) {
+            try {
+              process.stderr.write(
+                `[kvdiff] warning: failed to render exit summary: ${(summaryErr as Error).message}\n`
+              );
+            } catch {
+              // ignore secondary stderr write errors during cleanup
+            }
+          }
+        }
+      }
+
+      if (hasCommandErr) {
+        throw commandErr;
+      }
+
+      process.exitCode = exitCode;
     } finally {
-      const turns = store.getSessionTurns(sessionId);
-      process.stderr.write(`${formatExitSummary(turns, `kvdiff ui --db "${args.dbPath}"`)}\n`);
       await proxy.close();
     }
-
-    process.exitCode = exitCode;
   } finally {
     store.close();
   }

@@ -1,9 +1,12 @@
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import http from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { KvStore } from "../src/store.js";
 import { createProxyServer } from "../src/proxy/server.js";
-import { parseArgs } from "../src/cli.js";
+import { main, parseArgs } from "../src/cli.js";
 import { buildProxyEnv } from "../src/launcher/spawn.js";
 
 function startMockUpstream(handler: http.RequestListener): Promise<{ server: http.Server; url: string }> {
@@ -377,6 +380,39 @@ describe("Review Fix Regression Suite", () => {
       })
     ).rejects.toThrow(/self-target anthropic upstream/i);
 
+    for (const wildcardTarget of [
+      `http://0.0.0.0:${fixedPort}/v1`,
+      `http://[::]:${fixedPort}/v1`,
+      `http://[0:0:0:0:0:0:0:0]:${fixedPort}/v1`,
+      `http://[::ffff:0.0.0.0]:${fixedPort}/v1`,
+    ]) {
+      const wildcardOpenAi = parseArgs(["--port", String(fixedPort), "--", "codex"], {
+        OPENAI_BASE_URL: wildcardTarget,
+      });
+      await expect(
+        createProxyServer({
+          store,
+          port: wildcardOpenAi.port,
+          host: wildcardOpenAi.host,
+          heal: false,
+          defaultSessionId: "s-loop-wildcard-v4",
+          upstreamOpenAi: wildcardOpenAi.upstreamOpenAi,
+          upstreamOpenAiIsClientBase: wildcardOpenAi.upstreamOpenAiIsClientBase,
+        })
+      ).rejects.toThrow(/self-target openai upstream/i);
+
+      await expect(
+        createProxyServer({
+          store,
+          port: fixedPort,
+          host: "localhost",
+          heal: false,
+          defaultSessionId: "s-loop-wildcard-localhost",
+          upstreamAnthropic: wildcardTarget,
+        })
+      ).rejects.toThrow(/self-target anthropic upstream/i);
+    }
+
     // Explicit flag overriding a self-targeting env var succeeds and routes to the explicit relay
     const overridden = parseArgs(
       ["--port", String(fixedPort), "--upstream-openai", `${upstream.url}/v1`, "--", "codex"],
@@ -400,6 +436,250 @@ describe("Review Fix Regression Suite", () => {
     });
     expect(res.status).toBe(200);
     await res.text();
+  });
+
+  it("preserves inherited Anthropic subpaths (/claude, /claude/v1), base query parameters, caller overrides, SSE streaming, and explicit flag precedence", async () => {
+    const seenRequests: Array<{ path: string; headers: http.IncomingHttpHeaders; body: Buffer }> = [];
+    const firstFrame = `event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":80,"cache_read_input_tokens":40,"cache_creation_input_tokens":0,"output_tokens":2}}}\n\n`;
+    const finalFrame = `event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":9}}\n\n`;
+
+    let releaseStream: (() => void) | null = null;
+    const upstream = await startMockUpstream((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c) => chunks.push(Buffer.from(c)));
+      req.on("end", () => {
+        seenRequests.push({
+          path: req.url ?? "",
+          headers: req.headers,
+          body: Buffer.concat(chunks),
+        });
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(firstFrame);
+        if ((req.url ?? "").includes("stream_hold=1")) {
+          releaseStream = () => res.end(finalFrame);
+        } else {
+          res.end(finalFrame);
+        }
+      });
+    });
+    cleanups.push(() => closeServer(upstream.server));
+
+    const store = new KvStore(":memory:");
+    cleanups.push(async () => store.close());
+
+    const rawBody = Buffer.from(
+      '{"model":"claude-sonnet-4-5",  "stream":true, "messages":[{"role":"user","content":"synthetic"}]}'
+    );
+
+    // 1. Inherited /claude prefix + base query merged with caller query + live SSE flush
+    const parentEnv = {
+      ANTHROPIC_BASE_URL: `${upstream.url}/claude?relay_route=synthetic-only&beta=base&tag=1`,
+    };
+    const args = parseArgs(["--", "claude"], parentEnv);
+    expect(args.upstreamAnthropic).toBe(parentEnv.ANTHROPIC_BASE_URL);
+
+    const proxy = await createProxyServer({
+      store,
+      port: 0,
+      heal: false,
+      defaultSessionId: "s-inherited-anthropic-query",
+      upstreamAnthropic: args.upstreamAnthropic,
+    });
+    cleanups.push(() => proxy.close());
+
+    const childEnv = buildProxyEnv(proxy.url, "s-inherited-anthropic-query", parentEnv);
+    expect(childEnv.ANTHROPIC_BASE_URL).toBe(proxy.url);
+
+    const streamedRes = await fetch(
+      `${childEnv.ANTHROPIC_BASE_URL}/v1/messages?beta=caller&stream_hold=1&enc=a%2Fb`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-api-key": "kvdiff-synthetic-anthropic-only",
+          "anthropic-version": "2023-06-01",
+        },
+        body: rawBody,
+      }
+    );
+    expect(streamedRes.status).toBe(200);
+    const reader = streamedRes.body!.getReader();
+    const decoder = new TextDecoder();
+    let streamed = "";
+    while (!streamed.includes("\n\n")) {
+      const chunk = await reader.read();
+      expect(chunk.done).toBe(false);
+      streamed += decoder.decode(chunk.value, { stream: true });
+    }
+    expect(streamed).toBe(firstFrame);
+    expect(releaseStream).not.toBeNull();
+    releaseStream!();
+    for (;;) {
+      const rest = await reader.read();
+      if (rest.done) break;
+      streamed += decoder.decode(rest.value, { stream: true });
+    }
+    streamed += decoder.decode();
+    expect(streamed).toBe(firstFrame + finalFrame);
+    expect(seenRequests[0].path).toBe(
+      "/claude/v1/messages?relay_route=synthetic-only&tag=1&beta=caller&stream_hold=1&enc=a%2Fb"
+    );
+    expect(seenRequests[0].body.equals(rawBody)).toBe(true);
+    expect(seenRequests[0].headers["x-api-key"]).toBe("kvdiff-synthetic-anthropic-only");
+
+    // 2. Inherited /claude/v1 deduplicates overlapping /v1 and keeps base query when caller has none
+    const v1Args = parseArgs(["--", "claude"], {
+      ANTHROPIC_BASE_URL: `${upstream.url}/claude/v1?relay_route=v1-dedup`,
+    });
+    const v1Proxy = await createProxyServer({
+      store,
+      port: 0,
+      heal: false,
+      defaultSessionId: "s-inherited-anthropic-v1",
+      upstreamAnthropic: v1Args.upstreamAnthropic,
+    });
+    cleanups.push(() => v1Proxy.close());
+
+    const v1Res = await fetch(`${v1Proxy.url}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" },
+      body: rawBody,
+    });
+    expect(v1Res.status).toBe(200);
+    await v1Res.text();
+    expect(seenRequests[1].path).toBe("/claude/v1/messages?relay_route=v1-dedup");
+
+    // 3. Explicit --upstream-anthropic overrides inherited base and query
+    const explicitArgs = parseArgs(
+      ["--upstream-anthropic", `${upstream.url}/explicit-claude?flag_only=1`, "--", "claude"],
+      parentEnv
+    );
+    const explicitProxy = await createProxyServer({
+      store,
+      port: 0,
+      heal: false,
+      defaultSessionId: "s-explicit-anthropic-query",
+      upstreamAnthropic: explicitArgs.upstreamAnthropic,
+    });
+    cleanups.push(() => explicitProxy.close());
+
+    const explicitRes = await fetch(`${explicitProxy.url}/v1/messages?caller=1`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" },
+      body: rawBody,
+    });
+    expect(explicitRes.status).toBe(200);
+    await explicitRes.text();
+    expect(seenRequests[2].path).toBe("/explicit-claude/v1/messages?flag_only=1&caller=1");
+  });
+
+  it("closes the wrap proxy listener if store.createSession or exit-summary rendering throws while preserving error semantics", async () => {
+    const assertPortReleased = async (port: number): Promise<void> => {
+      const check = http.createServer((_req, res) => res.end());
+      await new Promise<void>((resolveBind, rejectBind) => {
+        check.once("error", rejectBind);
+        check.listen(port, "127.0.0.1", () => {
+          check.off("error", rejectBind);
+          resolveBind();
+        });
+      });
+      await closeServer(check);
+    };
+
+    const probe = await startMockUpstream((_req, res) => res.end());
+    const fixedPort = Number(new URL(probe.url).port);
+    await closeServer(probe.server);
+
+    const tempDir = mkdtempSync(join(tmpdir(), "kvdiff-wrap-cleanup-"));
+    const sentinelPath = join(tempDir, "child-ran.txt");
+    const prevExitCode = process.exitCode;
+    const stderrChunks: string[] = [];
+    const stderrSpy = vi
+      .spyOn(process.stderr, "write")
+      .mockImplementation((chunk: string | Uint8Array): boolean => {
+        stderrChunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+        return true;
+      });
+
+    try {
+      // 1. store.createSession throws after createProxyServer has bound fixedPort:
+      // proxy must close, child must not run, and original error must propagate.
+      vi.spyOn(KvStore.prototype, "createSession").mockImplementationOnce(() => {
+        throw new Error("synthetic_create_session_failure");
+      });
+
+      await expect(
+        main(
+          [
+            "--port",
+            String(fixedPort),
+            "--db",
+            ":memory:",
+            "--",
+            process.execPath,
+            "-e",
+            `import("node:fs").then((fs) => fs.writeFileSync(${JSON.stringify(sentinelPath)}, "ran"))`,
+          ],
+          {}
+        )
+      ).rejects.toThrow("synthetic_create_session_failure");
+      expect(existsSync(sentinelPath)).toBe(false);
+      await assertPortReleased(fixedPort);
+
+      // 2. runWrappedCommand rejects AND store.getSessionTurns throws in cleanup:
+      // proxy must close and the original spawn error must not be masked by summary failure.
+      vi.spyOn(KvStore.prototype, "getSessionTurns").mockImplementationOnce(() => {
+        throw new Error("synthetic_summary_read_failure");
+      });
+      let caughtSpawnErr: Error | null = null;
+      try {
+        await main(
+          [
+            "--port",
+            String(fixedPort),
+            "--db",
+            ":memory:",
+            "--",
+            "kvdiff-definitely-missing-binary-9f4e2a",
+          ],
+          { PATH: "" }
+        );
+      } catch (err) {
+        caughtSpawnErr = err as Error;
+      }
+      expect(caughtSpawnErr).not.toBeNull();
+      expect(caughtSpawnErr!.message).toMatch(/ENOENT|kvdiff-definitely-missing-binary-9f4e2a/i);
+      expect(caughtSpawnErr!.message).not.toContain("synthetic_summary_read_failure");
+      await assertPortReleased(fixedPort);
+
+      // 3. runWrappedCommand succeeds (exit code 19) AND store.getSessionTurns throws in cleanup:
+      // proxy must close, warning is emitted, and child exit code is preserved.
+      stderrChunks.length = 0;
+      vi.spyOn(KvStore.prototype, "getSessionTurns").mockImplementationOnce(() => {
+        throw new Error("synthetic_summary_after_success");
+      });
+      await main(
+        [
+          "--port",
+          String(fixedPort),
+          "--db",
+          ":memory:",
+          "--",
+          process.execPath,
+          "-e",
+          "process.exit(19)",
+        ],
+        {}
+      );
+      expect(process.exitCode).toBe(19);
+      expect(stderrChunks.join("")).toContain("failed to render exit summary: synthetic_summary_after_success");
+      await assertPortReleased(fixedPort);
+    } finally {
+      process.exitCode = prevExitCode;
+      stderrSpy.mockRestore();
+      vi.restoreAllMocks();
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 
   it("Fix #2: decompresses gzip SSE streams in tee parser without losing token usage", async () => {
