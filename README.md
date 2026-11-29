@@ -14,6 +14,12 @@
 
 **Try the demo:** `npx @drod915/kvdiff --demo`
 
+## The problem
+
+Prompt caching can cut the input cost of a long agent session sharply (cached input is billed at a fraction of the normal rate), but only while the start of every request stays byte-for-byte identical. One reordered tool definition or one timestamp in the system prompt silently drops you back to full price, and the provider only tells you that the cache missed, not why.
+
+kvdiff sits between your agent and the provider as a local proxy, compares each request with the previous one byte by byte, and tells you the exact byte offset and JSON path where the cached prefix broke, what kind of break it was, and what it cost.
+
 ---
 
 ## See a Prompt-Cache Bust in 5 Seconds (Zero API Keys Required)
@@ -28,6 +34,44 @@ Opens `http://127.0.0.1:4318` pre-seeded with two realistic sessions:
 
 
 > Record the demo in a terminal with `vhs demo/kvdiff.tape`.
+
+### What the demo records (checked on the v0.1.0 line)
+
+With the demo running you can read the same data the UI shows from the local API:
+
+```bash
+curl -s http://127.0.0.1:4318/__kvdiff/api/sessions/demo-claude-mcp/turns
+```
+
+Trimmed real output for turn 14 (Windows 11, Node 24.19, built from `main`). The session itself is a seeded fixture, so the token counts and dollar figures are illustrative; the byte diff and classification are computed by kvdiff:
+
+```json
+{
+  "turnIndex": 14,
+  "provider": "anthropic",
+  "usage": { "inputTokens": 2100, "cacheReadTokens": 0, "cacheWriteTokens": 109500 },
+  "diagnosis": {
+    "kind": "TOOL_REORDER",
+    "byteOffset": 1670,
+    "jsonPath": "$.tools[9].name",
+    "summary": "Tool definitions reordered at $.tools[9].name (byte 1670). Enable --heal to sort tools deterministically.",
+    "wastedUsd": 0.37674,
+    "cacheHitRate": 0
+  }
+}
+```
+
+The demo makes no provider calls and needs no API keys. Stop it with Ctrl+C.
+
+## Install
+
+| How | Command |
+|---|---|
+| Run without installing | `npx @drod915/kvdiff --demo` |
+| Install globally | `npm install -g @drod915/kvdiff` (then run `kvdiff`) |
+| From source | `git clone https://github.com/flipcyde101/kvdiff && cd kvdiff && npm ci && npm run build && node dist/cli.js --help` |
+
+Needs Node 24 or newer (kvdiff uses the built-in `node:sqlite`, so there are no native addons to compile). Traffic is stored locally in `~/.kvdiff/kvdiff.db`; pass `--db <path>` to put it somewhere else.
 
 ---
 
@@ -129,6 +173,10 @@ npm test
 ```
 
 Found a cache-break pattern or provider edge case? Open an issue at [github.com/flipcyde101/kvdiff/issues](https://github.com/flipcyde101/kvdiff/issues).
+
+## Changelog
+
+See [CHANGELOG.md](./CHANGELOG.md).
 
 ## License
 
