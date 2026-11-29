@@ -4,7 +4,7 @@ All notable changes to kvdiff are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
-These changes are on `main` but are not in the published `@drod915/kvdiff@0.1.0`.
+## [0.1.1] - 2026-11-29
 
 ### Fixed
 - Wrap mode keeps provider destinations inherited from the environment instead of overwriting them (#6, thanks @blucca).
@@ -32,5 +32,6 @@ First public release.
 - Local storage in `node:sqlite` with no native addons.
 - `kvdiff --demo`: seeded sessions that need no API keys.
 
-[Unreleased]: https://github.com/flipcyde101/kvdiff/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/flipcyde101/kvdiff/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/flipcyde101/kvdiff/releases/tag/v0.1.1
 [0.1.0]: https://github.com/flipcyde101/kvdiff/releases/tag/v0.1.0
