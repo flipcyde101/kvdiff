@@ -102,7 +102,7 @@ export function diagnoseCacheBreak(params: {
       jsonPath: null,
       prevSnippet: "",
       currSnippet: "",
-      summary: "Initial turn — warming prompt cache prefix.",
+      summary: "Initial turn: warming the prompt cache prefix.",
       wastedUsd: 0,
       cacheHitRate,
     };
@@ -127,7 +127,7 @@ export function diagnoseCacheBreak(params: {
       jsonPath,
       prevSnippet: lcp.prevSnippet,
       currSnippet: lcp.currSnippet,
-      summary: `Cache hit (${Math.round(cacheHitRate * 100)}%) — prefix stayed stable.`,
+      summary: `Cache hit (${Math.round(cacheHitRate * 100)}%): prefix stayed stable.`,
       wastedUsd: 0,
       cacheHitRate,
     };
@@ -168,7 +168,7 @@ export function diagnoseCacheBreak(params: {
     jsonPath?.startsWith("$.input[0].")
   ) {
     kind = "VOLATILE_SYSTEM";
-    summary = `System prompt changed at ${jsonPath} (byte ${lcp.byteOffset}) — check for timestamps, UUIDs, or dynamic state.`;
+    summary = `System prompt changed at ${jsonPath} (byte ${lcp.byteOffset}). Check for timestamps, UUIDs, or dynamic state.`;
   } else if (
     (lcp.byteOffset === null || isOnlyAppendedTurn(prevObj, currObj, jsonPath)) &&
     currUsage.cacheReadTokens === 0 &&

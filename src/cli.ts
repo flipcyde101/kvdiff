@@ -27,7 +27,7 @@ export interface ParsedArgs {
 const DEFAULT_DB = join(homedir(), ".kvdiff", "kvdiff.db");
 
 function printHelp(): void {
-  console.log(`kvdiff v0.1.0 — Local prompt-cache byte-diff proxy & prefix healer
+  console.log(`kvdiff v0.1.0 - Local prompt-cache byte-diff proxy & prefix healer
 
 Usage:
   kvdiff -- <command...>       Wrap an agent CLI (claude, codex, gemini, opencode)

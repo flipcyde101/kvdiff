@@ -14,6 +14,7 @@ These changes are on `main` but are not in the published `@drod915/kvdiff@0.1.0`
 - README adds the problem statement, recorded demo output and install options.
 - Node typings aligned with Node 24 (#8); dev dependencies and CI actions updated (#1, #2, #3, #4, #10, #11).
 - Addressed HOL scanner findings.
+- CLI help, diagnosis summaries, the session summary and the UI no longer use em dashes; empty locator values show "n/a".
 
 ### Added
 - `SECURITY.md`, this changelog and a launch post draft (`docs/launch-draft.md`).
