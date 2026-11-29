@@ -5,7 +5,7 @@ export function formatExitSummary(turns: TurnRecord[], uiUrl: string): string {
   if (count === 0) {
     return [
       "",
-      `[kvdiff] Session complete — 0 turns captured.`,
+      `[kvdiff] Session complete: 0 turns captured.`,
       `[kvdiff] UI: ${uiUrl}`,
     ].join("\n");
   }
@@ -22,7 +22,7 @@ export function formatExitSummary(turns: TurnRecord[], uiUrl: string): string {
 
   const lines = [
     "",
-    `[kvdiff] Session complete — ${count} turns | Avg Cache Hit: ${Math.round(avgHit * 100)}% | Spend: $${totalCost.toFixed(4)} | Wasted: $${totalWasted.toFixed(2)}`,
+    `[kvdiff] Session complete: ${count} turns | Avg Cache Hit: ${Math.round(avgHit * 100)}% | Spend: $${totalCost.toFixed(4)} | Wasted: $${totalWasted.toFixed(2)}`,
   ];
 
   if (worst) {

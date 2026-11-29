@@ -53,11 +53,11 @@ export function DiffInspector({ turn }: Props) {
       <div class="locator-bar">
         <div>
           <span class="locator-label">JSONPath</span>
-          <code class="locator-value">{d.jsonPath ?? "—"}</code>
+          <code class="locator-value">{d.jsonPath ?? "n/a"}</code>
         </div>
         <div>
           <span class="locator-label">UTF-8 Byte Offset</span>
-          <code class="locator-value">{d.byteOffset !== null ? d.byteOffset.toLocaleString() : "—"}</code>
+          <code class="locator-value">{d.byteOffset !== null ? d.byteOffset.toLocaleString() : "n/a"}</code>
         </div>
         <div>
           <span class="locator-label">Prompt Tokens</span>
@@ -84,7 +84,7 @@ export function DiffInspector({ turn }: Props) {
             </pre>
           </div>
           <div class="snippet-box">
-            <div class="snippet-title">Current Turn (Turn #{turn.turnIndex}) — First Divergent Byte</div>
+            <div class="snippet-title">Current Turn (Turn #{turn.turnIndex}): First Divergent Byte</div>
             <pre class="snippet-code">
               <span class="tok-same">{currDiff.prefix}</span>
               <span class="tok-ins">{currDiff.changed}</span>
