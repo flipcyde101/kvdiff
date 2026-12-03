@@ -6,6 +6,11 @@
 [![Node >=24](https://img.shields.io/badge/node-%3E%3D24.0.0-brightgreen.svg)](https://nodejs.org)
 [![Zero Native Addons](https://img.shields.io/badge/native%20addons-0%20(node%3Asqlite)-informational.svg)](#architecture)
 
+[![kvdiff finds the one byte that broke the prompt cache](./docs/kvdiff-readme-loop.gif)](https://youtu.be/lbXAKDCFzos)
+
+**Watch the 6 minute explainer:** [One byte made this AI agent turn cost 7x more](https://youtu.be/lbXAKDCFzos)  
+**Try it in your browser:** [the playable kvdiff demo](https://flipcyde101.github.io/kvdiff/), no install or API key
+
 [![Watch the 15-second kvdiff demo](https://github.com/flipcyde101/kvdiff/releases/download/v0.1.0/kvdiff-poster.png)](https://github.com/flipcyde101/kvdiff/releases/download/v0.1.0/kvdiff-scoped-demo.mp4)
 
 [Watch the 15-second kvdiff demo (MP4)](https://github.com/flipcyde101/kvdiff/releases/download/v0.1.0/kvdiff-scoped-demo.mp4)
