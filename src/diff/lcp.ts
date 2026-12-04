@@ -7,7 +7,7 @@ export interface ByteLcpResult {
 const CONTEXT_BEFORE = 48;
 const CONTEXT_AFTER = 96;
 
-function sliceUtf8Safe(buf: Buffer, center: number): string {
+export function sliceUtf8Safe(buf: Buffer, center: number): string {
   let start = Math.max(0, center - CONTEXT_BEFORE);
   let end = Math.min(buf.length, center + CONTEXT_AFTER);
 

@@ -8,6 +8,7 @@ export type CacheBreakKind =
   | "VOLATILE_SYSTEM"
   | "TTL_EXPIRED"
   | "LOOKBACK_MISS"
+  | "SLOT_EVICTED"
   | "PREFIX_TOO_SHORT"
   | "MODEL_CHANGED"
   | "HISTORY_MUTATED"
@@ -19,6 +20,10 @@ export interface TokenUsage {
   cacheWriteTokens: number;
   outputTokens: number;
   totalPromptTokens: number;
+  /** Local servers (llama.cpp): milliseconds spent evaluating the prompt this turn (timings.prompt_ms). */
+  promptMs?: number;
+  /** Local servers (llama.cpp): prompt tokens actually evaluated this turn, i.e. not served from cache (timings.prompt_n). */
+  promptEvalTokens?: number;
 }
 
 export interface CacheDiagnosis {
@@ -30,6 +35,12 @@ export interface CacheDiagnosis {
   summary: string;
   wastedUsd: number;
   cacheHitRate: number;
+  /** Tokens of the previous prompt that had to be read again instead of coming from cache. */
+  wastedTokens?: number;
+  /** Estimated prompt-eval time spent re-reading those tokens (local servers that report timings). */
+  wastedMs?: number | null;
+  /** True when a local server dropped its whole cache even though most of the prefix was unchanged. */
+  fullReprocess?: boolean;
 }
 
 export interface TurnRecord {
@@ -60,6 +71,8 @@ export interface SessionSummary {
   avgCacheHitRate: number;
   totalCostUsd: number;
   totalWastedUsd: number;
+  totalWastedTokens: number;
+  totalWastedMs: number;
   breakCount: number;
 }
 

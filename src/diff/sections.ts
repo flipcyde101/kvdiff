@@ -1,0 +1,458 @@
+import type { ProviderKind } from "../types.js";
+import { sliceUtf8Safe } from "./lcp.js";
+
+/**
+ * Section-aware cache-break locator.
+ *
+ * Providers do not cache the raw request JSON. They render the request into a
+ * token sequence in a fixed order (Anthropic: tools, system, messages; OpenAI
+ * chat and llama.cpp chat templates: system message, tools, conversation;
+ * Gemini: systemInstruction, tools, contents) and cache a prefix of that.
+ * The order of keys in the JSON body has nothing to do with it, so comparing
+ * the first differing byte of the raw body points at the wrong place whenever
+ * a client serializes `messages` before `system` or `tools` (the appended
+ * message is then always the first raw difference).
+ *
+ * This module compares the cache-relevant sections in render order and returns
+ * the earliest real break, with a byte offset and JSONPath into the current body.
+ */
+
+export type PathSeg = string | number;
+
+export type BreakSection = "tools" | "system" | "history";
+
+export interface SectionBreak {
+  /** Earliest changed section in render order, or null when the cached prefix is intact. */
+  section: BreakSection | null;
+  /** Path segments of the first changed value. */
+  path: PathSeg[] | null;
+  byteOffset: number | null;
+  jsonPath: string | null;
+  prevSnippet: string;
+  currSnippet: string;
+  /** True when the previous request is an exact prefix (only new turns were appended, or nothing changed). */
+  appendOnly: boolean;
+  /** Rough count of prompt bytes, in render order, that stayed identical before the break. */
+  stablePrefixBytes: number;
+}
+
+interface FixedSection {
+  type: "fixed";
+  section: BreakSection;
+  path: PathSeg[];
+}
+
+interface HistorySection {
+  type: "history";
+  path: PathSeg[];
+  startIndex: number;
+}
+
+type Section = FixedSection | HistorySection;
+
+const IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+export function formatJsonPath(path: PathSeg[]): string {
+  let out = "$";
+  for (const seg of path) {
+    if (typeof seg === "number") out += `[${seg}]`;
+    else if (IDENT_RE.test(seg)) out += `.${seg}`;
+    else out += `[${JSON.stringify(seg)}]`;
+  }
+  return out;
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+
+function getAt(root: unknown, path: PathSeg[]): unknown {
+  let cur: unknown = root;
+  for (const seg of path) {
+    if (typeof seg === "number") {
+      if (!Array.isArray(cur)) return undefined;
+      cur = cur[seg];
+    } else {
+      if (!isRecord(cur)) return undefined;
+      cur = cur[seg];
+    }
+  }
+  return cur;
+}
+
+function isSystemRole(msg: unknown): boolean {
+  return isRecord(msg) && (msg.role === "system" || msg.role === "developer");
+}
+
+/** Keys that never change the cached token prefix and must be ignored when comparing. */
+function ignoredKeysFor(provider: ProviderKind): Set<string> {
+  // Anthropic clients move the cache_control breakpoint to the newest message every
+  // turn; the marker itself is not part of the cached prefix.
+  return provider === "anthropic" ? new Set(["cache_control"]) : new Set();
+}
+
+function cacheSections(provider: ProviderKind, obj: Record<string, unknown>): Section[] {
+  if (provider === "anthropic") {
+    return [
+      { type: "fixed", section: "tools", path: ["tools"] },
+      { type: "fixed", section: "system", path: ["system"] },
+      { type: "history", path: ["messages"], startIndex: 0 },
+    ];
+  }
+
+  if (provider === "gemini") {
+    const sysKey = "systemInstruction" in obj ? "systemInstruction" : "system_instruction";
+    return [
+      { type: "fixed", section: "system", path: [sysKey] },
+      { type: "fixed", section: "tools", path: ["tools"] },
+      { type: "history", path: ["contents"], startIndex: 0 },
+    ];
+  }
+
+  // OpenAI-compatible: Chat Completions (OpenAI, llama.cpp, vLLM), Responses API, plain completions.
+  if (Array.isArray(obj.messages)) {
+    if (isSystemRole(obj.messages[0])) {
+      return [
+        { type: "fixed", section: "system", path: ["messages", 0] },
+        { type: "fixed", section: "tools", path: ["tools"] },
+        { type: "history", path: ["messages"], startIndex: 1 },
+      ];
+    }
+    return [
+      { type: "fixed", section: "tools", path: ["tools"] },
+      { type: "history", path: ["messages"], startIndex: 0 },
+    ];
+  }
+
+  if ("input" in obj || "instructions" in obj) {
+    const sections: Section[] = [{ type: "fixed", section: "system", path: ["instructions"] }];
+    const input = obj.input;
+    const hasSystemInput = Array.isArray(input) && isSystemRole(input[0]);
+    if (hasSystemInput) sections.push({ type: "fixed", section: "system", path: ["input", 0] });
+    sections.push({ type: "fixed", section: "tools", path: ["tools"] });
+    // With previous_response_id the server keeps the history; the body only carries the new turn.
+    if (typeof obj.previous_response_id !== "string") {
+      sections.push({ type: "history", path: ["input"], startIndex: hasSystemInput ? 1 : 0 });
+    }
+    return sections;
+  }
+
+  if ("prompt" in obj) {
+    // llama.cpp /completion and OpenAI-style /v1/completions: one raw prompt string.
+    return [{ type: "history", path: ["prompt"], startIndex: 0 }];
+  }
+
+  return [{ type: "fixed", section: "tools", path: ["tools"] }];
+}
+
+/**
+ * First structural difference between two JSON values, in serialization order.
+ * Returns the path (relative) of the differing value, or null when equal.
+ */
+export function firstStructuralDiff(prev: unknown, curr: unknown, ignore: Set<string>): PathSeg[] | null {
+  if (prev === curr) return null;
+  if (Array.isArray(prev) && Array.isArray(curr)) {
+    const n = Math.min(prev.length, curr.length);
+    for (let i = 0; i < n; i++) {
+      const d = firstStructuralDiff(prev[i], curr[i], ignore);
+      if (d) return [i, ...d];
+    }
+    return prev.length === curr.length ? null : [n];
+  }
+  if (isRecord(prev) && isRecord(curr)) {
+    const pk = Object.keys(prev).filter((k) => !ignore.has(k));
+    const ck = Object.keys(curr).filter((k) => !ignore.has(k));
+    const n = Math.max(pk.length, ck.length);
+    for (let i = 0; i < n; i++) {
+      // Key order matters: tool schemas are rendered as JSON text in key order.
+      // Report the object itself; the byte comparison then lands on the first moved key.
+      if (pk[i] !== ck[i]) return [];
+      const d = firstStructuralDiff(prev[pk[i]], curr[ck[i]], ignore);
+      if (d) return [ck[i], ...d];
+    }
+    return null;
+  }
+  return [];
+}
+
+// ---------------------------------------------------------------------------
+// Byte-span locator over raw JSON (keeps offsets exact, including whitespace).
+// ---------------------------------------------------------------------------
+
+interface Span {
+  /** Start of the member including its key (objects) or of the value (arrays). */
+  memberStart: number;
+  start: number;
+  /** Exclusive end of the value. */
+  end: number;
+}
+
+function skipWs(buf: Buffer, i: number): number {
+  while (i < buf.length) {
+    const b = buf[i];
+    if (b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d) i++;
+    else break;
+  }
+  return i;
+}
+
+function skipString(buf: Buffer, i: number): number {
+  // buf[i] is the opening quote; returns index after the closing quote.
+  i++;
+  while (i < buf.length) {
+    const b = buf[i];
+    if (b === 0x5c) {
+      i += 2;
+      continue;
+    }
+    if (b === 0x22) return i + 1;
+    i++;
+  }
+  return buf.length;
+}
+
+function skipValue(buf: Buffer, i: number): number {
+  i = skipWs(buf, i);
+  const b = buf[i];
+  if (b === 0x22) return skipString(buf, i);
+  if (b === 0x7b || b === 0x5b) {
+    let depth = 0;
+    while (i < buf.length) {
+      const c = buf[i];
+      if (c === 0x22) {
+        i = skipString(buf, i);
+        continue;
+      }
+      if (c === 0x7b || c === 0x5b) depth++;
+      else if (c === 0x7d || c === 0x5d) {
+        depth--;
+        if (depth === 0) return i + 1;
+      }
+      i++;
+    }
+    return buf.length;
+  }
+  while (i < buf.length) {
+    const c = buf[i];
+    if (c === 0x2c || c === 0x7d || c === 0x5d || c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) break;
+    i++;
+  }
+  return i;
+}
+
+function rootStart(buf: Buffer): number {
+  let i = 0;
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) i = 3;
+  return skipWs(buf, i);
+}
+
+/** Byte span of the value at `path`, or null when it does not exist. */
+export function locateValueSpan(buf: Buffer, path: PathSeg[]): Span | null {
+  let i = rootStart(buf);
+  let span: Span = { memberStart: i, start: i, end: skipValue(buf, i) };
+  for (const seg of path) {
+    i = span.start;
+    const open = buf[i];
+    if (typeof seg === "string") {
+      if (open !== 0x7b) return null;
+      i = skipWs(buf, i + 1);
+      let found: Span | null = null;
+      while (i < buf.length && buf[i] !== 0x7d) {
+        if (buf[i] !== 0x22) return null;
+        const keyStart = i;
+        const keyEnd = skipString(buf, i);
+        let key: string;
+        try {
+          key = JSON.parse(buf.subarray(keyStart, keyEnd).toString("utf8")) as string;
+        } catch {
+          return null;
+        }
+        i = skipWs(buf, keyEnd);
+        if (buf[i] !== 0x3a) return null;
+        const valStart = skipWs(buf, i + 1);
+        const valEnd = skipValue(buf, valStart);
+        if (key === seg) found = { memberStart: keyStart, start: valStart, end: valEnd }; // last duplicate wins, like JSON.parse
+        i = skipWs(buf, valEnd);
+        if (buf[i] === 0x2c) i = skipWs(buf, i + 1);
+      }
+      if (!found) return null;
+      span = found;
+    } else {
+      if (open !== 0x5b) return null;
+      i = skipWs(buf, i + 1);
+      let idx = 0;
+      let found: Span | null = null;
+      while (i < buf.length && buf[i] !== 0x5d) {
+        const valStart = i;
+        const valEnd = skipValue(buf, valStart);
+        if (idx === seg) {
+          found = { memberStart: valStart, start: valStart, end: valEnd };
+          break;
+        }
+        idx++;
+        i = skipWs(buf, valEnd);
+        if (buf[i] === 0x2c) i = skipWs(buf, i + 1);
+      }
+      if (!found) return null;
+      span = found;
+    }
+  }
+  return span;
+}
+
+function firstDiffIn(a: Buffer, aStart: number, aEnd: number, b: Buffer, bStart: number, bEnd: number): number {
+  const n = Math.min(aEnd - aStart, bEnd - bStart);
+  for (let k = 0; k < n; k++) {
+    if (a[aStart + k] !== b[bStart + k]) return k;
+  }
+  return n;
+}
+
+/** Byte offsets (prev, curr) of the change at `path`, which must be a reported structural difference. */
+function pinpoint(prevBuf: Buffer, currBuf: Buffer, path: PathSeg[]): { prevOffset: number; currOffset: number } {
+  const ps = locateValueSpan(prevBuf, path);
+  const cs = locateValueSpan(currBuf, path);
+  const last = path[path.length - 1];
+  const fromKey = typeof last === "string";
+
+  if (ps && cs) {
+    const pStart = fromKey ? ps.memberStart : ps.start;
+    const cStart = fromKey ? cs.memberStart : cs.start;
+    const k = firstDiffIn(prevBuf, pStart, ps.end, currBuf, cStart, cs.end);
+    // A differing key name sits before the value; otherwise look inside the value.
+    return { prevOffset: pStart + k, currOffset: cStart + k };
+  }
+  if (cs) {
+    // Value added in the current request.
+    const parentPrev = locateValueSpan(prevBuf, path.slice(0, -1));
+    return { prevOffset: parentPrev ? Math.max(parentPrev.start, parentPrev.end - 1) : 0, currOffset: cs.memberStart };
+  }
+  // Value removed from the current request: point at the closing bracket of its parent.
+  const parentCurr = locateValueSpan(currBuf, path.slice(0, -1));
+  return {
+    prevOffset: ps ? ps.memberStart : 0,
+    currOffset: parentCurr ? Math.max(parentCurr.start, parentCurr.end - 1) : 0,
+  };
+}
+
+function serializedLength(v: unknown): number {
+  if (v === undefined) return 0;
+  try {
+    return Buffer.byteLength(JSON.stringify(v), "utf8");
+  } catch {
+    return 0;
+  }
+}
+
+function emptyResult(appendOnly: boolean): SectionBreak {
+  return {
+    section: null,
+    path: null,
+    byteOffset: null,
+    jsonPath: null,
+    prevSnippet: "",
+    currSnippet: "",
+    appendOnly,
+    stablePrefixBytes: 0,
+  };
+}
+
+/**
+ * Compare two request bodies section by section in the provider's render order.
+ * Returns null when either body is not a JSON object (callers fall back to raw byte LCP).
+ */
+export function findSectionBreak(
+  provider: ProviderKind,
+  prevBuf: Buffer,
+  currBuf: Buffer
+): SectionBreak | null {
+  let prevObj: unknown;
+  let currObj: unknown;
+  try {
+    prevObj = JSON.parse(prevBuf.toString("utf8"));
+    currObj = JSON.parse(currBuf.toString("utf8"));
+  } catch {
+    return null;
+  }
+  if (!isRecord(prevObj) || !isRecord(currObj)) return null;
+
+  const ignore = ignoredKeysFor(provider);
+  const sections = cacheSections(provider, currObj);
+  let stable = 0;
+
+  const report = (section: BreakSection, path: PathSeg[], rootLen: number): SectionBreak => {
+    const { prevOffset, currOffset } = pinpoint(prevBuf, currBuf, path);
+    const sectionSpan = locateValueSpan(currBuf, path.slice(0, rootLen));
+    const withinSection = sectionSpan ? Math.max(0, currOffset - sectionSpan.start) : 0;
+    return {
+      section,
+      path,
+      byteOffset: currOffset,
+      jsonPath: formatJsonPath(path),
+      prevSnippet: sliceUtf8Safe(prevBuf, prevOffset),
+      currSnippet: sliceUtf8Safe(currBuf, currOffset),
+      appendOnly: false,
+      stablePrefixBytes: stable + withinSection,
+    };
+  };
+
+  for (const sec of sections) {
+    if (sec.type === "fixed") {
+      const pv = getAt(prevObj, sec.path);
+      const cv = getAt(currObj, sec.path);
+      const d = firstStructuralDiff(pv, cv, ignore);
+      if (d) return report(sec.section, [...sec.path, ...d], sec.path.length);
+      stable += serializedLength(cv);
+      continue;
+    }
+
+    const pv = getAt(prevObj, sec.path);
+    const cv = getAt(currObj, sec.path);
+
+    if (typeof pv === "string" && typeof cv === "string") {
+      if (cv.startsWith(pv)) {
+        stable += Buffer.byteLength(pv, "utf8");
+        continue;
+      }
+      return report("history", sec.path, sec.path.length);
+    }
+
+    if (Array.isArray(pv) && Array.isArray(cv)) {
+      for (let i = sec.startIndex; i < pv.length; i++) {
+        if (i >= cv.length) {
+          // Conversation was truncated or compacted.
+          return report("history", [...sec.path, i], sec.path.length);
+        }
+        const d = firstStructuralDiff(pv[i], cv[i], ignore);
+        if (d) return report("history", [...sec.path, i, ...d], sec.path.length + 1);
+        stable += serializedLength(cv[i]);
+      }
+      continue;
+    }
+
+    const d = firstStructuralDiff(pv, cv, ignore);
+    if (d) return report("history", [...sec.path, ...d], sec.path.length);
+  }
+
+  // No cached section changed. Point at where the new content starts, when there is any.
+  const result = emptyResult(true);
+  result.stablePrefixBytes = stable;
+  const hist = sections.find((s): s is HistorySection => s.type === "history");
+  if (hist) {
+    const pv = getAt(prevObj, hist.path);
+    const cv = getAt(currObj, hist.path);
+    if (Array.isArray(pv) && Array.isArray(cv) && cv.length > pv.length) {
+      const path = [...hist.path, pv.length];
+      const span = locateValueSpan(currBuf, path);
+      if (span) {
+        result.path = path;
+        result.byteOffset = span.start;
+        result.jsonPath = formatJsonPath(path);
+        result.currSnippet = sliceUtf8Safe(currBuf, span.start);
+        const prevHist = locateValueSpan(prevBuf, hist.path);
+        result.prevSnippet = prevHist ? sliceUtf8Safe(prevBuf, Math.max(prevHist.start, prevHist.end - 1)) : "";
+      }
+    }
+  }
+  return result;
+}

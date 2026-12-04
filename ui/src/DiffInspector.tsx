@@ -45,6 +45,14 @@ export function DiffInspector({ turn }: Props) {
           {d.wastedUsd > 0 && (
             <span class="waste-text">Wasted: <strong>-${d.wastedUsd.toFixed(4)}</strong></span>
           )}
+          {(d.wastedTokens ?? 0) > 0 && (
+            <span class="waste-text">
+              Re-read: <strong>{Math.round(d.wastedTokens ?? 0).toLocaleString("en-US")} tok</strong>
+              {typeof d.wastedMs === "number" && d.wastedMs > 0 && (
+                <strong> ({d.wastedMs >= 10_000 ? (d.wastedMs / 1000).toFixed(0) : (d.wastedMs / 1000).toFixed(1)} s)</strong>
+              )}
+            </span>
+          )}
         </div>
       </div>
 
@@ -63,6 +71,9 @@ export function DiffInspector({ turn }: Props) {
           <span class="locator-label">Prompt Tokens</span>
           <code class="locator-value">
             {turn.usage.cacheReadTokens.toLocaleString()} read · {turn.usage.cacheWriteTokens.toLocaleString()} write · {turn.usage.inputTokens.toLocaleString()} uncached
+            {typeof turn.usage.promptMs === "number" && turn.usage.promptMs > 0
+              ? ` · ${(turn.usage.promptMs / 1000).toFixed(1)} s prompt eval`
+              : ""}
           </code>
         </div>
       </div>
