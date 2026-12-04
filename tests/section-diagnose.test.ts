@@ -440,6 +440,13 @@ describe("fallbacks and formatting boundaries", () => {
     expect(d.wastedTokens).toBe(2_000);
   });
 
+  it("uses all three usage fields in that sum", () => {
+    const a = JSON.stringify({ model: "m", messages: [{ role: "user", content: "a" }] });
+    const b = JSON.stringify({ model: "m", messages: [{ role: "user", content: "a" }, { role: "user", content: "b" }] });
+    const d = run("anthropic", "m", a, b, { inputTokens: 500, cacheReadTokens: 600, cacheWriteTokens: 400, outputTokens: 5, totalPromptTokens: 0 }, 2_000);
+    expect(d.wastedTokens).toBe(900);
+  });
+
   it("formats seconds and TTLs at their boundaries", () => {
     expect(formatSeconds(10_000)).toBe("10 s");
     expect(formatSeconds(9_999)).toBe("10.0 s");
