@@ -7,7 +7,7 @@ import { KvStore } from "./store.js";
 import { createProxyServer } from "./proxy/server.js";
 import { seedDemoSession } from "./demo/fixture.js";
 import { runWrappedCommand } from "./launcher/spawn.js";
-import { formatExitSummary } from "./launcher/hud.js";
+import { formatExitSummary, formatTurnLine } from "./launcher/hud.js";
 
 export interface ParsedArgs {
   mode: "help" | "demo" | "serve" | "ui" | "wrap";
@@ -27,7 +27,7 @@ export interface ParsedArgs {
 const DEFAULT_DB = join(homedir(), ".kvdiff", "kvdiff.db");
 
 function printHelp(): void {
-  console.log(`kvdiff v0.1.1 - Local prompt-cache byte-diff proxy & prefix healer
+  console.log(`kvdiff v0.1.2 - Local prompt-cache byte-diff proxy & prefix healer
 
 Usage:
   kvdiff -- <command...>       Wrap an agent CLI (claude, codex, gemini, opencode)
@@ -169,11 +169,7 @@ async function main(): Promise<void> {
       upstreamGemini: args.upstreamGemini,
       upstreamLocal: args.upstreamLocal,
       onTurnRecorded: (turn) => {
-        const hitPct = Math.round(turn.diagnosis.cacheHitRate * 100);
-        const tag = turn.diagnosis.kind !== "NONE" && turn.diagnosis.kind !== "FIRST_TURN" ? ` ⚠ ${turn.diagnosis.kind}` : "";
-        process.stderr.write(
-          `[kvdiff] Turn #${turn.turnIndex} (${turn.provider}/${turn.model}) | Hit ${hitPct}% | $${turn.costUsd.toFixed(4)}${tag}\n`
-        );
+        process.stderr.write(`${formatTurnLine(turn)}\n`);
       },
     });
     console.log(`[kvdiff] Listening on ${proxy.url} (${args.heal ? "HEAL ON" : "strict passthrough"})`);

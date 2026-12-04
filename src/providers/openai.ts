@@ -14,6 +14,8 @@ export function parseOpenAiUsage(bodyOrSseEvents: unknown): TokenUsage {
   let totalPrompt = 0;
   let cacheRead = 0;
   let outputTokens = 0;
+  let promptMs: number | undefined;
+  let promptEvalTokens: number | undefined;
 
   const inspectObject = (obj: Record<string, unknown> | null): void => {
     if (!obj) return;
@@ -33,6 +35,12 @@ export function parseOpenAiUsage(bodyOrSseEvents: unknown): TokenUsage {
       if (cached > 0) cacheRead = cached;
     }
 
+    if (timings) {
+      // llama.cpp: prompt_n tokens were evaluated (not cached) in prompt_ms milliseconds.
+      if (typeof timings.prompt_ms === "number" && Number.isFinite(timings.prompt_ms)) promptMs = timings.prompt_ms;
+      if (typeof timings.prompt_n === "number" && Number.isFinite(timings.prompt_n)) promptEvalTokens = timings.prompt_n;
+    }
+
     if (timings && typeof timings.cache_n === "number") {
       cacheRead = Math.max(cacheRead, num(timings.cache_n));
       if (totalPrompt === 0 && typeof timings.prompt_n === "number") {
@@ -50,11 +58,14 @@ export function parseOpenAiUsage(bodyOrSseEvents: unknown): TokenUsage {
   }
 
   const inputTokens = Math.max(0, totalPrompt - cacheRead);
-  return {
+  const result: TokenUsage = {
     inputTokens,
     cacheReadTokens: cacheRead,
     cacheWriteTokens: 0,
     outputTokens,
     totalPromptTokens: totalPrompt,
   };
+  if (promptMs !== undefined) result.promptMs = promptMs;
+  if (promptEvalTokens !== undefined) result.promptEvalTokens = promptEvalTokens;
+  return result;
 }

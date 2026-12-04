@@ -1,12 +1,31 @@
 import type { CacheBreakKind, CacheDiagnosis, ProviderKind, TokenUsage, TurnRecord } from "../types.js";
 import { findByteLcp } from "./lcp.js";
 import { byteOffsetToJsonPath } from "./jsonpath.js";
+import { findSectionBreak, type BreakSection } from "./sections.js";
 import { estimateCost } from "../pricing.js";
 
-const ANTHROPIC_DEFAULT_TTL_MS = 300_000; // 5 minutes
+const MINUTE_MS = 60_000;
 const OPENAI_MIN_CACHE_TOKENS = 1_024;
 const GEMINI_FLASH_MIN_CACHE_TOKENS = 1_024;
 const GEMINI_PRO_MIN_CACHE_TOKENS = 2_048;
+
+/**
+ * Tokens a healthy turn may lose against the previous prompt before it is flagged.
+ * OpenAI caches in 128-token blocks and Gemini's implicit cache is coarse, so they
+ * get a wider floor. On top of the floor, 5% of the previous prompt is tolerated.
+ */
+const LOSS_FLOOR_TOKENS: Record<ProviderKind, number> = {
+  anthropic: 64,
+  openai: 160,
+  gemini: 256,
+  "local-openai": 64,
+};
+const LOSS_FRACTION = 0.05;
+
+/** Below this share of the previous prompt, a turn counts as a full miss (local: "the whole cache was dropped"). */
+const LOCAL_DROPPED_FRACTION = 0.1;
+/** Unchanged prompt bytes before a break that should have survived on a dense-attention model (~64 tokens). */
+const HYBRID_MIN_STABLE_BYTES = 256;
 
 function safeJsonParse(raw: string): Record<string, unknown> | null {
   try {
@@ -63,23 +82,57 @@ function sameMultisetDifferentOrder(a: string[], b: string[]): boolean {
   return sortedA.every((v, idx) => v === sortedB[idx]);
 }
 
-function isOnlyAppendedTurn(prevObj: Record<string, unknown> | null, currObj: Record<string, unknown> | null, jsonPath: string | null): boolean {
-  if (!prevObj || !currObj || !jsonPath) return false;
-  const key = Array.isArray(prevObj.messages)
-    ? "messages"
-    : Array.isArray(prevObj.contents)
-      ? "contents"
-      : Array.isArray(prevObj.input)
-        ? "input"
-        : null;
-  if (!key) return false;
-  const prevLen = (prevObj[key] as unknown[]).length;
-  const match = new RegExp(`^\\$\\.${key}\\[(\\d+)\\]`).exec(jsonPath);
-  if (!match) {
-    // Also check divergence right at the closing bracket of the conversation array
-    return jsonPath === `$.${key}` && Array.isArray(currObj[key]) && (currObj[key] as unknown[]).length > prevLen;
+/** Provider cache lifetime in ms, or null when the provider has no time-based expiry (local servers). */
+export function cacheTtlMs(provider: ProviderKind, body: Record<string, unknown> | null): number | null {
+  if (provider === "local-openai") return null;
+  if (provider === "anthropic") {
+    // cache_control: {type: "ephemeral", ttl: "1h"} extends the default 5 minutes.
+    const raw = body ? JSON.stringify(body) : "";
+    return /"ttl"\s*:\s*"1h"/.test(raw) ? 60 * MINUTE_MS : 5 * MINUTE_MS;
   }
-  return Number(match[1]) >= prevLen;
+  if (provider === "openai") {
+    // In-memory retention is 5 to 10 minutes of inactivity; extended retention keeps prefixes up to 24h.
+    return body?.prompt_cache_retention === "24h" ? 24 * 60 * MINUTE_MS : 5 * MINUTE_MS;
+  }
+  return 5 * MINUTE_MS;
+}
+
+function formatTtl(ms: number): string {
+  return ms >= 60 * MINUTE_MS ? `${Math.round(ms / (60 * MINUTE_MS))}h` : `${Math.round(ms / MINUTE_MS)}m`;
+}
+
+function fmtInt(n: number): string {
+  return Math.round(n).toLocaleString("en-US");
+}
+
+export function formatSeconds(ms: number): string {
+  return ms >= 10_000 ? `${(ms / 1000).toFixed(0)} s` : `${(ms / 1000).toFixed(1)} s`;
+}
+
+interface LocatedBreak {
+  section: BreakSection | null;
+  byteOffset: number | null;
+  jsonPath: string | null;
+  prevSnippet: string;
+  currSnippet: string;
+  appendOnly: boolean;
+  stablePrefixBytes: number;
+}
+
+/** Fallback for bodies that are not JSON objects: first differing raw byte. */
+function locateRawBreak(prevBuf: Buffer, currBuf: Buffer): LocatedBreak {
+  const lcp = findByteLcp(prevBuf, currBuf);
+  const jsonPath = lcp.byteOffset !== null ? byteOffsetToJsonPath(currBuf, lcp.byteOffset) : null;
+  const appendOnly = lcp.byteOffset === null || lcp.byteOffset >= prevBuf.length;
+  return {
+    section: appendOnly ? null : "history",
+    byteOffset: lcp.byteOffset,
+    jsonPath,
+    prevSnippet: lcp.prevSnippet,
+    currSnippet: lcp.currSnippet,
+    appendOnly,
+    stablePrefixBytes: lcp.byteOffset ?? prevBuf.length,
+  };
 }
 
 export function diagnoseCacheBreak(params: {
@@ -105,94 +158,167 @@ export function diagnoseCacheBreak(params: {
       summary: "Initial turn: warming the prompt cache prefix.",
       wastedUsd: 0,
       cacheHitRate,
+      wastedTokens: 0,
+      wastedMs: null,
     };
   }
 
-  // Check if cache actually hit strongly (normal append)
   const prevBuf = Buffer.from(prevTurn.rawRequestBody, "utf8");
-  const lcp = findByteLcp(prevBuf, currBody);
-  const jsonPath = lcp.byteOffset !== null ? byteOffsetToJsonPath(currBody, lcp.byteOffset) : null;
+  const located: LocatedBreak = findSectionBreak(provider, prevBuf, currBody) ?? locateRawBreak(prevBuf, currBody);
 
   const prevObj = safeJsonParse(prevTurn.rawRequestBody);
   const currObj = safeJsonParse(currBody.toString("utf8"));
+  const isLocal = provider === "local-openai";
+
+  const totalPrompt =
+    currUsage.totalPromptTokens > 0
+      ? currUsage.totalPromptTokens
+      : currUsage.inputTokens + currUsage.cacheReadTokens + currUsage.cacheWriteTokens;
+  const lostTokens =
+    expectedCacheable > 0 ? Math.max(0, Math.min(expectedCacheable, totalPrompt) - currUsage.cacheReadTokens) : 0;
+  const allowedLoss = Math.max(LOSS_FLOOR_TOKENS[provider], Math.round(expectedCacheable * LOSS_FRACTION));
 
   const isHealthyHit =
-    currUsage.cacheReadTokens > 0 &&
-    (expectedCacheable === 0 || currUsage.cacheReadTokens >= expectedCacheable * 0.6);
+    currUsage.cacheReadTokens > 0 && (expectedCacheable === 0 || lostTokens <= allowedLoss);
+
+  const base = {
+    byteOffset: located.byteOffset,
+    jsonPath: located.jsonPath,
+    prevSnippet: located.prevSnippet,
+    currSnippet: located.currSnippet,
+    cacheHitRate,
+  };
 
   if (isHealthyHit) {
+    const reuse = isLocal
+      ? ` Reused ${fmtInt(currUsage.cacheReadTokens)} of ${fmtInt(totalPrompt)} prompt tokens.`
+      : "";
     return {
+      ...base,
       kind: "NONE",
-      byteOffset: lcp.byteOffset,
-      jsonPath,
-      prevSnippet: lcp.prevSnippet,
-      currSnippet: lcp.currSnippet,
-      summary: `Cache hit (${Math.round(cacheHitRate * 100)}%): prefix stayed stable.`,
+      summary: `Cache hit (${Math.round(cacheHitRate * 100)}%): prefix stayed stable.${reuse}`,
       wastedUsd: 0,
-      cacheHitRate,
+      wastedTokens: 0,
+      wastedMs: null,
     };
   }
 
-  // Classify root cause when cache missed or dropped sharply
+  // Re-read cost: tokens, and time when the server reports prompt timings (llama.cpp).
+  const wastedTokens = lostTokens;
+  let wastedMs: number | null = null;
+  if (
+    wastedTokens > 0 &&
+    typeof currUsage.promptMs === "number" &&
+    currUsage.promptMs > 0 &&
+    typeof currUsage.promptEvalTokens === "number" &&
+    currUsage.promptEvalTokens > 0
+  ) {
+    wastedMs = Math.round(currUsage.promptMs * Math.min(1, wastedTokens / currUsage.promptEvalTokens));
+  }
+
+  // "Partial" only when a meaningful share survived; 22 of 2,737 tokens is a miss.
+  const partial = expectedCacheable > 0 && currUsage.cacheReadTokens >= expectedCacheable * LOCAL_DROPPED_FRACTION;
+  const reread =
+    wastedTokens > 0
+      ? ` Re-read ${fmtInt(wastedTokens)} of ${fmtInt(Math.min(expectedCacheable, totalPrompt))} previously cached tokens${wastedMs !== null ? ` (${formatSeconds(wastedMs)})` : ""}.`
+      : "";
+  const lead = (text: string): string => (partial ? `Partial hit: ${text}` : text);
+  const where = `${located.jsonPath ?? "$"} (byte ${located.byteOffset ?? 0})`;
+
   let kind: CacheBreakKind = "UNKNOWN";
-  let summary = `Cache miss at byte ${lcp.byteOffset ?? 0} (${jsonPath ?? "$"}).`;
+  let summary = lead(`Cache miss at ${where}.`);
+  let fullReprocess = false;
+
+  const ttl = cacheTtlMs(provider, currObj ?? prevObj);
+  const gapMs = currTimestampMs - prevTurn.timestampMs;
 
   if (currModel !== prevTurn.model) {
     kind = "MODEL_CHANGED";
     summary = `Model switched from ${prevTurn.model} to ${currModel}, invalidating KV prefix.`;
   } else if (
-    (provider === "openai" && currUsage.totalPromptTokens > 0 && currUsage.totalPromptTokens < OPENAI_MIN_CACHE_TOKENS) ||
+    (provider === "openai" && totalPrompt > 0 && totalPrompt < OPENAI_MIN_CACHE_TOKENS) ||
     (provider === "gemini" &&
-      currUsage.totalPromptTokens > 0 &&
-      currUsage.totalPromptTokens < (/flash/i.test(currModel) ? GEMINI_FLASH_MIN_CACHE_TOKENS : GEMINI_PRO_MIN_CACHE_TOKENS))
+      totalPrompt > 0 &&
+      totalPrompt < (/flash/i.test(currModel) ? GEMINI_FLASH_MIN_CACHE_TOKENS : GEMINI_PRO_MIN_CACHE_TOKENS))
   ) {
     kind = "PREFIX_TOO_SHORT";
-    summary = `Prompt (${currUsage.totalPromptTokens} tokens) is below ${provider} minimum implicit-cache prefix threshold.`;
-  } else if (jsonPath?.startsWith("$.tools")) {
+    summary = `Prompt (${totalPrompt} tokens) is below ${provider} minimum implicit-cache prefix threshold.`;
+  } else if (located.section === "tools") {
     const prevTools = extractToolNames(provider, prevObj);
     const currTools = extractToolNames(provider, currObj);
     if (sameMultisetDifferentOrder(prevTools, currTools)) {
       kind = "TOOL_REORDER";
-      summary = `Tool definitions reordered at ${jsonPath} (byte ${lcp.byteOffset}). Enable --heal to sort tools deterministically.`;
+      summary = lead(`Tool definitions reordered at ${where}. Enable --heal to sort tools deterministically.`);
     } else {
       kind = "TOOL_MUTATED";
-      summary = `Tool schema or description mutated at ${jsonPath} (byte ${lcp.byteOffset}).`;
+      summary = lead(`Tool schema or description mutated at ${where}.`);
     }
-  } else if (
-    jsonPath?.startsWith("$.system") ||
-    jsonPath?.startsWith("$.systemInstruction") ||
-    jsonPath?.startsWith("$.instructions") ||
-    jsonPath === "$.messages[0]" ||
-    jsonPath?.startsWith("$.messages[0].") ||
-    jsonPath === "$.input[0]" ||
-    jsonPath?.startsWith("$.input[0].")
-  ) {
+  } else if (located.section === "system") {
     kind = "VOLATILE_SYSTEM";
-    summary = `System prompt changed at ${jsonPath} (byte ${lcp.byteOffset}). Check for timestamps, UUIDs, or dynamic state.`;
-  } else if (
-    (lcp.byteOffset === null || isOnlyAppendedTurn(prevObj, currObj, jsonPath)) &&
-    currUsage.cacheReadTokens === 0 &&
-    currTimestampMs - prevTurn.timestampMs > ANTHROPIC_DEFAULT_TTL_MS
-  ) {
-    kind = "TTL_EXPIRED";
-    const gapSec = Math.round((currTimestampMs - prevTurn.timestampMs) / 1000);
-    summary = `Prefix bytes matched, but ${gapSec}s elapsed since previous turn (>5m cache TTL).`;
-  } else if (
-    !isOnlyAppendedTurn(prevObj, currObj, jsonPath) &&
-    (jsonPath?.startsWith("$.messages[") || jsonPath?.startsWith("$.contents[") || jsonPath?.startsWith("$.input["))
-  ) {
+    summary = lead(`System prompt changed at ${where}. Check for timestamps, UUIDs, or dynamic state.`);
+  } else if (located.section === "history") {
     kind = "HISTORY_MUTATED";
-    summary = `Earlier conversation history mutated at ${jsonPath} (byte ${lcp.byteOffset}).`;
+    summary = lead(`Earlier conversation history mutated at ${where}.`);
+  } else if (located.appendOnly) {
+    // The cached prefix is byte-identical; the miss came from outside the request body.
+    if (ttl !== null && gapMs > ttl && currUsage.cacheReadTokens === 0) {
+      kind = "TTL_EXPIRED";
+      summary = `Prefix bytes matched, but ${Math.round(gapMs / 1000)}s elapsed since previous turn (>${formatTtl(ttl)} ${provider} cache TTL).`;
+    } else if (isLocal) {
+      const dropped = expectedCacheable > 0 && currUsage.cacheReadTokens < expectedCacheable * LOCAL_DROPPED_FRACTION;
+      if (dropped) {
+        kind = "SLOT_EVICTED";
+        summary =
+          "Prefix bytes matched, but the local server reused almost nothing from its cache. Local servers have no TTL: " +
+          "the KV slot was most likely taken by another request, the server restarted, or the cache was evicted. " +
+          "Pin the session to one slot (llama.cpp id_slot) or give each agent its own slot (--parallel).";
+      } else {
+        summary = lead(
+          "Prefix bytes matched, but the local server re-read part of the cached prompt. " +
+            "Likely causes: the context window filled and shifted, or the chat template renders earlier turns differently once new ones are added."
+        );
+      }
+    } else if (provider === "anthropic") {
+      kind = "LOOKBACK_MISS";
+      summary = lead(
+        "Prefix bytes matched, but the cache covered less of the prompt than before. " +
+          "Put a cache_control breakpoint on the last message; Anthropic only looks back 20 content blocks from each breakpoint."
+      );
+    } else if (provider === "openai") {
+      summary = lead(
+        "Prefix bytes matched, but OpenAI did not serve it from cache. " +
+          "Implicit caching routes by a hash of the first tokens; set prompt_cache_key to keep a session on one cache."
+      );
+    } else {
+      summary = lead(`Prefix bytes matched, but the implicit cache was not used (best effort on ${provider}).`);
+    }
   }
 
+  // Hybrid / recurrent attention: llama.cpp cannot roll those layers back to a partial prefix,
+  // so any change throws away the whole cache even when most of the prompt is unchanged.
+  if (
+    isLocal &&
+    located.section !== null &&
+    kind !== "MODEL_CHANGED" &&
+    currUsage.cacheReadTokens === 0 &&
+    expectedCacheable > 0 &&
+    located.stablePrefixBytes >= HYBRID_MIN_STABLE_BYTES
+  ) {
+    fullReprocess = true;
+    summary +=
+      ` The server reused 0 tokens although about ${fmtInt(located.stablePrefixBytes)} bytes before the change were identical:` +
+      " this is how hybrid or recurrent-attention models (Qwen 3.5, Qwen 4 and similar) behave in llama.cpp, so any change re-reads the whole prompt. Keep the prefix byte-stable.";
+  }
+
+  summary += reread;
+
   return {
+    ...base,
     kind,
-    byteOffset: lcp.byteOffset,
-    jsonPath,
-    prevSnippet: lcp.prevSnippet,
-    currSnippet: lcp.currSnippet,
     summary,
     wastedUsd: kind === "PREFIX_TOO_SHORT" ? 0 : wastedUsd,
-    cacheHitRate,
+    wastedTokens: kind === "PREFIX_TOO_SHORT" ? 0 : wastedTokens,
+    wastedMs: kind === "PREFIX_TOO_SHORT" ? null : wastedMs,
+    ...(fullReprocess ? { fullReprocess: true } : {}),
   };
 }

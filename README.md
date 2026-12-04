@@ -122,14 +122,56 @@ Then point your client base URL:
 
 ---
 
+## Local llama.cpp / vLLM
+
+```bash
+llama-server -m your-model.gguf --port 8080
+npx @drod915/kvdiff serve --upstream-local http://127.0.0.1:8080
+# then point your agent at OPENAI_BASE_URL=http://127.0.0.1:4318/v1
+```
+
+Local tokens cost $0, so kvdiff shows what a cache break costs you locally: how many cached tokens had to be read again and, from llama.cpp's own `timings`, how long that took. The serve log prints it per turn:
+
+```text
+[kvdiff] Turn #3 (local-openai/qwen3.5-9b) | Hit 0% | $0.0000 | re-read 1,521 tok (64 s) ⚠ TOOL_REORDER at $.tools[0].function.name (whole cache dropped: hybrid model?)
+```
+
+Measured on 2026-12-04 with kvdiff 0.1.2 in front of llama.cpp (LM Studio's CPU AVX2 build, one slot, temperature 0, 4 tools, about 2,700 prompt tokens for the 1.5B and 1,500 for the 9B). Token counts and times are llama.cpp's own `timings.cache_n` and `prompt_ms`:
+
+| Model | Turn | Tokens reused | Prompt time | kvdiff says |
+|---|---|---|---|---|
+| Qwen2.5-Coder 1.5B (dense) | normal append | 2,717 of 2,737 | 0.35 s | `NONE`, 99% hit |
+| Qwen2.5-Coder 1.5B (dense) | timestamp changed in system prompt | 22 of 2,755 | 23.2 s | `VOLATILE_SYSTEM` at `$.messages[0].content`, re-read 2,715 tok |
+| Qwen2.5-Coder 1.5B (dense) | tools reordered | 2,411 of 2,793 | 3.6 s | `TOOL_REORDER` (partial hit), re-read 363 tok |
+| Qwen2.5-Coder 1.5B (dense) | tools reordered, through `--heal` | 2,733 of 2,752 | 0.33 s | `NONE`, 99% hit |
+| Qwen3.5 9B (hybrid) | normal append | 1,495 of 1,521 | 2.6 s | `NONE`, 98% hit |
+| Qwen3.5 9B (hybrid) | tools reordered | **0** of 1,542 | **65.2 s** | `TOOL_REORDER`, whole cache dropped (hybrid note), re-read 1,521 tok (64 s) |
+| Qwen3.5 9B (hybrid) | timestamp changed in system prompt | **0** of 1,583 | **66.1 s** | `VOLATILE_SYSTEM` at `$.messages[0].content`, re-read 1,563 tok (65 s) |
+| Qwen3.5 9B (hybrid) | tools reordered, through `--heal` | 1,517 of 1,542 | 1.8 s | `NONE`, 98% hit |
+
+What the numbers say:
+
+- **Dense models** keep the cache up to the first changed token, so a change late in the prompt only costs what follows it.
+- **Hybrid-attention models** (Qwen 3.5; Qwen 4 is reported to use the same design, not measured here) lose the whole cache on any change: 0 tokens reused and 65 s for a turn that takes 2.6 s when the cache holds. kvdiff says so in the diagnosis when a local turn reuses 0 tokens after a change well into the prompt. Newer llama.cpp builds with context checkpoints may soften this.
+- **Keep timestamps, UUIDs and other per-turn state out of the system prompt.** Put them in the latest user message instead.
+- **Use `--heal`** if your agent's tool list can come back in a different order (MCP servers reconnecting). It sorts tools deterministically before the request reaches llama.cpp.
+- **There is no TTL locally.** A miss after a pause means the KV slot was reused or evicted; kvdiff reports `SLOT_EVICTED` instead of `TTL_EXPIRED`.
+- **vLLM** reports cached tokens in `usage.prompt_tokens_details.cached_tokens` when started with `--enable-prompt-tokens-details`, and no prompt timings, so kvdiff shows re-read tokens without seconds. The vLLM path was not part of this live test.
+
 ## What `kvdiff` Catches
+
+kvdiff compares the cache-relevant parts of each request in the order the provider renders them (Anthropic: tools, system, messages; OpenAI and llama.cpp chat: system message, tools, conversation; Gemini: systemInstruction, tools, contents), so the JSON key order your SDK uses does not hide a break. A turn that re-reads more than a small margin of the previous prompt is flagged even when most of the cache survived.
+
 
 | Break Kind | What Happened on the Wire | Fix |
 |---|---|---|
 | `TOOL_REORDER` | MCP servers reconnected or registered tools in non-deterministic order | Pass `--heal` to sort `tools[]` (and Gemini `functionDeclarations[]`) deterministically |
 | `TOOL_MUTATED` | A dynamic tool description or schema field changed mid-session | Pin static tool descriptions outside the cached prefix |
 | `VOLATILE_SYSTEM` | A timestamp, UUID, or mutable status string landed inside `$.system` / `$.systemInstruction` | Move dynamic metadata into the trailing user turn |
-| `TTL_EXPIRED` | Bytes matched 100%, but `>5m` elapsed between turns | Keep interactive sessions warm or opt into extended TTL |
+| `HISTORY_MUTATED` | An earlier message was edited, dropped or compacted | Append new turns instead of rewriting old ones |
+| `TTL_EXPIRED` | Bytes matched 100%, but the provider's cache lifetime passed (Anthropic 5m, or 1h with `ttl: "1h"`; OpenAI 5m, or 24h with `prompt_cache_retention`) | Keep interactive sessions warm or opt into extended TTL |
+| `LOOKBACK_MISS` | Anthropic: bytes matched but less of the prompt was read from cache than before | Put a `cache_control` breakpoint on the last message (lookback is 20 blocks) |
+| `SLOT_EVICTED` | Local server: bytes matched but almost nothing was reused (local servers have no TTL) | Another request took the KV slot; pin `id_slot` or add `--parallel` slots |
 | `MODEL_CHANGED` | Model name switched mid-session | Keep one model per cache prefix |
 | `PREFIX_TOO_SHORT` | Prompt fell under OpenAI (`1,024`) or Gemini (`1,024`/`2,048`) implicit-cache floor | Expected until context grows past threshold |
 

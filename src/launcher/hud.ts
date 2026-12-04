@@ -1,4 +1,41 @@
-import type { TurnRecord } from "../types.js";
+import type { CacheDiagnosis, TurnRecord } from "../types.js";
+
+function fmtInt(n: number): string {
+  return Math.round(n).toLocaleString("en-US");
+}
+
+function fmtSec(ms: number): string {
+  return ms >= 10_000 ? `${(ms / 1000).toFixed(0)} s` : `${(ms / 1000).toFixed(1)} s`;
+}
+
+function isBreak(d: CacheDiagnosis): boolean {
+  return d.kind !== "NONE" && d.kind !== "FIRST_TURN";
+}
+
+/** "re-read 1,583 tok (51 s)" for turns that re-read cached tokens, or "" when nothing was lost. */
+export function formatReread(d: CacheDiagnosis): string {
+  const tokens = d.wastedTokens ?? 0;
+  if (tokens <= 0) return "";
+  const time = typeof d.wastedMs === "number" && d.wastedMs > 0 ? ` (${fmtSec(d.wastedMs)})` : "";
+  return `re-read ${fmtInt(tokens)} tok${time}`;
+}
+
+/** One stderr line per recorded turn in serve mode. */
+export function formatTurnLine(turn: TurnRecord): string {
+  const d = turn.diagnosis;
+  const parts = [
+    `[kvdiff] Turn #${turn.turnIndex} (${turn.provider}/${turn.model})`,
+    `Hit ${Math.round(d.cacheHitRate * 100)}%`,
+    `$${turn.costUsd.toFixed(4)}`,
+  ];
+  if (d.wastedUsd > 0) parts.push(`wasted -$${d.wastedUsd.toFixed(4)}`);
+  const reread = formatReread(d);
+  if (reread) parts.push(reread);
+  let line = parts.join(" | ");
+  if (isBreak(d)) line += ` ⚠ ${d.kind}${d.jsonPath ? ` at ${d.jsonPath}` : ""}`;
+  if (d.fullReprocess) line += " (whole cache dropped: hybrid model?)";
+  return line;
+}
 
 export function formatExitSummary(turns: TurnRecord[], uiUrl: string): string {
   const count = turns.length;
@@ -17,17 +54,30 @@ export function formatExitSummary(turns: TurnRecord[], uiUrl: string): string {
       : turns[0].diagnosis.cacheHitRate;
   const totalCost = turns.reduce((acc, t) => acc + t.costUsd, 0);
   const totalWasted = turns.reduce((acc, t) => acc + t.diagnosis.wastedUsd, 0);
-  const breaks = turns.filter((t) => t.diagnosis.kind !== "NONE" && t.diagnosis.kind !== "FIRST_TURN");
-  const worst = [...breaks].sort((a, b) => b.diagnosis.wastedUsd - a.diagnosis.wastedUsd)[0];
+  const totalRereadTokens = turns.reduce((acc, t) => acc + (t.diagnosis.wastedTokens ?? 0), 0);
+  const totalRereadMs = turns.reduce((acc, t) => acc + (t.diagnosis.wastedMs ?? 0), 0);
+  const breaks = turns.filter((t) => isBreak(t.diagnosis));
+  const worst = [...breaks].sort(
+    (a, b) =>
+      b.diagnosis.wastedUsd - a.diagnosis.wastedUsd ||
+      (b.diagnosis.wastedTokens ?? 0) - (a.diagnosis.wastedTokens ?? 0)
+  )[0];
 
   const lines = [
     "",
     `[kvdiff] Session complete: ${count} turns | Avg Cache Hit: ${Math.round(avgHit * 100)}% | Spend: $${totalCost.toFixed(4)} | Wasted: $${totalWasted.toFixed(2)}`,
   ];
 
-  if (worst) {
+  if (totalRereadTokens > 0) {
     lines.push(
-      `[kvdiff] Worst break: Turn #${worst.turnIndex} (${worst.diagnosis.kind}) at ${worst.diagnosis.jsonPath ?? "$"} (byte ${worst.diagnosis.byteOffset ?? 0}) -> -$${worst.diagnosis.wastedUsd.toFixed(2)}`
+      `[kvdiff] Re-read after cache breaks: ${fmtInt(totalRereadTokens)} tokens${totalRereadMs > 0 ? ` (${fmtSec(totalRereadMs)} of prompt processing)` : ""}`
+    );
+  }
+
+  if (worst) {
+    const reread = formatReread(worst.diagnosis);
+    lines.push(
+      `[kvdiff] Worst break: Turn #${worst.turnIndex} (${worst.diagnosis.kind}) at ${worst.diagnosis.jsonPath ?? "$"} (byte ${worst.diagnosis.byteOffset ?? 0}) -> -$${worst.diagnosis.wastedUsd.toFixed(2)}${reread ? `, ${reread}` : ""}`
     );
   }
   lines.push(`[kvdiff] Inspect waterfall: ${uiUrl}`);

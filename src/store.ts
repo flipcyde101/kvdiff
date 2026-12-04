@@ -32,6 +32,8 @@ interface RawSessionAggRow {
   avg_cache_hit_rate: number | null;
   total_cost_usd: number | null;
   total_wasted_usd: number | null;
+  total_wasted_tokens: number | null;
+  total_wasted_ms: number | null;
   break_count: number | null;
 }
 
@@ -101,6 +103,8 @@ export class KvStore {
       avgCacheHitRate: 0,
       totalCostUsd: 0,
       totalWastedUsd: 0,
+      totalWastedTokens: 0,
+      totalWastedMs: 0,
       breakCount: 0,
     };
   }
@@ -159,6 +163,8 @@ export class KvStore {
           AVG(CASE WHEN t.turn_index > 1 THEN t.cache_hit_rate END) AS avg_cache_hit_rate,
           SUM(t.cost_usd) AS total_cost_usd,
           SUM(t.wasted_usd) AS total_wasted_usd,
+          SUM(COALESCE(json_extract(t.diagnosis_json, '$.wastedTokens'), 0)) AS total_wasted_tokens,
+          SUM(COALESCE(json_extract(t.diagnosis_json, '$.wastedMs'), 0)) AS total_wasted_ms,
           SUM(CASE WHEN t.break_kind NOT IN ('NONE', 'FIRST_TURN') THEN 1 ELSE 0 END) AS break_count
         FROM sessions s
         LEFT JOIN turns t ON t.session_id = s.id
@@ -177,6 +183,8 @@ export class KvStore {
       avgCacheHitRate: Number(r.avg_cache_hit_rate ?? 0),
       totalCostUsd: Number(r.total_cost_usd ?? 0),
       totalWastedUsd: Number(r.total_wasted_usd ?? 0),
+      totalWastedTokens: Number(r.total_wasted_tokens ?? 0),
+      totalWastedMs: Number(r.total_wasted_ms ?? 0),
       breakCount: Number(r.break_count ?? 0),
     }));
   }

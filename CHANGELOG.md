@@ -4,6 +4,25 @@ All notable changes to kvdiff are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-04
+
+Tested live against llama.cpp (Qwen2.5-Coder 1.5B dense and Qwen3.5 9B hybrid attention) and through a mock Anthropic upstream.
+
+### Fixed
+- A changed system prompt or reordered tool list is no longer hidden when the request body lists `messages` before `system` or `tools` (the Python SDK key order). kvdiff now compares the cache-relevant sections in each provider's render order (Anthropic: tools, system, messages; OpenAI and llama.cpp chat: system message, tools, conversation; Responses API: instructions, tools, input; Gemini: systemInstruction, tools, contents) and reports the earliest real break with its exact byte offset and JSONPath. Before, these breaks were reported as `UNKNOWN`, or as a healthy hit, at `$.messages[n]`.
+- Partial misses are no longer reported as healthy. A turn that re-reads more than a small margin of the previous prompt (5%, with a floor of 64 tokens, 160 for OpenAI's 128-token blocks and 256 for Gemini) is flagged with its cause. Before, a reorder that re-read 382 tokens printed "Cache hit (86%)".
+- `TTL_EXPIRED` is provider-specific: 5 minutes for Anthropic (1 hour when `cache_control` sets `ttl: "1h"`), 5 minutes for OpenAI (24 hours with `prompt_cache_retention: "24h"`), and never for local servers, which have no TTL.
+- Moving the Anthropic `cache_control` breakpoint to the newest message is not treated as a change.
+
+### Added
+- Local re-read cost. For llama.cpp and vLLM, where tokens cost $0, each turn records how many previously cached tokens were read again and, when llama.cpp reports `timings.prompt_ms`, how long that took. It shows in the serve-mode turn line (`re-read 1,542 tok (46 s)`), the exit summary, the waterfall waste column, the session KPI and the diff inspector.
+- Hybrid-attention note: when a local turn reuses 0 tokens after a change well past the start of the prompt, the diagnosis says this matches hybrid or recurrent-attention models (Qwen 3.5, Qwen 4 and similar) in llama.cpp, which re-read the whole prompt after any change.
+- `SLOT_EVICTED`: the prefix bytes matched but a local server reused almost nothing, so another request most likely took the KV slot.
+- `LOOKBACK_MISS` is now reported for Anthropic when the prefix matched but less of it was read from cache (breakpoint placement or the 20-block lookback).
+- OpenAI misses with an unchanged prefix suggest `prompt_cache_key`.
+- Section-aware diffing also covers the Responses API (`previous_response_id` turns are not compared), Gemini `system_instruction`, and llama.cpp `/completion` prompt strings.
+- README section "Local llama.cpp / vLLM" with measured dense vs hybrid numbers.
+
 ## [0.1.1] - 2026-11-29
 
 ### Fixed
@@ -32,6 +51,7 @@ First public release.
 - Local storage in `node:sqlite` with no native addons.
 - `kvdiff --demo`: seeded sessions that need no API keys.
 
-[Unreleased]: https://github.com/flipcyde101/kvdiff/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/flipcyde101/kvdiff/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/flipcyde101/kvdiff/releases/tag/v0.1.2
 [0.1.1]: https://github.com/flipcyde101/kvdiff/releases/tag/v0.1.1
 [0.1.0]: https://github.com/flipcyde101/kvdiff/releases/tag/v0.1.0

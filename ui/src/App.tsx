@@ -6,6 +6,41 @@ function formatUsd(n: number): string {
   return `$${n.toFixed(n >= 1 ? 2 : 4)}`;
 }
 
+export function formatTokens(n: number): string {
+  return Math.round(n).toLocaleString("en-US");
+}
+
+export function formatSeconds(ms: number): string {
+  return ms >= 10_000 ? `${(ms / 1000).toFixed(0)} s` : `${(ms / 1000).toFixed(1)} s`;
+}
+
+function isBreakTurn(t: TurnRecord): boolean {
+  return t.diagnosis.kind !== "NONE" && t.diagnosis.kind !== "FIRST_TURN";
+}
+
+/** Worst break by dollars, then by re-read tokens (local models cost $0 but still burn time). */
+function pickWorstBreak(list: TurnRecord[]): TurnRecord | undefined {
+  return [...list]
+    .filter(isBreakTurn)
+    .sort(
+      (a, b) =>
+        b.diagnosis.wastedUsd - a.diagnosis.wastedUsd ||
+        (b.diagnosis.wastedTokens ?? 0) - (a.diagnosis.wastedTokens ?? 0)
+    )[0];
+}
+
+/** Waste column: dollars for paid APIs, re-read tokens and time for local servers, else latency. */
+function formatTurnWaste(t: TurnRecord): string {
+  const d = t.diagnosis;
+  if (d.wastedUsd > 0) return `-${formatUsd(d.wastedUsd)}`;
+  const tokens = d.wastedTokens ?? 0;
+  if (tokens > 0) {
+    const time = typeof d.wastedMs === "number" && d.wastedMs > 0 ? ` \u00b7 ${formatSeconds(d.wastedMs)}` : "";
+    return `-${formatTokens(tokens)} tok${time}`;
+  }
+  return `${t.latencyMs}ms`;
+}
+
 export function App() {
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
@@ -34,9 +69,7 @@ export function App() {
       setSelectedTurnId((prev) => {
         if (preserveSelection && prev && tList.some((t) => t.id === prev)) return prev;
         // Auto-focus the worst cache break turn for instant 5-second clarity
-        const worstBreak = [...tList]
-          .filter((t) => t.diagnosis.kind !== "NONE" && t.diagnosis.kind !== "FIRST_TURN")
-          .sort((a, b) => b.diagnosis.wastedUsd - a.diagnosis.wastedUsd)[0];
+        const worstBreak = pickWorstBreak(tList);
         return worstBreak?.id ?? tList[tList.length - 1]?.id ?? null;
       });
     } catch {
@@ -57,9 +90,7 @@ export function App() {
     try {
       const tList = await fetchSessionTurns(id);
       setTurns(tList);
-      const worstBreak = [...tList]
-        .filter((t) => t.diagnosis.kind !== "NONE" && t.diagnosis.kind !== "FIRST_TURN")
-        .sort((a, b) => b.diagnosis.wastedUsd - a.diagnosis.wastedUsd)[0];
+      const worstBreak = pickWorstBreak(tList);
       setSelectedTurnId(worstBreak?.id ?? tList[tList.length - 1]?.id ?? null);
     } catch {
       // ignore transient errors
@@ -115,8 +146,18 @@ export function App() {
           <div class="kpi-card kpi-danger">
             <div class="kpi-label">Wasted on Cache Misses</div>
             <div class="kpi-value text-red">
-              {activeSession.totalWastedUsd > 0 ? `-${formatUsd(activeSession.totalWastedUsd)}` : "$0.00"}
+              {activeSession.totalWastedUsd > 0
+                ? `-${formatUsd(activeSession.totalWastedUsd)}`
+                : (activeSession.totalWastedTokens ?? 0) > 0
+                  ? `${formatTokens(activeSession.totalWastedTokens)} tok`
+                  : "$0.00"}
             </div>
+            {(activeSession.totalWastedTokens ?? 0) > 0 && (
+              <div class="kpi-sub">
+                {formatTokens(activeSession.totalWastedTokens)} tokens re-read
+                {(activeSession.totalWastedMs ?? 0) > 0 ? `, ${formatSeconds(activeSession.totalWastedMs)} of prompt processing` : ""}
+              </div>
+            )}
           </div>
         </section>
       )}
@@ -138,7 +179,7 @@ export function App() {
               </div>
             ) : (
               turns.map((t) => {
-                const isBreak = t.diagnosis.kind !== "NONE" && t.diagnosis.kind !== "FIRST_TURN";
+                const isBreak = isBreakTurn(t);
                 const total = Math.max(1, t.usage.totalPromptTokens);
                 const scale = (total / maxPrompt) * 100;
                 const readPct = (t.usage.cacheReadTokens / total) * scale;
@@ -174,7 +215,7 @@ export function App() {
                       )}
                     </span>
                     <span class="col-waste">
-                      {t.diagnosis.wastedUsd > 0 ? `-${formatUsd(t.diagnosis.wastedUsd)}` : `${t.latencyMs}ms`}
+                      {formatTurnWaste(t)}
                     </span>
                   </button>
                 );
