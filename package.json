@@ -16,7 +16,7 @@
     "node": ">=24.0.0"
   },
   "bin": {
-    "kvdiff": "./dist/cli.js"
+    "kvdiff": "dist/cli.js"
   },
   "files": [
     "dist",
