@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { diagnoseCacheBreak, cacheTtlMs } from "../src/diff/diagnose.js";
+import { diagnoseCacheBreak, cacheTtlMs, formatSeconds } from "../src/diff/diagnose.js";
 import { findSectionBreak, locateValueSpan, firstStructuralDiff, formatJsonPath } from "../src/diff/sections.js";
 import { parseOpenAiUsage } from "../src/providers/openai.js";
 import { formatTurnLine, formatExitSummary } from "../src/launcher/hud.js";
@@ -417,5 +417,36 @@ describe("llama.cpp timings and display", () => {
     expect(s.totalWastedTokens).toBe(2_000);
     expect(s.totalWastedMs).toBe(52_000);
     store.close();
+  });
+});
+
+describe("fallbacks and formatting boundaries", () => {
+  it("raw fallback: an appended non-JSON body is not a break, a mid-body edit is", () => {
+    const appended = run("local-openai", "m", "plain text prompt", "plain text prompt and more", usage(2_000, 0), 1_900);
+    expect(appended.kind).toBe("SLOT_EVICTED");
+    const identical = run("local-openai", "m", "plain text prompt", "plain text prompt", usage(2_000, 0), 1_900);
+    expect(identical.kind).toBe("SLOT_EVICTED");
+    expect(identical.byteOffset).toBeNull();
+    const edited = run("local-openai", "m", "plain text prompt", "plain TEXT prompt", usage(2_000, 0), 1_900);
+    expect(edited.kind).toBe("HISTORY_MUTATED");
+    expect(edited.byteOffset).toBe(6);
+    expect(edited.jsonPath).not.toBeNull();
+  });
+
+  it("sums input, cache read and cache write when the provider gives no prompt total", () => {
+    const turns = JSON.stringify({ model: "m", messages: [{ role: "user", content: "a" }] });
+    const next = JSON.stringify({ model: "m", messages: [{ role: "user", content: "a" }, { role: "user", content: "b" }] });
+    const d = run("anthropic", "m", turns, next, { inputTokens: 1_000, cacheReadTokens: 0, cacheWriteTokens: 1_000, outputTokens: 5, totalPromptTokens: 0 }, 2_000);
+    expect(d.wastedTokens).toBe(2_000);
+  });
+
+  it("formats seconds and TTLs at their boundaries", () => {
+    expect(formatSeconds(10_000)).toBe("10 s");
+    expect(formatSeconds(9_999)).toBe("10.0 s");
+    const prev1h = JSON.stringify({ model: "m", system: [{ type: "text", text: "s", cache_control: { type: "ephemeral", ttl: "1h" } }], messages: [] });
+    const d = run("anthropic", "m", prev1h, prev1h, usage(2_000, 0), 1_900, 61 * 60_000);
+    expect(d.summary).toContain("(>1h anthropic cache TTL)");
+    const d5 = run("anthropic", "m", JSON.stringify({ messages: [] }), JSON.stringify({ messages: [] }), usage(2_000, 0), 1_900, 6 * 60_000);
+    expect(d5.summary).toContain("(>5m anthropic cache TTL)");
   });
 });
