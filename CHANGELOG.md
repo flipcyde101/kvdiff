@@ -13,6 +13,7 @@ Tested live against llama.cpp (Qwen2.5-Coder 1.5B dense and Qwen3.5 9B hybrid at
 - Partial misses are no longer reported as healthy. A turn that re-reads more than a small margin of the previous prompt (5%, with a floor of 64 tokens, 160 for OpenAI's 128-token blocks and 256 for Gemini) is flagged with its cause. Before, a reorder that re-read 382 tokens printed "Cache hit (86%)".
 - `TTL_EXPIRED` is provider-specific: 5 minutes for Anthropic (1 hour when `cache_control` sets `ttl: "1h"`), 5 minutes for OpenAI (24 hours with `prompt_cache_retention: "24h"`), and never for local servers, which have no TTL.
 - Moving the Anthropic `cache_control` breakpoint to the newest message is not treated as a change.
+- Packaging: the `bin` path no longer starts with `./`. npm 11.17 drops such a `bin` entry when publishing, which would have broken `npx @drod915/kvdiff`.
 
 ### Added
 - Local re-read cost. For llama.cpp and vLLM, where tokens cost $0, each turn records how many previously cached tokens were read again and, when llama.cpp reports `timings.prompt_ms`, how long that took. It shows in the serve-mode turn line (`re-read 1,542 tok (46 s)`), the exit summary, the waterfall waste column, the session KPI and the diff inspector.
