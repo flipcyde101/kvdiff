@@ -22,7 +22,11 @@ export function formatSeconds(ms: number): string {
 }
 
 function isBreakTurn(t: TurnSummary): boolean {
-  return t.diagnosis.kind !== "NONE" && t.diagnosis.kind !== "FIRST_TURN";
+  return (
+    t.diagnosis.kind !== "NONE" &&
+    t.diagnosis.kind !== "FIRST_TURN" &&
+    t.diagnosis.kind !== "USAGE_UNAVAILABLE"
+  );
 }
 
 /** Worst break by dollars, then by re-read tokens (local models cost $0 but still burn time). */
@@ -54,10 +58,15 @@ export function App() {
   const activeSessionIdRef = useRef<string | null>(null);
   const [turns, setTurns] = useState<TurnSummary[]>([]);
   const [selectedTurnId, setSelectedTurnId] = useState<number | null>(null);
+  const [breaksOnly, setBreaksOnly] = useState(false);
+  const [modelFilter, setModelFilter] = useState<string>("all");
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [streamDisconnected, setStreamDisconnected] = useState(false);
 
   const loadAll = async (preserveSelection = true) => {
     try {
       const list = await fetchSessions();
+      setErrorMsg(null);
       setSessions(list);
       const currentActive = activeSessionIdRef.current;
       const targetId =
@@ -79,67 +88,82 @@ export function App() {
         const worstBreak = pickWorstBreak(tList);
         return worstBreak?.id ?? tList[tList.length - 1]?.id ?? null;
       });
-    } catch {
-      // ignore transient polling/network errors
+    } catch (err) {
+      setErrorMsg(`Unable to reach kvdiff proxy API (${(err as Error).message}).`);
     }
   };
 
   useEffect(() => {
     void loadAll(false);
-    return subscribeEvents((ev: TurnEventPayload) => {
-      if (!ev.turn || !ev.session) {
-        void loadAll(true);
-        return;
-      }
-
-      const incomingSession = ev.session;
-      const incomingTurn = ev.turn;
-
-      setSessions((prev) => {
-        const idx = prev.findIndex((s) => s.id === incomingSession.id);
-        if (idx >= 0) {
-          const next = [...prev];
-          next[idx] = incomingSession;
-          return next;
+    return subscribeEvents(
+      (ev: TurnEventPayload) => {
+        setErrorMsg(null);
+        if (!ev.turn || !ev.session) {
+          void loadAll(true);
+          return;
         }
-        return [incomingSession, ...prev];
-      });
 
-      const currentActive = activeSessionIdRef.current;
-      if (!currentActive) {
-        activeSessionIdRef.current = incomingSession.id;
-        setActiveSessionId(incomingSession.id);
-        setTurns([incomingTurn]);
-        setSelectedTurnId(incomingTurn.id);
-        return;
-      }
+        const incomingSession = ev.session;
+        const incomingTurn = ev.turn;
 
-      if (currentActive === incomingTurn.sessionId) {
-        setTurns((prev) => {
-          if (prev.some((t) => t.id === incomingTurn.id)) return prev;
-          return [...prev, incomingTurn];
+        setSessions((prev) => {
+          const idx = prev.findIndex((s) => s.id === incomingSession.id);
+          if (idx >= 0) {
+            const next = [...prev];
+            next[idx] = incomingSession;
+            return next;
+          }
+          return [incomingSession, ...prev];
         });
-        setSelectedTurnId((prev) => prev ?? incomingTurn.id);
-      }
-    });
+
+        const currentActive = activeSessionIdRef.current;
+        if (!currentActive) {
+          activeSessionIdRef.current = incomingSession.id;
+          setActiveSessionId(incomingSession.id);
+          setTurns([incomingTurn]);
+          setSelectedTurnId(incomingTurn.id);
+          return;
+        }
+
+        if (currentActive === incomingTurn.sessionId) {
+          setTurns((prev) => {
+            if (prev.some((t) => t.id === incomingTurn.id)) return prev;
+            return [...prev, incomingTurn];
+          });
+          setSelectedTurnId((prev) => prev ?? incomingTurn.id);
+        }
+      },
+      (connected) => setStreamDisconnected(!connected)
+    );
   }, []);
 
   const selectSession = async (id: string) => {
     activeSessionIdRef.current = id;
     setActiveSessionId(id);
+    setModelFilter("all");
     try {
       const tList = await fetchSessionTurns(id);
+      setErrorMsg(null);
       setTurns(tList);
       const worstBreak = pickWorstBreak(tList);
       setSelectedTurnId(worstBreak?.id ?? tList[tList.length - 1]?.id ?? null);
-    } catch {
-      // ignore transient errors
+    } catch (err) {
+      setErrorMsg(`Failed to load session turns (${(err as Error).message}).`);
     }
   };
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
+  const models = Array.from(new Set(turns.map((t) => t.model)));
+  const visibleTurns = turns.filter((t) => {
+    if (breaksOnly && !isBreakTurn(t)) return false;
+    if (modelFilter !== "all" && t.model !== modelFilter) return false;
+    return true;
+  });
   const selectedTurn = turns.find((t) => t.id === selectedTurnId) ?? null;
-  const maxPrompt = Math.max(1, ...turns.map((t) => t.usage.totalPromptTokens));
+  const maxPrompt = Math.max(1, ...visibleTurns.map((t) => t.usage.totalPromptTokens));
+  const displayHitRate = activeSession
+    ? (activeSession.weightedCacheHitRate ?? activeSession.avgCacheHitRate)
+    : 0;
 
   return (
     <div class="shell">
@@ -165,13 +189,25 @@ export function App() {
         </div>
       </header>
 
+      {(errorMsg || streamDisconnected) && (
+        <div class="error-banner" role="alert">
+          <span>{errorMsg ?? "Live SSE connection lost. Waiting to reconnect to kvdiff proxy..."}</span>
+          <button type="button" class="retry-btn" onClick={() => void loadAll(true)}>
+            Retry
+          </button>
+        </div>
+      )}
+
       {activeSession && (
         <section class="kpis">
           <div class="kpi-card">
-            <div class="kpi-label">Avg Cache Hit</div>
-            <div class={`kpi-value ${activeSession.avgCacheHitRate >= 0.8 ? "text-green" : "text-amber"}`}>
-              {Math.round(activeSession.avgCacheHitRate * 100)}%
+            <div class="kpi-label">Weighted Cache Hit</div>
+            <div class={`kpi-value ${displayHitRate >= 0.8 ? "text-green" : "text-amber"}`}>
+              {Math.round(displayHitRate * 100)}%
             </div>
+            {Math.round(displayHitRate * 100) !== Math.round(activeSession.avgCacheHitRate * 100) && (
+              <div class="kpi-sub">Turn avg: {Math.round(activeSession.avgCacheHitRate * 100)}%</div>
+            )}
           </div>
           <div class="kpi-card">
             <div class="kpi-label">Cache Breaks</div>
@@ -182,6 +218,13 @@ export function App() {
           <div class="kpi-card">
             <div class="kpi-label">Total Session Spend</div>
             <div class="kpi-value">{formatUsd(activeSession.totalCostUsd)}</div>
+            {((activeSession.cacheReadCostUsd ?? 0) > 0 || (activeSession.cacheWriteCostUsd ?? 0) > 0) && (
+              <div class="kpi-sub">
+                Read {formatUsd(activeSession.cacheReadCostUsd ?? 0)} · Write{" "}
+                {formatUsd(activeSession.cacheWriteCostUsd ?? 0)} · Uncached{" "}
+                {formatUsd(activeSession.uncachedInputCostUsd ?? 0)}
+              </div>
+            )}
           </div>
           <div class="kpi-card kpi-danger">
             <div class="kpi-label">Wasted on Cache Misses</div>
@@ -212,14 +255,52 @@ export function App() {
               <span><i class="swatch sw-red" /> Uncached Input</span>
             </div>
           </div>
+          {turns.length > 0 && (
+            <div class="filter-bar">
+              <button
+                type="button"
+                class={`filter-chip ${!breaksOnly ? "active" : ""}`}
+                onClick={() => setBreaksOnly(false)}
+              >
+                All ({turns.length})
+              </button>
+              <button
+                type="button"
+                class={`filter-chip ${breaksOnly ? "active" : ""}`}
+                onClick={() => setBreaksOnly(true)}
+              >
+                Breaks ({turns.filter(isBreakTurn).length})
+              </button>
+              {models.length > 1 && (
+                <select
+                  aria-label="Filter by model"
+                  class="filter-select"
+                  value={modelFilter}
+                  onChange={(e) => setModelFilter((e.target as HTMLSelectElement).value)}
+                >
+                  <option value="all">All models ({models.length})</option>
+                  {models.map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+          )}
           <div class="waterfall-list">
-            {turns.length === 0 ? (
+            {visibleTurns.length === 0 ? (
               <div class="empty-state">
-                Waiting for LLM API traffic on this proxy… Run <code>kvdiff -- claude</code> or <code>kvdiff --demo</code>.
+                {turns.length === 0 ? (
+                  <>Waiting for LLM API traffic on this proxy... Run <code>kvdiff -- claude</code> or <code>kvdiff --demo</code>.</>
+                ) : (
+                  <>No turns match the current filter.</>
+                )}
               </div>
             ) : (
-              turns.map((t) => {
+              visibleTurns.map((t) => {
                 const isBreak = isBreakTurn(t);
+                const isUnavailable = t.diagnosis.kind === "USAGE_UNAVAILABLE";
                 const total = Math.max(1, t.usage.totalPromptTokens);
                 const scale = (total / maxPrompt) * 100;
                 const readPct = (t.usage.cacheReadTokens / total) * scale;
@@ -242,14 +323,16 @@ export function App() {
                         <span class="bar-seg seg-red" style={{ width: `${uncachedPct}%` }} />
                       </span>
                     </span>
-                    <span class={`col-hit ${isBreak ? "text-red" : "text-green"}`}>
-                      {Math.round(t.diagnosis.cacheHitRate * 100)}%
+                    <span class={`col-hit ${isBreak ? "text-red" : isUnavailable ? "" : "text-green"}`}>
+                      {isUnavailable ? "n/a" : `${Math.round(t.diagnosis.cacheHitRate * 100)}%`}
                     </span>
                     <span class="col-status">
                       {t.healed ? (
                         <span class="pill pill-cyan">HEALED</span>
                       ) : isBreak ? (
                         <span class="pill pill-red">{t.diagnosis.kind}</span>
+                      ) : isUnavailable ? (
+                        <span class="pill pill-muted">NO USAGE</span>
                       ) : (
                         <span class="pill pill-muted">{t.diagnosis.kind === "FIRST_TURN" ? "WARM" : "HIT"}</span>
                       )}

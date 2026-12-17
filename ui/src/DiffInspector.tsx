@@ -1,3 +1,4 @@
+import { useState } from "preact/hooks";
 import type { TurnSummary } from "./api.js";
 import { highlightSnippetAt } from "../../src/diff/highlight.js";
 
@@ -8,6 +9,8 @@ interface Props {
 }
 
 export function DiffInspector({ turn }: Props) {
+  const [copied, setCopied] = useState(false);
+
   if (!turn) {
     return (
       <div class="inspector empty">
@@ -17,11 +20,21 @@ export function DiffInspector({ turn }: Props) {
   }
 
   const d = turn.diagnosis;
-  const isBreak = d.kind !== "NONE" && d.kind !== "FIRST_TURN";
+  const isBreak = d.kind !== "NONE" && d.kind !== "FIRST_TURN" && d.kind !== "USAGE_UNAVAILABLE";
   const prevDiff = highlightSnippetAt(d.prevSnippet, d.currSnippet, d.prevHighlightOffset);
   const currDiff = highlightSnippetAt(d.currSnippet, d.prevSnippet, d.currHighlightOffset);
   const prevTurnLabel =
     typeof d.prevTurnIndex === "number" ? `Turn #${d.prevTurnIndex}` : `Turn #${turn.turnIndex - 1}`;
+
+  const copyJsonReport = async () => {
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(turn, null, 2));
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // clipboard API unavailable in non-secure context
+    }
+  };
 
   return (
     <div class="inspector">
@@ -35,8 +48,11 @@ export function DiffInspector({ turn }: Props) {
           <span class="meta-chip">{turn.model}</span>
         </div>
         <div class="inspector-cost">
-          <span>Hit: <strong>{Math.round(d.cacheHitRate * 100)}%</strong></span>
-          <span>Cost: <strong>${turn.costUsd.toFixed(4)}</strong></span>
+          <span>Hit: <strong>{d.kind === "USAGE_UNAVAILABLE" ? "n/a" : `${Math.round(d.cacheHitRate * 100)}%`}</strong></span>
+          <span>
+            Cost: <strong>${turn.costUsd.toFixed(4)}</strong>
+            {d.pricingKnown === false && <span class="meta-chip">unknown rate</span>}
+          </span>
           {d.wastedUsd > 0 && (
             <span class="waste-text">Wasted: <strong>-${d.wastedUsd.toFixed(4)}</strong></span>
           )}
@@ -48,6 +64,9 @@ export function DiffInspector({ turn }: Props) {
               )}
             </span>
           )}
+          <button type="button" class="copy-btn" onClick={() => void copyJsonReport()}>
+            {copied ? "Copied!" : "Copy JSON"}
+          </button>
         </div>
       </div>
 

@@ -23,9 +23,15 @@ export async function fetchSessionTurns(sessionId: string): Promise<TurnSummary[
   return (await res.json()) as TurnSummary[];
 }
 
-export function subscribeEvents(onTurn: (ev: TurnEventPayload) => void): () => void {
+export function subscribeEvents(
+  onTurn: (ev: TurnEventPayload) => void,
+  onConnectionChange?: (connected: boolean) => void
+): () => void {
   const es = new EventSource("/__kvdiff/api/events");
+  es.onopen = () => onConnectionChange?.(true);
+  es.onerror = () => onConnectionChange?.(false);
   es.onmessage = (ev) => {
+    onConnectionChange?.(true);
     try {
       const data = JSON.parse(ev.data) as Partial<TurnEventPayload>;
       if (data.type === "turn" && typeof data.sessionId === "string") {
