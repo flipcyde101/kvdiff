@@ -1,5 +1,12 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import { fetchSessions, fetchSessionTurns, subscribeEvents, type SessionSummary, type TurnRecord } from "./api.js";
+import {
+  fetchSessions,
+  fetchSessionTurns,
+  subscribeEvents,
+  type SessionSummary,
+  type TurnEventPayload,
+  type TurnSummary,
+} from "./api.js";
 import { DiffInspector } from "./DiffInspector.js";
 
 function formatUsd(n: number): string {
@@ -14,12 +21,12 @@ export function formatSeconds(ms: number): string {
   return ms >= 10_000 ? `${(ms / 1000).toFixed(0)} s` : `${(ms / 1000).toFixed(1)} s`;
 }
 
-function isBreakTurn(t: TurnRecord): boolean {
+function isBreakTurn(t: TurnSummary): boolean {
   return t.diagnosis.kind !== "NONE" && t.diagnosis.kind !== "FIRST_TURN";
 }
 
 /** Worst break by dollars, then by re-read tokens (local models cost $0 but still burn time). */
-function pickWorstBreak(list: TurnRecord[]): TurnRecord | undefined {
+function pickWorstBreak(list: TurnSummary[]): TurnSummary | undefined {
   return [...list]
     .filter(isBreakTurn)
     .sort(
@@ -30,7 +37,7 @@ function pickWorstBreak(list: TurnRecord[]): TurnRecord | undefined {
 }
 
 /** Waste column: dollars for paid APIs, re-read tokens and time for local servers, else latency. */
-function formatTurnWaste(t: TurnRecord): string {
+function formatTurnWaste(t: TurnSummary): string {
   const d = t.diagnosis;
   if (d.wastedUsd > 0) return `-${formatUsd(d.wastedUsd)}`;
   const tokens = d.wastedTokens ?? 0;
@@ -45,7 +52,7 @@ export function App() {
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const activeSessionIdRef = useRef<string | null>(null);
-  const [turns, setTurns] = useState<TurnRecord[]>([]);
+  const [turns, setTurns] = useState<TurnSummary[]>([]);
   const [selectedTurnId, setSelectedTurnId] = useState<number | null>(null);
 
   const loadAll = async (preserveSelection = true) => {
@@ -79,8 +86,41 @@ export function App() {
 
   useEffect(() => {
     void loadAll(false);
-    return subscribeEvents(() => {
-      void loadAll(true);
+    return subscribeEvents((ev: TurnEventPayload) => {
+      if (!ev.turn || !ev.session) {
+        void loadAll(true);
+        return;
+      }
+
+      const incomingSession = ev.session;
+      const incomingTurn = ev.turn;
+
+      setSessions((prev) => {
+        const idx = prev.findIndex((s) => s.id === incomingSession.id);
+        if (idx >= 0) {
+          const next = [...prev];
+          next[idx] = incomingSession;
+          return next;
+        }
+        return [incomingSession, ...prev];
+      });
+
+      const currentActive = activeSessionIdRef.current;
+      if (!currentActive) {
+        activeSessionIdRef.current = incomingSession.id;
+        setActiveSessionId(incomingSession.id);
+        setTurns([incomingTurn]);
+        setSelectedTurnId(incomingTurn.id);
+        return;
+      }
+
+      if (currentActive === incomingTurn.sessionId) {
+        setTurns((prev) => {
+          if (prev.some((t) => t.id === incomingTurn.id)) return prev;
+          return [...prev, incomingTurn];
+        });
+        setSelectedTurnId((prev) => prev ?? incomingTurn.id);
+      }
     });
   }, []);
 

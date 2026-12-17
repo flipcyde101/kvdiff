@@ -32,6 +32,12 @@ export interface CacheDiagnosis {
   jsonPath: string | null;
   prevSnippet: string;
   currSnippet: string;
+  /** UTF-16 character index in prevSnippet where the divergent byte starts. */
+  prevHighlightOffset?: number | null;
+  /** UTF-16 character index in currSnippet where the divergent byte starts. */
+  currHighlightOffset?: number | null;
+  /** Turn index of the baseline turn this turn was compared against (null for FIRST_TURN). */
+  prevTurnIndex?: number | null;
   summary: string;
   wastedUsd: number;
   cacheHitRate: number;
@@ -60,6 +66,9 @@ export interface TurnRecord {
   diagnosis: CacheDiagnosis;
   rawRequestBody: string;
 }
+
+/** Lightweight turn representation returned to the UI and SSE stream (excludes rawRequestBody). */
+export type TurnSummary = Omit<TurnRecord, "rawRequestBody">;
 
 export interface SessionSummary {
   id: string;

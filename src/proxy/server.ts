@@ -19,6 +19,7 @@ import { parseAnthropicUsage } from "../providers/anthropic.js";
 import { parseOpenAiUsage } from "../providers/openai.js";
 import { extractGeminiModel, parseGeminiUsage } from "../providers/gemini.js";
 import { diagnoseCacheBreak } from "../diff/diagnose.js";
+import { extractConversationFingerprint } from "../diff/thread.js";
 import { healRequestPayload } from "../heal/canonicalize.js";
 import { estimateCost } from "../pricing.js";
 import { SseTeeParser } from "./sse.js";
@@ -60,7 +61,19 @@ const MIME_TYPES: Record<string, string> = {
   ".ico": "image/x-icon",
 };
 
-const NON_GENERATION_PATH_RE = /(?:\/count_tokens|:countTokens|\/embeddings)\b/i;
+const OPENAI_GENERATION_PATH_RE = /(?:^|\/)(?:chat\/completions|responses|completions|completion)$/i;
+const GEMINI_GENERATION_PATH_RE = /\/models\/[^/]+:(?:generateContent|streamGenerateContent)$/i;
+
+export function isGenerationEndpoint(provider: ProviderKind, pathname: string): boolean {
+  const clean = pathname.replace(/\/+$/, "") || "/";
+  if (provider === "anthropic") {
+    return /(?:^|\/)messages$/i.test(clean);
+  }
+  if (provider === "gemini") {
+    return GEMINI_GENERATION_PATH_RE.test(clean);
+  }
+  return OPENAI_GENERATION_PATH_RE.test(clean);
+}
 
 function normalizeIncomingUrl(rawUrl: string): { pathname: string; search: string; normalized: string } {
   const qIdx = rawUrl.indexOf("?");
@@ -73,8 +86,35 @@ function normalizeIncomingUrl(rawUrl: string): { pathname: string; search: strin
   return { pathname, search, normalized: `${pathname}${search}` };
 }
 
+function decodeQueryKey(segment: string): string {
+  const eqIdx = segment.indexOf("=");
+  const rawKey = eqIdx >= 0 ? segment.slice(0, eqIdx) : segment;
+  try {
+    return decodeURIComponent(rawKey.replace(/\+/g, " "));
+  } catch {
+    return rawKey;
+  }
+}
+
+function mergeUpstreamSearch(baseSearch: string, requestSearch: string): string {
+  const rawBase = baseSearch.startsWith("?") ? baseSearch.slice(1) : baseSearch;
+  const rawReq = requestSearch.startsWith("?") ? requestSearch.slice(1) : requestSearch;
+  if (!rawBase) return requestSearch;
+  if (!rawReq) return baseSearch;
+
+  const baseSegments = rawBase.split("&").filter(Boolean);
+  const reqSegments = rawReq.split("&").filter(Boolean);
+  if (baseSegments.length === 0) return requestSearch;
+  if (reqSegments.length === 0) return baseSearch;
+
+  const reqKeys = new Set(reqSegments.map(decodeQueryKey));
+  const keptBase = baseSegments.filter((seg) => !reqKeys.has(decodeQueryKey(seg)));
+  return `?${[...keptBase, ...reqSegments].join("&")}`;
+}
+
 function buildUpstreamUrl(upstreamBase: string, pathname: string, search: string, isClientBase = false): URL {
   const base = new URL(upstreamBase);
+  const baseSearch = base.search;
   const basePath = base.pathname.replace(/\/+$/, "");
   let reqPath = pathname;
 
@@ -87,8 +127,184 @@ function buildUpstreamUrl(upstreamBase: string, pathname: string, search: string
 
   const joinedPath = `${basePath}${reqPath.startsWith("/") ? reqPath : `/${reqPath}`}`.replace(/\/{2,}/g, "/");
   base.pathname = joinedPath;
-  base.search = search;
+  base.search = mergeUpstreamSearch(baseSearch, search);
   return base;
+}
+
+function unwrapIpv4MappedHost(host: string): string {
+  if (!host.startsWith("::ffff:")) return host;
+  const v4Part = host.slice(7);
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(v4Part)) {
+    return v4Part;
+  }
+  const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(v4Part);
+  if (!hexMatch) return host;
+  const hi = Number.parseInt(hexMatch[1], 16);
+  const lo = Number.parseInt(hexMatch[2], 16);
+  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+}
+
+function normalizeHostLiteral(rawHost: string): string {
+  const trimmed = rawHost.trim();
+  if (!trimmed) return "";
+  const unbracketed =
+    trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.slice(1, -1) : trimmed;
+  const lowered = unbracketed.toLowerCase();
+  const withoutTrailingDot = lowered.endsWith(".") ? lowered.slice(0, -1) : lowered;
+  const withoutZone = withoutTrailingDot.includes(":")
+    ? withoutTrailingDot.split("%")[0]
+    : withoutTrailingDot;
+  if (!withoutZone) return "";
+  let canonical = withoutZone;
+  try {
+    const parsedHost = new URL(
+      withoutZone.includes(":") ? `http://[${withoutZone}]` : `http://${withoutZone}`
+    ).hostname;
+    canonical =
+      parsedHost.startsWith("[") && parsedHost.endsWith("]")
+        ? parsedHost.slice(1, -1)
+        : parsedHost;
+  } catch {
+    // Keep normalized literal if not a URL-parseable host
+  }
+  return unwrapIpv4MappedHost(canonical);
+}
+
+function isIpv4Loopback(host: string): boolean {
+  if (!/^127(?:\.\d{1,3}){3}$/.test(host)) return false;
+  return host.split(".").every((octet) => Number(octet) <= 255);
+}
+
+function isLoopbackHost(host: string): boolean {
+  const norm = normalizeHostLiteral(host);
+  return norm === "localhost" || norm === "::1" || isIpv4Loopback(norm);
+}
+
+function isWildcardOrLoopbackHost(host: string): boolean {
+  return (
+    host === "localhost" ||
+    host === "0.0.0.0" ||
+    host === "::" ||
+    host === "::1" ||
+    isIpv4Loopback(host)
+  );
+}
+
+function canReachListenerHost(targetHost: string, listenerHost: string): boolean {
+  if (targetHost === listenerHost) return true;
+  if (targetHost === "localhost" || targetHost === "0.0.0.0" || targetHost === "::") {
+    return isWildcardOrLoopbackHost(listenerHost);
+  }
+  if (listenerHost === "localhost") return targetHost === "::1" || isIpv4Loopback(targetHost);
+  if (listenerHost === "0.0.0.0") return isIpv4Loopback(targetHost);
+  if (listenerHost === "::") return isWildcardOrLoopbackHost(targetHost);
+  return false;
+}
+
+function hostsCanShareListener(targetHost: string, listenerHosts: readonly string[]): boolean {
+  const th = normalizeHostLiteral(targetHost);
+  if (!th) return false;
+  return listenerHosts.some((rawLh) => {
+    const lh = normalizeHostLiteral(rawLh);
+    return Boolean(lh) && canReachListenerHost(th, lh);
+  });
+}
+
+function isSelfTargetUrl(url: string, listenerHosts: readonly string[], listenerPort: number): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  const defaultPort = parsed.protocol === "https:" ? 443 : 80;
+  const targetPort = parsed.port ? Number(parsed.port) : defaultPort;
+  return targetPort === listenerPort && hostsCanShareListener(parsed.hostname, listenerHosts);
+}
+
+function assertNoSelfTargetUpstream(
+  upstreams: ReadonlyArray<{ label: string; url: string | undefined }>,
+  listenerHosts: readonly string[],
+  listenerPort: number
+): void {
+  if (listenerPort <= 0) return;
+  for (const { label, url } of upstreams) {
+    if (url && isSelfTargetUrl(url, listenerHosts, listenerPort)) {
+      throw new Error(
+        `Refusing self-target ${label} upstream "${url}": matches local kvdiff listener (${listenerHosts[0]}:${listenerPort})`
+      );
+    }
+  }
+}
+
+function extractHostHeaderHostname(hostHeader: string | string[] | undefined): string | null {
+  const raw = (Array.isArray(hostHeader) ? hostHeader[0] : hostHeader ?? "").trim();
+  if (!raw) return null;
+  try {
+    return new URL(`http://${raw}`).hostname;
+  } catch {
+    return null;
+  }
+}
+
+function isAllowedInternalRequest(req: http.IncomingMessage, listenerHost: string): boolean {
+  if (!isLoopbackHost(listenerHost)) {
+    return true;
+  }
+  const hostname = extractHostHeaderHostname(req.headers.host);
+  if (!hostname || !isLoopbackHost(hostname)) {
+    return false;
+  }
+  const originHeader = req.headers.origin;
+  const origin = Array.isArray(originHeader) ? originHeader[0] : originHeader;
+  if (origin && origin.trim().length > 0) {
+    try {
+      const parsedOrigin = new URL(origin);
+      if (!isLoopbackHost(parsedOrigin.hostname)) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function listenAndVerifyProxyServer(
+  server: http.Server,
+  host: string,
+  port: number,
+  upstreams: ReadonlyArray<{ label: string; url: string | undefined }>
+): Promise<number> {
+  if (port > 0) {
+    assertNoSelfTargetUpstream(upstreams, [host], port);
+  }
+
+  await new Promise<void>((resolveListen, reject) => {
+    server.once("error", reject);
+    server.listen(port, host, () => {
+      server.off("error", reject);
+      resolveListen();
+    });
+  });
+
+  const addr = server.address();
+  if (!addr || typeof addr === "string") {
+    server.closeIdleConnections?.();
+    await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    throw new Error("Failed to resolve listening port");
+  }
+
+  try {
+    assertNoSelfTargetUpstream(upstreams, [host, addr.address], addr.port);
+  } catch (err) {
+    server.closeIdleConnections?.();
+    await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    throw err;
+  }
+
+  return addr.port;
 }
 
 function decompressIfNeeded(buf: Buffer, encodingHeader: string | string[] | undefined): Buffer {
@@ -224,6 +440,22 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
     try {
       const { pathname, search, normalized } = normalizeIncomingUrl(req.url ?? "/");
 
+      const isInternalRoute =
+        pathname.startsWith("/__kvdiff") ||
+        (req.method === "GET" && (pathname === "/" || pathname.startsWith("/assets/")));
+
+      if (isInternalRoute && !isAllowedInternalRequest(req, host)) {
+        res.writeHead(403, { "content-type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ error: "forbidden_host" }));
+        return;
+      }
+
+      if (pathname.startsWith("/__kvdiff") && req.method !== "GET") {
+        res.writeHead(405, { "content-type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ error: "method_not_allowed" }));
+        return;
+      }
+
       // Internal kvdiff API & UI routes
       if (pathname === "/__kvdiff/api/sessions" && req.method === "GET") {
         res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
@@ -242,7 +474,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
           return;
         }
         res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify(opts.store.getSessionTurns(sessionId)));
+        res.end(JSON.stringify(opts.store.getSessionTurnSummaries(sessionId)));
         return;
       }
 
@@ -349,6 +581,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
           const respChunks: Buffer[] = [];
           const maxBufferedBytes = 8 * 1024 * 1024;
           let respBytes = 0;
+          let upstreamErrored = false;
 
           upstreamRes.on("data", (chunk: Buffer) => {
             if (!res.writableEnded && !res.destroyed) {
@@ -367,15 +600,19 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
           });
 
           upstreamRes.on("end", async () => {
-            if (!res.writableEnded) res.end();
+            if (!res.writableEnded && !res.destroyed) res.end();
             try {
               if (sseDecompressor) {
                 sseDecompressor.end();
                 await sseDecompressDone;
               }
 
-              // Skip non-generation endpoints (count_tokens, embeddings) and non-POST traffic
-              if (req.method !== "POST" || recordedReqBuf.length === 0 || NON_GENERATION_PATH_RE.test(pathname)) {
+              // Skip truncated/errored upstream streams so broken responses never pollute baselines
+              if (upstreamErrored || !upstreamRes.complete) {
+                return;
+              }
+              // Only inspect and persist explicit generation endpoints on POST
+              if (req.method !== "POST" || recordedReqBuf.length === 0 || !isGenerationEndpoint(provider, pathname)) {
                 return;
               }
               // Skip failed upstream responses so 429/500 errors don't pollute turn baselines
@@ -400,45 +637,73 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
 
               const model = extractModelFromRequest(provider, normalized, recordedReqBuf);
               const usage = parseProviderUsage(provider, parsedPayload);
-              const prevTurn = opts.store.getLastTurn(sessionId, model);
-              const turnIndex = opts.store.getNextTurnIndex(sessionId);
+              const fingerprint = extractConversationFingerprint(provider, recordedReqBuf);
               const nowMs = Date.now();
-              const diagnosis = diagnoseCacheBreak({
-                provider,
-                prevTurn,
-                currBody: recordedReqBuf,
-                currModel: model,
-                currTimestampMs: nowMs,
-                currUsage: usage,
-              });
-              const { costUsd } = estimateCost(model, usage, prevTurn?.usage.totalPromptTokens ?? 0);
-
-              const turn = opts.store.recordTurn({
-                sessionId,
-                turnIndex,
-                timestampMs: nowMs,
-                provider,
-                endpoint: pathname,
-                model,
-                statusCode,
-                latencyMs: nowMs - startedAt,
-                healed,
-                healChanges,
-                usage,
-                costUsd,
-                diagnosis,
-                rawRequestBody: recordedReqBuf.toString("utf8"),
+              const turn = opts.store.recordTurnAtomic(sessionId, provider, fingerprint, (prevTurn, turnIndex) => {
+                const diagnosis = diagnoseCacheBreak({
+                  provider,
+                  prevTurn,
+                  currBody: recordedReqBuf,
+                  currModel: model,
+                  currTimestampMs: nowMs,
+                  currUsage: usage,
+                });
+                const { costUsd } = estimateCost(model, usage, prevTurn?.usage.totalPromptTokens ?? 0);
+                return {
+                  sessionId,
+                  turnIndex,
+                  timestampMs: nowMs,
+                  provider,
+                  endpoint: pathname,
+                  model,
+                  statusCode,
+                  latencyMs: nowMs - startedAt,
+                  healed,
+                  healChanges,
+                  usage,
+                  costUsd,
+                  diagnosis,
+                  rawRequestBody: recordedReqBuf.toString("utf8"),
+                };
               });
 
               opts.onTurnRecorded?.(turn);
-              broadcastEvent({ type: "turn", sessionId, turnId: turn.id, turnIndex: turn.turnIndex });
+              const { rawRequestBody: _raw, ...turnSummary } = turn;
+              const sessionSummary = opts.store.getSessionSummary(sessionId);
+              broadcastEvent({
+                type: "turn",
+                sessionId,
+                turnId: turn.id,
+                turnIndex: turn.turnIndex,
+                turn: turnSummary,
+                session: sessionSummary,
+              });
             } catch (persistErr) {
               process.stderr.write(`[kvdiff] warning: failed to record turn: ${(persistErr as Error).message}\n`);
             }
           });
 
-          upstreamRes.on("error", () => {
-            if (!res.writableEnded) res.end();
+          upstreamRes.on("close", () => {
+            if (!upstreamRes.complete) {
+              upstreamErrored = true;
+              if (!res.destroyed) {
+                res.destroy();
+              }
+            }
+          });
+
+          upstreamRes.on("error", (err) => {
+            upstreamErrored = true;
+            if (!res.destroyed) {
+              res.destroy(err);
+            }
+          });
+
+          upstreamRes.on("aborted", () => {
+            upstreamErrored = true;
+            if (!res.destroyed) {
+              res.destroy();
+            }
           });
         }
       );
@@ -453,9 +718,11 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
       upstreamReq.on("error", (err) => {
         if (!res.headersSent) {
           res.writeHead(502, { "content-type": "application/json" });
-        }
-        if (!res.writableEnded) {
-          res.end(JSON.stringify({ error: "kvdiff_upstream_error", message: err.message }));
+          if (!res.writableEnded) {
+            res.end(JSON.stringify({ error: "kvdiff_upstream_error", message: err.message }));
+          }
+        } else if (!res.destroyed) {
+          res.destroy(err);
         }
       });
 
@@ -473,20 +740,19 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
     }
   });
 
-  await new Promise<void>((resolveListen, reject) => {
-    server.once("error", reject);
-    server.listen(opts.port, host, () => resolveListen());
-  });
-
-  const addr = server.address();
-  if (!addr || typeof addr === "string") {
-    throw new Error("Failed to resolve listening port");
-  }
+  const upstreams = [
+    { label: "anthropic", url: opts.upstreamAnthropic },
+    { label: "openai", url: opts.upstreamOpenAi },
+    { label: "gemini", url: opts.upstreamGemini },
+    { label: "local", url: opts.upstreamLocal },
+  ];
+  const boundPort = await listenAndVerifyProxyServer(server, host, opts.port, upstreams);
+  const formattedHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
 
   return {
     server,
-    port: addr.port,
-    url: `http://${host}:${addr.port}`,
+    port: boundPort,
+    url: `http://${formattedHost}:${boundPort}`,
     close: async () => {
       for (const client of sseClients) {
         client.end();

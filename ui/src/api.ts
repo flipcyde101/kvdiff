@@ -1,6 +1,15 @@
-import type { SessionSummary, TurnRecord } from "../../src/types.js";
+import type { SessionSummary, TurnSummary } from "../../src/types.js";
 
-export type { SessionSummary, TurnRecord };
+export type { SessionSummary, TurnSummary };
+
+export interface TurnEventPayload {
+  type: "turn";
+  sessionId: string;
+  turnId: number;
+  turnIndex: number;
+  turn?: TurnSummary;
+  session?: SessionSummary | null;
+}
 
 export async function fetchSessions(): Promise<SessionSummary[]> {
   const res = await fetch("/__kvdiff/api/sessions");
@@ -8,18 +17,20 @@ export async function fetchSessions(): Promise<SessionSummary[]> {
   return (await res.json()) as SessionSummary[];
 }
 
-export async function fetchSessionTurns(sessionId: string): Promise<TurnRecord[]> {
+export async function fetchSessionTurns(sessionId: string): Promise<TurnSummary[]> {
   const res = await fetch(`/__kvdiff/api/sessions/${encodeURIComponent(sessionId)}/turns`);
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return (await res.json()) as TurnRecord[];
+  return (await res.json()) as TurnSummary[];
 }
 
-export function subscribeEvents(onTurn: () => void): () => void {
+export function subscribeEvents(onTurn: (ev: TurnEventPayload) => void): () => void {
   const es = new EventSource("/__kvdiff/api/events");
   es.onmessage = (ev) => {
     try {
-      const data = JSON.parse(ev.data) as { type?: string };
-      if (data.type === "turn") onTurn();
+      const data = JSON.parse(ev.data) as Partial<TurnEventPayload>;
+      if (data.type === "turn" && typeof data.sessionId === "string") {
+        onTurn(data as TurnEventPayload);
+      }
     } catch {
       // ignore keepalives
     }

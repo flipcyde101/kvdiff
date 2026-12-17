@@ -1,17 +1,10 @@
-import type { TurnRecord } from "./api.js";
+import type { TurnSummary } from "./api.js";
+import { highlightSnippetAt } from "../../src/diff/highlight.js";
+
+export { highlightSnippetAt };
 
 interface Props {
-  turn: TurnRecord | null;
-}
-
-function highlightFirstDiff(a: string, b: string): { prefix: string; changed: string; rest: string } {
-  let idx = 0;
-  const max = Math.min(a.length, b.length);
-  while (idx < max && a[idx] === b[idx]) idx++;
-  const prefix = b.slice(0, idx);
-  const changed = b.slice(idx, Math.min(b.length, idx + 24));
-  const rest = b.slice(Math.min(b.length, idx + 24));
-  return { prefix, changed, rest };
+  turn: TurnSummary | null;
 }
 
 export function DiffInspector({ turn }: Props) {
@@ -25,8 +18,10 @@ export function DiffInspector({ turn }: Props) {
 
   const d = turn.diagnosis;
   const isBreak = d.kind !== "NONE" && d.kind !== "FIRST_TURN";
-  const prevDiff = highlightFirstDiff(d.currSnippet, d.prevSnippet);
-  const currDiff = highlightFirstDiff(d.prevSnippet, d.currSnippet);
+  const prevDiff = highlightSnippetAt(d.prevSnippet, d.currSnippet, d.prevHighlightOffset);
+  const currDiff = highlightSnippetAt(d.currSnippet, d.prevSnippet, d.currHighlightOffset);
+  const prevTurnLabel =
+    typeof d.prevTurnIndex === "number" ? `Turn #${d.prevTurnIndex}` : `Turn #${turn.turnIndex - 1}`;
 
   return (
     <div class="inspector">
@@ -87,7 +82,7 @@ export function DiffInspector({ turn }: Props) {
       {d.byteOffset !== null && (d.prevSnippet || d.currSnippet) && (
         <div class="snippet-grid">
           <div class="snippet-box">
-            <div class="snippet-title">Previous Turn (Turn #{turn.turnIndex - 1})</div>
+            <div class="snippet-title">Previous Turn ({prevTurnLabel})</div>
             <pre class="snippet-code">
               <span class="tok-same">{prevDiff.prefix}</span>
               <span class="tok-del">{prevDiff.changed}</span>

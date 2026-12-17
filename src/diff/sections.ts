@@ -1,5 +1,5 @@
 import type { ProviderKind } from "../types.js";
-import { sliceUtf8Safe } from "./lcp.js";
+import { sliceUtf8SafeWithOffset } from "./lcp.js";
 
 /**
  * Section-aware cache-break locator.
@@ -30,6 +30,8 @@ export interface SectionBreak {
   jsonPath: string | null;
   prevSnippet: string;
   currSnippet: string;
+  prevHighlightOffset: number | null;
+  currHighlightOffset: number | null;
   /** True when the previous request is an exact prefix (only new turns were appended, or nothing changed). */
   appendOnly: boolean;
   /** Rough count of prompt bytes, in render order, that stayed identical before the break. */
@@ -40,6 +42,7 @@ interface FixedSection {
   type: "fixed";
   section: BreakSection;
   path: PathSeg[];
+  prevPath?: PathSeg[];
 }
 
 interface HistorySection {
@@ -91,7 +94,20 @@ function ignoredKeysFor(provider: ProviderKind): Set<string> {
   return provider === "anthropic" ? new Set(["cache_control"]) : new Set();
 }
 
-function cacheSections(provider: ProviderKind, obj: Record<string, unknown>): Section[] {
+function leadingSystemCount(arr: unknown): number {
+  if (!Array.isArray(arr)) return 0;
+  let count = 0;
+  while (count < arr.length && isSystemRole(arr[count])) {
+    count++;
+  }
+  return count;
+}
+
+function cacheSections(
+  provider: ProviderKind,
+  prevObj: Record<string, unknown>,
+  currObj: Record<string, unknown>
+): Section[] {
   if (provider === "anthropic") {
     return [
       { type: "fixed", section: "tools", path: ["tools"] },
@@ -101,43 +117,42 @@ function cacheSections(provider: ProviderKind, obj: Record<string, unknown>): Se
   }
 
   if (provider === "gemini") {
-    const sysKey = "systemInstruction" in obj ? "systemInstruction" : "system_instruction";
+    const currSysKey = "systemInstruction" in currObj ? "systemInstruction" : "system_instruction";
+    const prevSysKey = "systemInstruction" in prevObj ? "systemInstruction" : "system_instruction";
     return [
-      { type: "fixed", section: "system", path: [sysKey] },
+      { type: "fixed", section: "system", path: [currSysKey], prevPath: [prevSysKey] },
       { type: "fixed", section: "tools", path: ["tools"] },
       { type: "history", path: ["contents"], startIndex: 0 },
     ];
   }
 
   // OpenAI-compatible: Chat Completions (OpenAI, llama.cpp, vLLM), Responses API, plain completions.
-  if (Array.isArray(obj.messages)) {
-    if (isSystemRole(obj.messages[0])) {
-      return [
-        { type: "fixed", section: "system", path: ["messages", 0] },
-        { type: "fixed", section: "tools", path: ["tools"] },
-        { type: "history", path: ["messages"], startIndex: 1 },
-      ];
+  if (Array.isArray(currObj.messages) || Array.isArray(prevObj.messages)) {
+    const sysCount = Math.max(leadingSystemCount(prevObj.messages), leadingSystemCount(currObj.messages));
+    const sections: Section[] = [];
+    for (let i = 0; i < sysCount; i++) {
+      sections.push({ type: "fixed", section: "system", path: ["messages", i] });
     }
-    return [
-      { type: "fixed", section: "tools", path: ["tools"] },
-      { type: "history", path: ["messages"], startIndex: 0 },
-    ];
+    sections.push({ type: "fixed", section: "tools", path: ["tools"] });
+    sections.push({ type: "history", path: ["messages"], startIndex: sysCount });
+    return sections;
   }
 
-  if ("input" in obj || "instructions" in obj) {
+  if ("input" in currObj || "instructions" in currObj || "input" in prevObj || "instructions" in prevObj) {
     const sections: Section[] = [{ type: "fixed", section: "system", path: ["instructions"] }];
-    const input = obj.input;
-    const hasSystemInput = Array.isArray(input) && isSystemRole(input[0]);
-    if (hasSystemInput) sections.push({ type: "fixed", section: "system", path: ["input", 0] });
+    const sysCount = Math.max(leadingSystemCount(prevObj.input), leadingSystemCount(currObj.input));
+    for (let i = 0; i < sysCount; i++) {
+      sections.push({ type: "fixed", section: "system", path: ["input", i] });
+    }
     sections.push({ type: "fixed", section: "tools", path: ["tools"] });
     // With previous_response_id the server keeps the history; the body only carries the new turn.
-    if (typeof obj.previous_response_id !== "string") {
-      sections.push({ type: "history", path: ["input"], startIndex: hasSystemInput ? 1 : 0 });
+    if (typeof currObj.previous_response_id !== "string") {
+      sections.push({ type: "history", path: ["input"], startIndex: sysCount });
     }
     return sections;
   }
 
-  if ("prompt" in obj) {
+  if ("prompt" in currObj || "prompt" in prevObj) {
     // llama.cpp /completion and OpenAI-style /v1/completions: one raw prompt string.
     return [{ type: "history", path: ["prompt"], startIndex: 0 }];
   }
@@ -309,11 +324,16 @@ function firstDiffIn(a: Buffer, aStart: number, aEnd: number, b: Buffer, bStart:
 }
 
 /** Byte offsets (prev, curr) of the change at `path`, which must be a reported structural difference. */
-function pinpoint(prevBuf: Buffer, currBuf: Buffer, path: PathSeg[]): { prevOffset: number; currOffset: number } {
-  const ps = locateValueSpan(prevBuf, path);
-  const cs = locateValueSpan(currBuf, path);
-  const last = path[path.length - 1];
-  const fromKey = typeof last === "string";
+function pinpoint(
+  prevBuf: Buffer,
+  currBuf: Buffer,
+  currPath: PathSeg[],
+  prevPath: PathSeg[] = currPath
+): { prevOffset: number; currOffset: number } {
+  const ps = locateValueSpan(prevBuf, prevPath);
+  const cs = locateValueSpan(currBuf, currPath);
+  const last = currPath[currPath.length - 1];
+  const fromKey = typeof last === "string" && prevPath[prevPath.length - 1] === last;
 
   if (ps && cs) {
     const pStart = fromKey ? ps.memberStart : ps.start;
@@ -324,11 +344,11 @@ function pinpoint(prevBuf: Buffer, currBuf: Buffer, path: PathSeg[]): { prevOffs
   }
   if (cs) {
     // Value added in the current request.
-    const parentPrev = locateValueSpan(prevBuf, path.slice(0, -1));
+    const parentPrev = locateValueSpan(prevBuf, prevPath.slice(0, -1));
     return { prevOffset: parentPrev ? Math.max(parentPrev.start, parentPrev.end - 1) : 0, currOffset: cs.memberStart };
   }
   // Value removed from the current request: point at the closing bracket of its parent.
-  const parentCurr = locateValueSpan(currBuf, path.slice(0, -1));
+  const parentCurr = locateValueSpan(currBuf, currPath.slice(0, -1));
   return {
     prevOffset: ps ? ps.memberStart : 0,
     currOffset: parentCurr ? Math.max(parentCurr.start, parentCurr.end - 1) : 0,
@@ -352,6 +372,8 @@ function emptyResult(appendOnly: boolean): SectionBreak {
     jsonPath: null,
     prevSnippet: "",
     currSnippet: "",
+    prevHighlightOffset: null,
+    currHighlightOffset: null,
     appendOnly,
     stablePrefixBytes: 0,
   };
@@ -377,20 +399,29 @@ export function findSectionBreak(
   if (!isRecord(prevObj) || !isRecord(currObj)) return null;
 
   const ignore = ignoredKeysFor(provider);
-  const sections = cacheSections(provider, currObj);
+  const sections = cacheSections(provider, prevObj, currObj);
   let stable = 0;
 
-  const report = (section: BreakSection, path: PathSeg[], rootLen: number): SectionBreak => {
-    const { prevOffset, currOffset } = pinpoint(prevBuf, currBuf, path);
+  const report = (
+    section: BreakSection,
+    path: PathSeg[],
+    rootLen: number,
+    prevPath: PathSeg[] = path
+  ): SectionBreak => {
+    const { prevOffset, currOffset } = pinpoint(prevBuf, currBuf, path, prevPath);
     const sectionSpan = locateValueSpan(currBuf, path.slice(0, rootLen));
     const withinSection = sectionSpan ? Math.max(0, currOffset - sectionSpan.start) : 0;
+    const prevSlice = sliceUtf8SafeWithOffset(prevBuf, prevOffset);
+    const currSlice = sliceUtf8SafeWithOffset(currBuf, currOffset);
     return {
       section,
       path,
       byteOffset: currOffset,
       jsonPath: formatJsonPath(path),
-      prevSnippet: sliceUtf8Safe(prevBuf, prevOffset),
-      currSnippet: sliceUtf8Safe(currBuf, currOffset),
+      prevSnippet: prevSlice.snippet,
+      currSnippet: currSlice.snippet,
+      prevHighlightOffset: prevSlice.highlightOffset,
+      currHighlightOffset: currSlice.highlightOffset,
       appendOnly: false,
       stablePrefixBytes: stable + withinSection,
     };
@@ -398,10 +429,11 @@ export function findSectionBreak(
 
   for (const sec of sections) {
     if (sec.type === "fixed") {
-      const pv = getAt(prevObj, sec.path);
+      const prevBase = sec.prevPath ?? sec.path;
+      const pv = getAt(prevObj, prevBase);
       const cv = getAt(currObj, sec.path);
       const d = firstStructuralDiff(pv, cv, ignore);
-      if (d) return report(sec.section, [...sec.path, ...d], sec.path.length);
+      if (d) return report(sec.section, [...sec.path, ...d], sec.path.length, [...prevBase, ...d]);
       stable += serializedLength(cv);
       continue;
     }
@@ -448,9 +480,15 @@ export function findSectionBreak(
         result.path = path;
         result.byteOffset = span.start;
         result.jsonPath = formatJsonPath(path);
-        result.currSnippet = sliceUtf8Safe(currBuf, span.start);
+        const currSlice = sliceUtf8SafeWithOffset(currBuf, span.start);
+        result.currSnippet = currSlice.snippet;
+        result.currHighlightOffset = currSlice.highlightOffset;
         const prevHist = locateValueSpan(prevBuf, hist.path);
-        result.prevSnippet = prevHist ? sliceUtf8Safe(prevBuf, Math.max(prevHist.start, prevHist.end - 1)) : "";
+        if (prevHist) {
+          const prevSlice = sliceUtf8SafeWithOffset(prevBuf, Math.max(prevHist.start, prevHist.end - 1));
+          result.prevSnippet = prevSlice.snippet;
+          result.prevHighlightOffset = prevSlice.highlightOffset;
+        }
       }
     }
   }

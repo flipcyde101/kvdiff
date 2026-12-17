@@ -1,10 +1,11 @@
 import { DatabaseSync } from "node:sqlite";
-import { mkdirSync } from "node:fs";
+import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
-import type { CacheDiagnosis, ProviderKind, SessionSummary, TokenUsage, TurnRecord } from "./types.js";
+import type { CacheDiagnosis, ProviderKind, SessionSummary, TokenUsage, TurnRecord, TurnSummary } from "./types.js";
+import { extractConversationFingerprint, type ConversationFingerprint } from "./diff/thread.js";
 
-interface RawTurnRow {
+interface RawTurnSummaryRow {
   id: number;
   session_id: string;
   turn_index: number;
@@ -19,6 +20,9 @@ interface RawTurnRow {
   usage_json: string;
   cost_usd: number;
   diagnosis_json: string;
+}
+
+interface RawTurnRow extends RawTurnSummaryRow {
   raw_request_body: string;
 }
 
@@ -78,11 +82,50 @@ export class KvStore {
         break_kind TEXT NOT NULL,
         diagnosis_json TEXT NOT NULL,
         raw_request_body TEXT NOT NULL,
+        explicit_key TEXT,
+        first_user_hash TEXT,
+        system_hash TEXT,
+        message_count INTEGER NOT NULL DEFAULT 0,
         FOREIGN KEY (session_id) REFERENCES sessions(id)
       );
 
       CREATE INDEX IF NOT EXISTS idx_turns_session_turn
         ON turns (session_id, turn_index);
+    `);
+
+    this.migrateTurnsTable();
+
+    if (dbPath !== ":memory:" && process.platform !== "win32") {
+      try {
+        chmodSync(dbPath, 0o600);
+      } catch {
+        // best-effort POSIX file permission tightening
+      }
+    }
+  }
+
+  private migrateTurnsTable(): void {
+    const cols = this.db.prepare("PRAGMA table_info(turns)").all() as Array<{ name: string }>;
+    const existing = new Set(cols.map((c) => c.name));
+    if (!existing.has("explicit_key")) {
+      this.db.exec("ALTER TABLE turns ADD COLUMN explicit_key TEXT;");
+    }
+    if (!existing.has("first_user_hash")) {
+      this.db.exec("ALTER TABLE turns ADD COLUMN first_user_hash TEXT;");
+    }
+    if (!existing.has("system_hash")) {
+      this.db.exec("ALTER TABLE turns ADD COLUMN system_hash TEXT;");
+    }
+    if (!existing.has("message_count")) {
+      this.db.exec("ALTER TABLE turns ADD COLUMN message_count INTEGER NOT NULL DEFAULT 0;");
+    }
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_turns_session_first_user
+        ON turns (session_id, first_user_hash, turn_index DESC);
+      CREATE INDEX IF NOT EXISTS idx_turns_session_explicit_key
+        ON turns (session_id, explicit_key, turn_index DESC);
+      CREATE INDEX IF NOT EXISTS idx_turns_session_system_hash
+        ON turns (session_id, provider, system_hash, turn_index DESC);
     `);
   }
 
@@ -115,14 +158,18 @@ export class KvStore {
       .run(id, label, healed ? 1 : 0, Date.now());
   }
 
-  recordTurn(turn: Omit<TurnRecord, "id">): TurnRecord {
+  recordTurn(turn: Omit<TurnRecord, "id">, fingerprint?: ConversationFingerprint): TurnRecord {
+    const fp =
+      fingerprint ??
+      extractConversationFingerprint(turn.provider, Buffer.from(turn.rawRequestBody, "utf8"));
     this.ensureSession(turn.sessionId, turn.sessionId, turn.healed);
     const stmt = this.db.prepare(`
       INSERT INTO turns (
         session_id, turn_index, timestamp_ms, provider, endpoint, model,
         status_code, latency_ms, healed, heal_changes_json, usage_json,
-        cost_usd, cache_hit_rate, wasted_usd, break_kind, diagnosis_json, raw_request_body
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        cost_usd, cache_hit_rate, wasted_usd, break_kind, diagnosis_json, raw_request_body,
+        explicit_key, first_user_hash, system_hash, message_count
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const res = stmt.run(
       turn.sessionId,
@@ -141,13 +188,129 @@ export class KvStore {
       turn.diagnosis.wastedUsd,
       turn.diagnosis.kind,
       JSON.stringify(turn.diagnosis),
-      turn.rawRequestBody
+      turn.rawRequestBody,
+      fp.explicitKey,
+      fp.firstUserHash,
+      fp.systemHash,
+      fp.messageCount
     );
 
     return {
       id: Number(res.lastInsertRowid),
       ...turn,
     };
+  }
+
+  /**
+   * Atomically selects the baseline turn, runs the caller's builder to produce diagnosis/cost,
+   * assigns the next sequential turnIndex, and inserts the turn inside one SQLite transaction.
+   */
+  recordTurnAtomic(
+    sessionId: string,
+    provider: ProviderKind,
+    fingerprint: ConversationFingerprint,
+    buildTurn: (prevTurn: TurnRecord | null, turnIndex: number) => Omit<TurnRecord, "id">
+  ): TurnRecord {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const prevTurn = this.findBaselineTurn(sessionId, provider, fingerprint);
+      const turnIndex = this.getNextTurnIndex(sessionId);
+      const built = buildTurn(prevTurn, turnIndex);
+      const saved = this.recordTurn(built, fingerprint);
+      this.db.exec("COMMIT");
+      return saved;
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore rollback error if transaction already closed
+      }
+      throw err;
+    }
+  }
+
+  findBaselineTurn(
+    sessionId: string,
+    provider: ProviderKind,
+    fp: ConversationFingerprint
+  ): TurnRecord | null {
+    const selectPrefix = `
+      SELECT
+        id, session_id, turn_index, timestamp_ms, provider, endpoint, model,
+        status_code, latency_ms, healed, heal_changes_json, usage_json,
+        cost_usd, diagnosis_json, raw_request_body
+      FROM turns
+      WHERE session_id = ? AND status_code >= 200 AND status_code < 300
+    `;
+
+    // 1. Explicit cache routing key (e.g. OpenAI prompt_cache_key)
+    if (fp.explicitKey) {
+      const row = this.db
+        .prepare(`${selectPrefix} AND explicit_key = ? ORDER BY turn_index DESC, id DESC LIMIT 1`)
+        .get(sessionId, fp.explicitKey) as unknown as RawTurnRow | undefined;
+      if (row) return hydrateTurn(row);
+    }
+
+    // 2. Matching first user message hash (links normal follow-ups, volatile system prompts, and model switches
+    //    while isolating concurrent subagents and background helper calls).
+    if (fp.firstUserHash) {
+      const row = this.db
+        .prepare(`${selectPrefix} AND first_user_hash = ? ORDER BY turn_index DESC, id DESC LIMIT 1`)
+        .get(sessionId, fp.firstUserHash) as unknown as RawTurnRow | undefined;
+      if (row) return hydrateTurn(row);
+    }
+
+    // 3. Empty-history requests (e.g. messages: [] or previous_response_id continuations)
+    if (!fp.firstUserHash) {
+      if (fp.systemHash) {
+        const row = this.db
+          .prepare(`${selectPrefix} AND provider = ? AND system_hash = ? ORDER BY turn_index DESC, id DESC LIMIT 1`)
+          .get(sessionId, provider, fp.systemHash) as unknown as RawTurnRow | undefined;
+        if (row) return hydrateTurn(row);
+      }
+      const row = this.db
+        .prepare(`${selectPrefix} AND provider = ? AND first_user_hash IS NULL ORDER BY turn_index DESC, id DESC LIMIT 1`)
+        .get(sessionId, provider) as unknown as RawTurnRow | undefined;
+      if (row) return hydrateTurn(row);
+    }
+
+    // 4. Multi-turn continuation whose first message was compacted/rewritten while keeping the same system prompt.
+    //    Single-message turns with a new firstUserHash are treated as fresh conversations (e.g. subagents).
+    if (fp.firstUserHash && fp.systemHash && fp.messageCount > 1) {
+      const row = this.db
+        .prepare(`${selectPrefix} AND provider = ? AND system_hash = ? ORDER BY turn_index DESC, id DESC LIMIT 1`)
+        .get(sessionId, provider, fp.systemHash) as unknown as RawTurnRow | undefined;
+      if (row) return hydrateTurn(row);
+    }
+
+    return null;
+  }
+
+  getSessionSummary(sessionId: string): SessionSummary | null {
+    const row = this.db
+      .prepare(`
+        SELECT
+          s.id,
+          s.label,
+          s.command,
+          s.healed,
+          s.created_at_ms,
+          COUNT(t.id) AS turn_count,
+          AVG(CASE WHEN t.turn_index > 1 THEN t.cache_hit_rate END) AS avg_cache_hit_rate,
+          SUM(t.cost_usd) AS total_cost_usd,
+          SUM(t.wasted_usd) AS total_wasted_usd,
+          SUM(COALESCE(json_extract(t.diagnosis_json, '$.wastedTokens'), 0)) AS total_wasted_tokens,
+          SUM(COALESCE(json_extract(t.diagnosis_json, '$.wastedMs'), 0)) AS total_wasted_ms,
+          SUM(CASE WHEN t.break_kind NOT IN ('NONE', 'FIRST_TURN') THEN 1 ELSE 0 END) AS break_count
+        FROM sessions s
+        LEFT JOIN turns t ON t.session_id = s.id
+        WHERE s.id = ?
+        GROUP BY s.id
+      `)
+      .get(sessionId) as unknown as RawSessionAggRow | undefined;
+
+    if (!row) return null;
+    return hydrateSessionSummary(row);
   }
 
   listSessions(): SessionSummary[] {
@@ -173,20 +336,23 @@ export class KvStore {
       `)
       .all() as unknown as RawSessionAggRow[];
 
-    return rows.map((r) => ({
-      id: r.id,
-      label: r.label,
-      command: r.command,
-      healed: r.healed === 1,
-      createdAtMs: r.created_at_ms,
-      turnCount: Number(r.turn_count ?? 0),
-      avgCacheHitRate: Number(r.avg_cache_hit_rate ?? 0),
-      totalCostUsd: Number(r.total_cost_usd ?? 0),
-      totalWastedUsd: Number(r.total_wasted_usd ?? 0),
-      totalWastedTokens: Number(r.total_wasted_tokens ?? 0),
-      totalWastedMs: Number(r.total_wasted_ms ?? 0),
-      breakCount: Number(r.break_count ?? 0),
-    }));
+    return rows.map(hydrateSessionSummary);
+  }
+
+  getSessionTurnSummaries(sessionId: string): TurnSummary[] {
+    const rows = this.db
+      .prepare(`
+        SELECT
+          id, session_id, turn_index, timestamp_ms, provider, endpoint, model,
+          status_code, latency_ms, healed, heal_changes_json, usage_json,
+          cost_usd, diagnosis_json
+        FROM turns
+        WHERE session_id = ?
+        ORDER BY turn_index ASC, id ASC
+      `)
+      .all(sessionId) as unknown as RawTurnSummaryRow[];
+
+    return rows.map(hydrateTurnSummary);
   }
 
   getSessionTurns(sessionId: string): TurnRecord[] {
@@ -247,7 +413,24 @@ export class KvStore {
   }
 }
 
-function hydrateTurn(row: RawTurnRow): TurnRecord {
+function hydrateSessionSummary(r: RawSessionAggRow): SessionSummary {
+  return {
+    id: r.id,
+    label: r.label,
+    command: r.command,
+    healed: r.healed === 1,
+    createdAtMs: r.created_at_ms,
+    turnCount: Number(r.turn_count ?? 0),
+    avgCacheHitRate: Number(r.avg_cache_hit_rate ?? 0),
+    totalCostUsd: Number(r.total_cost_usd ?? 0),
+    totalWastedUsd: Number(r.total_wasted_usd ?? 0),
+    totalWastedTokens: Number(r.total_wasted_tokens ?? 0),
+    totalWastedMs: Number(r.total_wasted_ms ?? 0),
+    breakCount: Number(r.break_count ?? 0),
+  };
+}
+
+function hydrateTurnSummary(row: RawTurnSummaryRow): TurnSummary {
   return {
     id: Number(row.id),
     sessionId: row.session_id,
@@ -263,6 +446,12 @@ function hydrateTurn(row: RawTurnRow): TurnRecord {
     usage: JSON.parse(row.usage_json) as TokenUsage,
     costUsd: Number(row.cost_usd),
     diagnosis: JSON.parse(row.diagnosis_json) as CacheDiagnosis,
+  };
+}
+
+function hydrateTurn(row: RawTurnRow): TurnRecord {
+  return {
+    ...hydrateTurnSummary(row),
     rawRequestBody: row.raw_request_body,
   };
 }

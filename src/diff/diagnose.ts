@@ -43,8 +43,12 @@ function extractToolNames(provider: ProviderKind, obj: Record<string, unknown> |
   if (provider === "gemini") {
     const names: string[] = [];
     for (const block of obj.tools) {
-      if (block && typeof block === "object" && Array.isArray((block as Record<string, unknown>).functionDeclarations)) {
-        for (const decl of (block as Record<string, unknown>).functionDeclarations as unknown[]) {
+      if (!block || typeof block !== "object") continue;
+      const rec = block as Record<string, unknown>;
+      const declLists = [rec.functionDeclarations, rec.function_declarations];
+      for (const list of declLists) {
+        if (!Array.isArray(list)) continue;
+        for (const decl of list) {
           if (decl && typeof decl === "object" && typeof (decl as Record<string, unknown>).name === "string") {
             names.push((decl as Record<string, unknown>).name as string);
           }
@@ -82,13 +86,56 @@ function sameMultisetDifferentOrder(a: string[], b: string[]): boolean {
   return sortedA.every((v, idx) => v === sortedB[idx]);
 }
 
+function isAnthropic1hCacheControl(cc: unknown): boolean {
+  if (!cc || typeof cc !== "object" || Array.isArray(cc)) return false;
+  const rec = cc as Record<string, unknown>;
+  return rec.ttl === "1h" && (rec.type === undefined || rec.type === "ephemeral");
+}
+
+function hasAnthropic1hCacheControl(body: Record<string, unknown> | null): boolean {
+  if (!body) return false;
+  if (isAnthropic1hCacheControl(body.cache_control)) return true;
+
+  if (Array.isArray(body.tools)) {
+    for (const tool of body.tools) {
+      if (tool && typeof tool === "object" && isAnthropic1hCacheControl((tool as Record<string, unknown>).cache_control)) {
+        return true;
+      }
+    }
+  }
+
+  if (Array.isArray(body.system)) {
+    for (const block of body.system) {
+      if (block && typeof block === "object" && isAnthropic1hCacheControl((block as Record<string, unknown>).cache_control)) {
+        return true;
+      }
+    }
+  }
+
+  if (Array.isArray(body.messages)) {
+    for (const msg of body.messages) {
+      if (!msg || typeof msg !== "object") continue;
+      const rec = msg as Record<string, unknown>;
+      if (isAnthropic1hCacheControl(rec.cache_control)) return true;
+      if (Array.isArray(rec.content)) {
+        for (const part of rec.content) {
+          if (part && typeof part === "object" && isAnthropic1hCacheControl((part as Record<string, unknown>).cache_control)) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
 /** Provider cache lifetime in ms, or null when the provider has no time-based expiry (local servers). */
 export function cacheTtlMs(provider: ProviderKind, body: Record<string, unknown> | null): number | null {
   if (provider === "local-openai") return null;
   if (provider === "anthropic") {
     // cache_control: {type: "ephemeral", ttl: "1h"} extends the default 5 minutes.
-    const raw = body ? JSON.stringify(body) : "";
-    return /"ttl"\s*:\s*"1h"/.test(raw) ? 60 * MINUTE_MS : 5 * MINUTE_MS;
+    return hasAnthropic1hCacheControl(body) ? 60 * MINUTE_MS : 5 * MINUTE_MS;
   }
   if (provider === "openai") {
     // In-memory retention is 5 to 10 minutes of inactivity; extended retention keeps prefixes up to 24h.
@@ -115,6 +162,8 @@ interface LocatedBreak {
   jsonPath: string | null;
   prevSnippet: string;
   currSnippet: string;
+  prevHighlightOffset: number | null;
+  currHighlightOffset: number | null;
   appendOnly: boolean;
   stablePrefixBytes: number;
 }
@@ -130,6 +179,8 @@ function locateRawBreak(prevBuf: Buffer, currBuf: Buffer): LocatedBreak {
     jsonPath,
     prevSnippet: lcp.prevSnippet,
     currSnippet: lcp.currSnippet,
+    prevHighlightOffset: lcp.prevHighlightOffset,
+    currHighlightOffset: lcp.currHighlightOffset,
     appendOnly,
     stablePrefixBytes: lcp.byteOffset ?? prevBuf.length,
   };
@@ -155,6 +206,9 @@ export function diagnoseCacheBreak(params: {
       jsonPath: null,
       prevSnippet: "",
       currSnippet: "",
+      prevHighlightOffset: null,
+      currHighlightOffset: null,
+      prevTurnIndex: null,
       summary: "Initial turn: warming the prompt cache prefix.",
       wastedUsd: 0,
       cacheHitRate,
@@ -186,6 +240,9 @@ export function diagnoseCacheBreak(params: {
     jsonPath: located.jsonPath,
     prevSnippet: located.prevSnippet,
     currSnippet: located.currSnippet,
+    prevHighlightOffset: located.prevHighlightOffset,
+    currHighlightOffset: located.currHighlightOffset,
+    prevTurnIndex: prevTurn.turnIndex,
     cacheHitRate,
   };
 
