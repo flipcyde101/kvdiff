@@ -1,13 +1,28 @@
 import { StringDecoder } from "node:string_decoder";
+import type { ProviderKind, TokenUsage } from "../types.js";
+import { createAnthropicUsageAccumulator, type UsageAccumulator } from "../providers/anthropic.js";
+import { createOpenAiUsageAccumulator } from "../providers/openai.js";
+import { createGeminiUsageAccumulator } from "../providers/gemini.js";
+
+const MAX_SSE_BUFFER_CHARS = 4 * 1024 * 1024;
 
 export class SseTeeParser {
   private readonly decoder = new StringDecoder("utf8");
   private buffer = "";
   private readonly events: unknown[] = [];
+  private readonly onEvent?: (event: unknown) => void;
+
+  constructor(onEvent?: (event: unknown) => void) {
+    this.onEvent = onEvent;
+  }
 
   push(chunk: Buffer): void {
     this.buffer += this.decoder.write(chunk);
     this.drainCompleteFrames();
+    if (this.buffer.length > MAX_SSE_BUFFER_CHARS) {
+      // Guard against unbounded memory growth on malformed streams without blank-line separators
+      this.buffer = this.buffer.slice(-65_536);
+    }
   }
 
   finish(): unknown[] {
@@ -41,9 +56,43 @@ export class SseTeeParser {
     const joined = dataLines.join("\n").trim();
     if (!joined || joined === "[DONE]") return;
     try {
-      this.events.push(JSON.parse(joined));
+      const parsed = JSON.parse(joined);
+      if (this.onEvent) {
+        this.onEvent(parsed);
+      } else {
+        this.events.push(parsed);
+      }
     } catch {
       // Ignore partial or non-JSON keepalive data frames
     }
+  }
+}
+
+/**
+ * O(1)-memory SSE tee parser that feeds each JSON frame straight into the provider's
+ * incremental usage accumulator and discards text delta objects immediately.
+ */
+export class StreamingUsageSseParser {
+  private readonly accumulator: UsageAccumulator;
+  private readonly parser: SseTeeParser;
+
+  constructor(provider: ProviderKind) {
+    if (provider === "anthropic") {
+      this.accumulator = createAnthropicUsageAccumulator();
+    } else if (provider === "gemini") {
+      this.accumulator = createGeminiUsageAccumulator();
+    } else {
+      this.accumulator = createOpenAiUsageAccumulator();
+    }
+    this.parser = new SseTeeParser((ev) => this.accumulator.push(ev));
+  }
+
+  push(chunk: Buffer): void {
+    this.parser.push(chunk);
+  }
+
+  finishUsage(): TokenUsage {
+    this.parser.finish();
+    return this.accumulator.finish();
   }
 }

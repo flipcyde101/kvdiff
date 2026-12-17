@@ -355,13 +355,9 @@ function pinpoint(
   };
 }
 
-function serializedLength(v: unknown): number {
-  if (v === undefined) return 0;
-  try {
-    return Buffer.byteLength(JSON.stringify(v), "utf8");
-  } catch {
-    return 0;
-  }
+function spanByteLength(buf: Buffer, path: PathSeg[]): number {
+  const sp = locateValueSpan(buf, path);
+  return sp ? Math.max(0, sp.end - sp.start) : 0;
 }
 
 function emptyResult(appendOnly: boolean): SectionBreak {
@@ -386,13 +382,15 @@ function emptyResult(appendOnly: boolean): SectionBreak {
 export function findSectionBreak(
   provider: ProviderKind,
   prevBuf: Buffer,
-  currBuf: Buffer
+  currBuf: Buffer,
+  parsedPrev?: Record<string, unknown>,
+  parsedCurr?: Record<string, unknown>
 ): SectionBreak | null {
-  let prevObj: unknown;
-  let currObj: unknown;
+  let prevObj: unknown = parsedPrev;
+  let currObj: unknown = parsedCurr;
   try {
-    prevObj = JSON.parse(prevBuf.toString("utf8"));
-    currObj = JSON.parse(currBuf.toString("utf8"));
+    if (prevObj === undefined) prevObj = JSON.parse(prevBuf.toString("utf8"));
+    if (currObj === undefined) currObj = JSON.parse(currBuf.toString("utf8"));
   } catch {
     return null;
   }
@@ -434,7 +432,7 @@ export function findSectionBreak(
       const cv = getAt(currObj, sec.path);
       const d = firstStructuralDiff(pv, cv, ignore);
       if (d) return report(sec.section, [...sec.path, ...d], sec.path.length, [...prevBase, ...d]);
-      stable += serializedLength(cv);
+      if (cv !== undefined) stable += spanByteLength(currBuf, sec.path);
       continue;
     }
 
@@ -457,7 +455,7 @@ export function findSectionBreak(
         }
         const d = firstStructuralDiff(pv[i], cv[i], ignore);
         if (d) return report("history", [...sec.path, i, ...d], sec.path.length + 1);
-        stable += serializedLength(cv[i]);
+        stable += spanByteLength(currBuf, [...sec.path, i]);
       }
       continue;
     }

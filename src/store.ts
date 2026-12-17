@@ -2,8 +2,13 @@ import { DatabaseSync } from "node:sqlite";
 import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
+import { gunzipSync, gzipSync } from "node:zlib";
 import type { CacheDiagnosis, ProviderKind, SessionSummary, TokenUsage, TurnRecord, TurnSummary } from "./types.js";
 import { extractConversationFingerprint, type ConversationFingerprint } from "./diff/thread.js";
+import { estimateCost } from "./pricing.js";
+
+const GZIP_MIN_BYTES = 256;
+const MAX_DECOMPRESSED_BODY_BYTES = 32 * 1024 * 1024;
 
 interface RawTurnSummaryRow {
   id: number;
@@ -24,6 +29,7 @@ interface RawTurnSummaryRow {
 
 interface RawTurnRow extends RawTurnSummaryRow {
   raw_request_body: string;
+  raw_request_body_gz?: Uint8Array | null;
 }
 
 interface RawSessionAggRow {
@@ -34,11 +40,16 @@ interface RawSessionAggRow {
   created_at_ms: number;
   turn_count: number;
   avg_cache_hit_rate: number | null;
+  weighted_cache_read_tokens: number | null;
+  weighted_total_prompt_tokens: number | null;
   total_cost_usd: number | null;
   total_wasted_usd: number | null;
   total_wasted_tokens: number | null;
   total_wasted_ms: number | null;
   break_count: number | null;
+  cache_read_cost_usd: number | null;
+  cache_write_cost_usd: number | null;
+  uncached_input_cost_usd: number | null;
 }
 
 export class KvStore {
@@ -82,10 +93,14 @@ export class KvStore {
         break_kind TEXT NOT NULL,
         diagnosis_json TEXT NOT NULL,
         raw_request_body TEXT NOT NULL,
+        raw_request_body_gz BLOB,
         explicit_key TEXT,
         first_user_hash TEXT,
         system_hash TEXT,
         message_count INTEGER NOT NULL DEFAULT 0,
+        cache_read_cost_usd REAL NOT NULL DEFAULT 0,
+        cache_write_cost_usd REAL NOT NULL DEFAULT 0,
+        uncached_input_cost_usd REAL NOT NULL DEFAULT 0,
         FOREIGN KEY (session_id) REFERENCES sessions(id)
       );
 
@@ -107,6 +122,9 @@ export class KvStore {
   private migrateTurnsTable(): void {
     const cols = this.db.prepare("PRAGMA table_info(turns)").all() as Array<{ name: string }>;
     const existing = new Set(cols.map((c) => c.name));
+    if (!existing.has("raw_request_body_gz")) {
+      this.db.exec("ALTER TABLE turns ADD COLUMN raw_request_body_gz BLOB;");
+    }
     if (!existing.has("explicit_key")) {
       this.db.exec("ALTER TABLE turns ADD COLUMN explicit_key TEXT;");
     }
@@ -118,6 +136,15 @@ export class KvStore {
     }
     if (!existing.has("message_count")) {
       this.db.exec("ALTER TABLE turns ADD COLUMN message_count INTEGER NOT NULL DEFAULT 0;");
+    }
+    if (!existing.has("cache_read_cost_usd")) {
+      this.db.exec("ALTER TABLE turns ADD COLUMN cache_read_cost_usd REAL NOT NULL DEFAULT 0;");
+    }
+    if (!existing.has("cache_write_cost_usd")) {
+      this.db.exec("ALTER TABLE turns ADD COLUMN cache_write_cost_usd REAL NOT NULL DEFAULT 0;");
+    }
+    if (!existing.has("uncached_input_cost_usd")) {
+      this.db.exec("ALTER TABLE turns ADD COLUMN uncached_input_cost_usd REAL NOT NULL DEFAULT 0;");
     }
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_turns_session_first_user
@@ -158,18 +185,34 @@ export class KvStore {
       .run(id, label, healed ? 1 : 0, Date.now());
   }
 
-  recordTurn(turn: Omit<TurnRecord, "id">, fingerprint?: ConversationFingerprint): TurnRecord {
+  recordTurn(
+    turn: Omit<TurnRecord, "id">,
+    fingerprint?: ConversationFingerprint,
+    options?: { storeBody?: boolean; ttl1h?: boolean }
+  ): TurnRecord {
     const fp =
       fingerprint ??
       extractConversationFingerprint(turn.provider, Buffer.from(turn.rawRequestBody, "utf8"));
+    const costBreakdown = estimateCost(turn.model, turn.usage, 0, {
+      provider: turn.provider,
+      ttl1h: options?.ttl1h,
+    });
+    const persistBody = options?.storeBody !== false;
+    const rawBuf = persistBody ? Buffer.from(turn.rawRequestBody, "utf8") : Buffer.alloc(0);
+    const useGz = persistBody && rawBuf.length >= GZIP_MIN_BYTES;
+    const storedPlain = !persistBody || useGz ? "" : turn.rawRequestBody;
+    const storedGz = useGz ? gzipSync(rawBuf, { level: 1 }) : null;
+
     this.ensureSession(turn.sessionId, turn.sessionId, turn.healed);
     const stmt = this.db.prepare(`
       INSERT INTO turns (
         session_id, turn_index, timestamp_ms, provider, endpoint, model,
         status_code, latency_ms, healed, heal_changes_json, usage_json,
-        cost_usd, cache_hit_rate, wasted_usd, break_kind, diagnosis_json, raw_request_body,
-        explicit_key, first_user_hash, system_hash, message_count
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        cost_usd, cache_hit_rate, wasted_usd, break_kind, diagnosis_json,
+        raw_request_body, raw_request_body_gz,
+        explicit_key, first_user_hash, system_hash, message_count,
+        cache_read_cost_usd, cache_write_cost_usd, uncached_input_cost_usd
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const res = stmt.run(
       turn.sessionId,
@@ -188,11 +231,15 @@ export class KvStore {
       turn.diagnosis.wastedUsd,
       turn.diagnosis.kind,
       JSON.stringify(turn.diagnosis),
-      turn.rawRequestBody,
+      storedPlain,
+      storedGz,
       fp.explicitKey,
       fp.firstUserHash,
       fp.systemHash,
-      fp.messageCount
+      fp.messageCount,
+      costBreakdown.cacheReadCostUsd,
+      costBreakdown.cacheWriteCostUsd,
+      costBreakdown.inputCostUsd
     );
 
     return {
@@ -209,14 +256,15 @@ export class KvStore {
     sessionId: string,
     provider: ProviderKind,
     fingerprint: ConversationFingerprint,
-    buildTurn: (prevTurn: TurnRecord | null, turnIndex: number) => Omit<TurnRecord, "id">
+    buildTurn: (prevTurn: TurnRecord | null, turnIndex: number) => Omit<TurnRecord, "id">,
+    options?: { storeBody?: boolean; ttl1h?: boolean }
   ): TurnRecord {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const prevTurn = this.findBaselineTurn(sessionId, provider, fingerprint);
       const turnIndex = this.getNextTurnIndex(sessionId);
       const built = buildTurn(prevTurn, turnIndex);
-      const saved = this.recordTurn(built, fingerprint);
+      const saved = this.recordTurn(built, fingerprint, options);
       this.db.exec("COMMIT");
       return saved;
     } catch (err) {
@@ -238,9 +286,10 @@ export class KvStore {
       SELECT
         id, session_id, turn_index, timestamp_ms, provider, endpoint, model,
         status_code, latency_ms, healed, heal_changes_json, usage_json,
-        cost_usd, diagnosis_json, raw_request_body
+        cost_usd, diagnosis_json, raw_request_body, raw_request_body_gz
       FROM turns
       WHERE session_id = ? AND status_code >= 200 AND status_code < 300
+        AND break_kind != 'USAGE_UNAVAILABLE'
     `;
 
     // 1. Explicit cache routing key (e.g. OpenAI prompt_cache_key)
@@ -296,12 +345,17 @@ export class KvStore {
           s.healed,
           s.created_at_ms,
           COUNT(t.id) AS turn_count,
-          AVG(CASE WHEN t.turn_index > 1 THEN t.cache_hit_rate END) AS avg_cache_hit_rate,
+          AVG(CASE WHEN t.turn_index > 1 AND t.break_kind != 'USAGE_UNAVAILABLE' THEN t.cache_hit_rate END) AS avg_cache_hit_rate,
+          SUM(CASE WHEN t.turn_index > 1 AND t.break_kind != 'USAGE_UNAVAILABLE' THEN COALESCE(json_extract(t.usage_json, '$.cacheReadTokens'), 0) ELSE 0 END) AS weighted_cache_read_tokens,
+          SUM(CASE WHEN t.turn_index > 1 AND t.break_kind != 'USAGE_UNAVAILABLE' THEN COALESCE(json_extract(t.usage_json, '$.totalPromptTokens'), 0) ELSE 0 END) AS weighted_total_prompt_tokens,
           SUM(t.cost_usd) AS total_cost_usd,
           SUM(t.wasted_usd) AS total_wasted_usd,
           SUM(COALESCE(json_extract(t.diagnosis_json, '$.wastedTokens'), 0)) AS total_wasted_tokens,
           SUM(COALESCE(json_extract(t.diagnosis_json, '$.wastedMs'), 0)) AS total_wasted_ms,
-          SUM(CASE WHEN t.break_kind NOT IN ('NONE', 'FIRST_TURN') THEN 1 ELSE 0 END) AS break_count
+          SUM(CASE WHEN t.break_kind NOT IN ('NONE', 'FIRST_TURN', 'USAGE_UNAVAILABLE') THEN 1 ELSE 0 END) AS break_count,
+          SUM(t.cache_read_cost_usd) AS cache_read_cost_usd,
+          SUM(t.cache_write_cost_usd) AS cache_write_cost_usd,
+          SUM(t.uncached_input_cost_usd) AS uncached_input_cost_usd
         FROM sessions s
         LEFT JOIN turns t ON t.session_id = s.id
         WHERE s.id = ?
@@ -323,12 +377,17 @@ export class KvStore {
           s.healed,
           s.created_at_ms,
           COUNT(t.id) AS turn_count,
-          AVG(CASE WHEN t.turn_index > 1 THEN t.cache_hit_rate END) AS avg_cache_hit_rate,
+          AVG(CASE WHEN t.turn_index > 1 AND t.break_kind != 'USAGE_UNAVAILABLE' THEN t.cache_hit_rate END) AS avg_cache_hit_rate,
+          SUM(CASE WHEN t.turn_index > 1 AND t.break_kind != 'USAGE_UNAVAILABLE' THEN COALESCE(json_extract(t.usage_json, '$.cacheReadTokens'), 0) ELSE 0 END) AS weighted_cache_read_tokens,
+          SUM(CASE WHEN t.turn_index > 1 AND t.break_kind != 'USAGE_UNAVAILABLE' THEN COALESCE(json_extract(t.usage_json, '$.totalPromptTokens'), 0) ELSE 0 END) AS weighted_total_prompt_tokens,
           SUM(t.cost_usd) AS total_cost_usd,
           SUM(t.wasted_usd) AS total_wasted_usd,
           SUM(COALESCE(json_extract(t.diagnosis_json, '$.wastedTokens'), 0)) AS total_wasted_tokens,
           SUM(COALESCE(json_extract(t.diagnosis_json, '$.wastedMs'), 0)) AS total_wasted_ms,
-          SUM(CASE WHEN t.break_kind NOT IN ('NONE', 'FIRST_TURN') THEN 1 ELSE 0 END) AS break_count
+          SUM(CASE WHEN t.break_kind NOT IN ('NONE', 'FIRST_TURN', 'USAGE_UNAVAILABLE') THEN 1 ELSE 0 END) AS break_count,
+          SUM(t.cache_read_cost_usd) AS cache_read_cost_usd,
+          SUM(t.cache_write_cost_usd) AS cache_write_cost_usd,
+          SUM(t.uncached_input_cost_usd) AS uncached_input_cost_usd
         FROM sessions s
         LEFT JOIN turns t ON t.session_id = s.id
         GROUP BY s.id
@@ -361,7 +420,7 @@ export class KvStore {
         SELECT
           id, session_id, turn_index, timestamp_ms, provider, endpoint, model,
           status_code, latency_ms, healed, heal_changes_json, usage_json,
-          cost_usd, diagnosis_json, raw_request_body
+          cost_usd, diagnosis_json, raw_request_body, raw_request_body_gz
         FROM turns
         WHERE session_id = ?
         ORDER BY turn_index ASC, id ASC
@@ -378,7 +437,7 @@ export class KvStore {
             SELECT
               id, session_id, turn_index, timestamp_ms, provider, endpoint, model,
               status_code, latency_ms, healed, heal_changes_json, usage_json,
-              cost_usd, diagnosis_json, raw_request_body
+              cost_usd, diagnosis_json, raw_request_body, raw_request_body_gz
             FROM turns
             WHERE session_id = ? AND model = ? AND status_code >= 200 AND status_code < 300
             ORDER BY turn_index DESC, id DESC
@@ -390,7 +449,7 @@ export class KvStore {
             SELECT
               id, session_id, turn_index, timestamp_ms, provider, endpoint, model,
               status_code, latency_ms, healed, heal_changes_json, usage_json,
-              cost_usd, diagnosis_json, raw_request_body
+              cost_usd, diagnosis_json, raw_request_body, raw_request_body_gz
             FROM turns
             WHERE session_id = ?
             ORDER BY turn_index DESC, id DESC
@@ -399,6 +458,53 @@ export class KvStore {
           .get(sessionId) as unknown as RawTurnRow | undefined);
 
     return row ? hydrateTurn(row) : null;
+  }
+
+  /** Delete sessions (and their turns) created before `cutoffMs`. */
+  pruneSessionsOlderThan(cutoffMs: number): { sessionsDeleted: number; turnsDeleted: number } {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const turnsRes = this.db
+        .prepare("DELETE FROM turns WHERE session_id IN (SELECT id FROM sessions WHERE created_at_ms < ?)")
+        .run(cutoffMs);
+      const sessRes = this.db
+        .prepare("DELETE FROM sessions WHERE created_at_ms < ?")
+        .run(cutoffMs);
+      this.db.exec("COMMIT");
+      return {
+        sessionsDeleted: Number(sessRes.changes ?? 0),
+        turnsDeleted: Number(turnsRes.changes ?? 0),
+      };
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  }
+
+  /** Clear stored raw request bodies for older turns while preserving metadata, snippets, and metrics. */
+  pruneBodiesKeepRecent(keepPerSession = 2): { bodiesCleared: number } {
+    const res = this.db
+      .prepare(`
+        UPDATE turns
+        SET raw_request_body = '', raw_request_body_gz = NULL
+        WHERE (length(raw_request_body) > 0 OR raw_request_body_gz IS NOT NULL)
+          AND id NOT IN (
+            SELECT id FROM (
+              SELECT id, ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY turn_index DESC, id DESC) AS rn
+              FROM turns
+            ) WHERE rn <= ?
+          )
+      `)
+      .run(Math.max(0, keepPerSession));
+    return { bodiesCleared: Number(res.changes ?? 0) };
+  }
+
+  vacuum(): void {
+    this.db.exec("VACUUM;");
   }
 
   getNextTurnIndex(sessionId: string): number {
@@ -414,6 +520,11 @@ export class KvStore {
 }
 
 function hydrateSessionSummary(r: RawSessionAggRow): SessionSummary {
+  const avgHit = Number(r.avg_cache_hit_rate ?? 0);
+  const wRead = Number(r.weighted_cache_read_tokens ?? 0);
+  const wTotal = Number(r.weighted_total_prompt_tokens ?? 0);
+  const weightedCacheHitRate = wTotal > 0 ? Math.min(1, Math.max(0, wRead / wTotal)) : avgHit;
+
   return {
     id: r.id,
     label: r.label,
@@ -421,12 +532,16 @@ function hydrateSessionSummary(r: RawSessionAggRow): SessionSummary {
     healed: r.healed === 1,
     createdAtMs: r.created_at_ms,
     turnCount: Number(r.turn_count ?? 0),
-    avgCacheHitRate: Number(r.avg_cache_hit_rate ?? 0),
+    avgCacheHitRate: avgHit,
+    weightedCacheHitRate,
     totalCostUsd: Number(r.total_cost_usd ?? 0),
     totalWastedUsd: Number(r.total_wasted_usd ?? 0),
     totalWastedTokens: Number(r.total_wasted_tokens ?? 0),
     totalWastedMs: Number(r.total_wasted_ms ?? 0),
     breakCount: Number(r.break_count ?? 0),
+    cacheReadCostUsd: Number(r.cache_read_cost_usd ?? 0),
+    cacheWriteCostUsd: Number(r.cache_write_cost_usd ?? 0),
+    uncachedInputCostUsd: Number(r.uncached_input_cost_usd ?? 0),
   };
 }
 
@@ -449,9 +564,22 @@ function hydrateTurnSummary(row: RawTurnSummaryRow): TurnSummary {
   };
 }
 
+function hydrateRawBody(row: RawTurnRow): string {
+  if (row.raw_request_body_gz && row.raw_request_body_gz.byteLength > 0) {
+    try {
+      return gunzipSync(Buffer.from(row.raw_request_body_gz), {
+        maxOutputLength: MAX_DECOMPRESSED_BODY_BYTES,
+      }).toString("utf8");
+    } catch {
+      return row.raw_request_body;
+    }
+  }
+  return row.raw_request_body;
+}
+
 function hydrateTurn(row: RawTurnRow): TurnRecord {
   return {
     ...hydrateTurnSummary(row),
-    rawRequestBody: row.raw_request_body,
+    rawRequestBody: hydrateRawBody(row),
   };
 }

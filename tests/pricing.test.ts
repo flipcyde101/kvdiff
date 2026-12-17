@@ -103,6 +103,8 @@ describe("estimateCost", () => {
       expect(rates.outputPer1M).toBe(8);
     }
 
-    expect(lookupModelPricing("gpt-5").inputPer1M).toBe(2.5);
+    expect(lookupModelPricing("gpt-5").inputPer1M).toBe(1.25);
+    expect(lookupModelPricing("gpt-5").cacheReadPer1M).toBe(0.125);
+    expect(lookupModelPricing("gpt-4o").inputPer1M).toBe(2.5);
   });
 });

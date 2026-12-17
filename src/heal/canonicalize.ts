@@ -110,9 +110,125 @@ function getToolSortKey(tool: unknown): string {
   return "";
 }
 
+export interface HealOptions {
+  /** Sort tool definitions and schema keys deterministically (default: true). */
+  sortTools?: boolean;
+  /** Auto-inject a stable prompt_cache_key on OpenAI requests when absent. */
+  cacheKey?: string;
+  /** Pin volatile ISO/clock timestamps in system prompts to the baseline turn when rest of text matches. */
+  healTimestamps?: boolean;
+  /** Baseline raw JSON body from the previous turn in this conversation thread. */
+  baselineBody?: string;
+}
+
+const VOLATILE_TS_RE =
+  /\b(?:\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?|\d{2}:\d{2}:\d{2}(?:\s*(?:UTC|GMT|Z))?)\b/g;
+
+function pinVolatileTimestampString(prevText: unknown, currText: unknown): string | null {
+  if (typeof prevText !== "string" || typeof currText !== "string" || prevText === currText) {
+    return null;
+  }
+  const prevSkeleton = prevText.replace(VOLATILE_TS_RE, "<TS>");
+  const currSkeleton = currText.replace(VOLATILE_TS_RE, "<TS>");
+  if (prevSkeleton !== currSkeleton || !prevSkeleton.includes("<TS>")) {
+    return null;
+  }
+  return prevText;
+}
+
+function pinSystemTimestamps(
+  provider: ProviderKind,
+  baselineRoot: Record<string, unknown>,
+  currRoot: Record<string, unknown>
+): boolean {
+  let changed = false;
+
+  if (provider === "anthropic") {
+    const pinnedStr = pinVolatileTimestampString(baselineRoot.system, currRoot.system);
+    if (pinnedStr !== null) {
+      currRoot.system = pinnedStr;
+      return true;
+    }
+    if (Array.isArray(baselineRoot.system) && Array.isArray(currRoot.system)) {
+      const n = Math.min(baselineRoot.system.length, currRoot.system.length);
+      for (let i = 0; i < n; i++) {
+        const pb = baselineRoot.system[i];
+        const cb = currRoot.system[i];
+        if (pb && cb && typeof pb === "object" && typeof cb === "object") {
+          const pinned = pinVolatileTimestampString(
+            (pb as Record<string, unknown>).text,
+            (cb as Record<string, unknown>).text
+          );
+          if (pinned !== null) {
+            (cb as Record<string, unknown>).text = pinned;
+            changed = true;
+          }
+        }
+      }
+    }
+    return changed;
+  }
+
+  if (provider === "gemini") {
+    const prevKey = "systemInstruction" in baselineRoot ? "systemInstruction" : "system_instruction";
+    const currKey = "systemInstruction" in currRoot ? "systemInstruction" : "system_instruction";
+    const pSys = baselineRoot[prevKey];
+    const cSys = currRoot[currKey];
+    if (pSys && cSys && typeof pSys === "object" && typeof cSys === "object") {
+      const pParts = (pSys as Record<string, unknown>).parts;
+      const cParts = (cSys as Record<string, unknown>).parts;
+      if (Array.isArray(pParts) && Array.isArray(cParts)) {
+        const n = Math.min(pParts.length, cParts.length);
+        for (let i = 0; i < n; i++) {
+          const pp = pParts[i];
+          const cp = cParts[i];
+          if (pp && cp && typeof pp === "object" && typeof cp === "object") {
+            const pinned = pinVolatileTimestampString(
+              (pp as Record<string, unknown>).text,
+              (cp as Record<string, unknown>).text
+            );
+            if (pinned !== null) {
+              (cp as Record<string, unknown>).text = pinned;
+              changed = true;
+            }
+          }
+        }
+      }
+    }
+    return changed;
+  }
+
+  // OpenAI / local-openai: instructions + leading system/developer messages
+  const pinnedInstr = pinVolatileTimestampString(baselineRoot.instructions, currRoot.instructions);
+  if (pinnedInstr !== null) {
+    currRoot.instructions = pinnedInstr;
+    changed = true;
+  }
+  if (Array.isArray(baselineRoot.messages) && Array.isArray(currRoot.messages)) {
+    const n = Math.min(baselineRoot.messages.length, currRoot.messages.length);
+    for (let i = 0; i < n; i++) {
+      const pm = baselineRoot.messages[i];
+      const cm = currRoot.messages[i];
+      if (!pm || !cm || typeof pm !== "object" || typeof cm !== "object") break;
+      const pRec = pm as Record<string, unknown>;
+      const cRec = cm as Record<string, unknown>;
+      if ((pRec.role !== "system" && pRec.role !== "developer") || (cRec.role !== "system" && cRec.role !== "developer")) {
+        break;
+      }
+      const pinned = pinVolatileTimestampString(pRec.content, cRec.content);
+      if (pinned !== null) {
+        cRec.content = pinned;
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
 export function healRequestPayload(
   provider: ProviderKind,
-  rawBody: Buffer
+  rawBody: Buffer,
+  options?: HealOptions
 ): { body: Buffer; changes: string[] } {
   let parsed: unknown;
   try {
@@ -127,8 +243,9 @@ export function healRequestPayload(
 
   const root = parsed as Record<string, unknown>;
   const changes: string[] = [];
+  const shouldSortTools = options?.sortTools !== false;
 
-  if (Array.isArray(root.tools) && root.tools.length > 0) {
+  if (shouldSortTools && Array.isArray(root.tools) && root.tools.length > 0) {
     const toolsArr = root.tools;
     if (provider === "gemini") {
       const beforeTools = JSON.stringify(toolsArr);
@@ -170,7 +287,33 @@ export function healRequestPayload(
     }
   }
 
+  if (
+    options?.cacheKey &&
+    provider === "openai" &&
+    typeof root.prompt_cache_key !== "string"
+  ) {
+    root.prompt_cache_key = options.cacheKey;
+    changes.push(`injected stable prompt_cache_key (${options.cacheKey})`);
+  }
+
+  if (options?.healTimestamps && options.baselineBody) {
+    try {
+      const baseParsed = JSON.parse(options.baselineBody);
+      if (baseParsed && typeof baseParsed === "object" && !Array.isArray(baseParsed)) {
+        if (pinSystemTimestamps(provider, baseParsed as Record<string, unknown>, root)) {
+          changes.push("pinned volatile system timestamp to baseline");
+        }
+      }
+    } catch {
+      // ignore unparseable baseline
+    }
+  }
+
   // Always emit compact canonical JSON under --heal when bytes differ (prevents Turn 1 compact vs Turn 2 pretty mismatch)
+  if (!shouldSortTools && changes.length === 0) {
+    return { body: rawBody, changes: [] };
+  }
+
   const serialized = Buffer.from(JSON.stringify(root), "utf8");
   if (!serialized.equals(rawBody)) {
     if (changes.length === 0) {

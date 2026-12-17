@@ -12,6 +12,7 @@ export type CacheBreakKind =
   | "PREFIX_TOO_SHORT"
   | "MODEL_CHANGED"
   | "HISTORY_MUTATED"
+  | "USAGE_UNAVAILABLE"
   | "UNKNOWN";
 
 export interface TokenUsage {
@@ -20,6 +21,14 @@ export interface TokenUsage {
   cacheWriteTokens: number;
   outputTokens: number;
   totalPromptTokens: number;
+  /** False when the upstream response returned no usage counters (e.g. OpenAI stream without include_usage). */
+  usageAvailable?: boolean;
+  /** Anthropic 5-minute ephemeral cache creation tokens (1.25x input rate). */
+  cacheWrite5mTokens?: number;
+  /** Anthropic 1-hour ephemeral cache creation tokens (2.0x input rate). */
+  cacheWrite1hTokens?: number;
+  /** Thinking / reasoning tokens reported by Gemini (thoughtsTokenCount) or OpenAI (reasoning_tokens). */
+  reasoningTokens?: number;
   /** Local servers (llama.cpp): milliseconds spent evaluating the prompt this turn (timings.prompt_ms). */
   promptMs?: number;
   /** Local servers (llama.cpp): prompt tokens actually evaluated this turn, i.e. not served from cache (timings.prompt_n). */
@@ -47,6 +56,8 @@ export interface CacheDiagnosis {
   wastedMs?: number | null;
   /** True when a local server dropped its whole cache even though most of the prefix was unchanged. */
   fullReprocess?: boolean;
+  /** False when the cloud model is not in the pricing table (costs shown as $0 are unknown, not free). */
+  pricingKnown?: boolean;
 }
 
 export interface TurnRecord {
@@ -78,16 +89,23 @@ export interface SessionSummary {
   createdAtMs: number;
   turnCount: number;
   avgCacheHitRate: number;
+  /** Token-weighted cache hit rate across non-first turns with measured usage (SUM(read)/SUM(prompt)). */
+  weightedCacheHitRate?: number;
   totalCostUsd: number;
   totalWastedUsd: number;
   totalWastedTokens: number;
   totalWastedMs: number;
   breakCount: number;
+  cacheReadCostUsd?: number;
+  cacheWriteCostUsd?: number;
+  uncachedInputCostUsd?: number;
 }
 
 export interface ModelRates {
   inputPer1M: number;
   cacheReadPer1M: number;
   cacheWritePer1M: number;
+  /** Optional 1-hour TTL cache write rate (Anthropic 2.0x base input). */
+  cacheWrite1hPer1M?: number;
   outputPer1M: number;
 }

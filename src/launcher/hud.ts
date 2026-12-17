@@ -9,7 +9,7 @@ function fmtSec(ms: number): string {
 }
 
 function isBreak(d: CacheDiagnosis): boolean {
-  return d.kind !== "NONE" && d.kind !== "FIRST_TURN";
+  return d.kind !== "NONE" && d.kind !== "FIRST_TURN" && d.kind !== "USAGE_UNAVAILABLE";
 }
 
 /** "re-read 1,583 tok (51 s)" for turns that re-read cached tokens, or "" when nothing was lost. */

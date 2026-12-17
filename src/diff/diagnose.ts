@@ -186,18 +186,51 @@ function locateRawBreak(prevBuf: Buffer, currBuf: Buffer): LocatedBreak {
   };
 }
 
+export function anthropicMinCacheTokens(model: string): number {
+  if (/opus-4-[56]|4-[56]-opus|haiku-4-5|4-5-haiku/i.test(model)) return 4_096;
+  if (/haiku/i.test(model)) return 2_048;
+  return 1_024;
+}
+
 export function diagnoseCacheBreak(params: {
   provider: ProviderKind;
   prevTurn: TurnRecord | null;
   currBody: Buffer;
+  currObj?: Record<string, unknown> | null;
   currModel: string;
   currTimestampMs: number;
   currUsage: TokenUsage;
 }): CacheDiagnosis {
   const { provider, prevTurn, currBody, currModel, currTimestampMs, currUsage } = params;
 
+  const currObj = params.currObj !== undefined ? params.currObj : safeJsonParse(currBody.toString("utf8"));
+  const ttl = cacheTtlMs(provider, currObj);
   const expectedCacheable = prevTurn ? prevTurn.usage.totalPromptTokens : 0;
-  const { cacheHitRate, wastedUsd } = estimateCost(currModel, currUsage, expectedCacheable);
+  const costEst = estimateCost(currModel, currUsage, expectedCacheable, {
+    provider,
+    ttl1h: provider === "anthropic" && ttl === 60 * MINUTE_MS,
+  });
+  const { cacheHitRate, wastedUsd, pricingKnown } = costEst;
+
+  if (currUsage.usageAvailable === false) {
+    return {
+      kind: "USAGE_UNAVAILABLE",
+      byteOffset: null,
+      jsonPath: null,
+      prevSnippet: "",
+      currSnippet: "",
+      prevHighlightOffset: null,
+      currHighlightOffset: null,
+      prevTurnIndex: prevTurn ? prevTurn.turnIndex : null,
+      summary:
+        "Provider response included no token usage metrics. For OpenAI streaming, enable stream_options: { include_usage: true }.",
+      wastedUsd: 0,
+      cacheHitRate: 0,
+      wastedTokens: 0,
+      wastedMs: null,
+      pricingKnown,
+    };
+  }
 
   if (!prevTurn) {
     return {
@@ -214,14 +247,16 @@ export function diagnoseCacheBreak(params: {
       cacheHitRate,
       wastedTokens: 0,
       wastedMs: null,
+      pricingKnown,
     };
   }
 
   const prevBuf = Buffer.from(prevTurn.rawRequestBody, "utf8");
-  const located: LocatedBreak = findSectionBreak(provider, prevBuf, currBody) ?? locateRawBreak(prevBuf, currBody);
-
   const prevObj = safeJsonParse(prevTurn.rawRequestBody);
-  const currObj = safeJsonParse(currBody.toString("utf8"));
+  const located: LocatedBreak =
+    findSectionBreak(provider, prevBuf, currBody, prevObj ?? undefined, currObj ?? undefined) ??
+    locateRawBreak(prevBuf, currBody);
+
   const isLocal = provider === "local-openai";
 
   const totalPrompt =
@@ -244,6 +279,7 @@ export function diagnoseCacheBreak(params: {
     currHighlightOffset: located.currHighlightOffset,
     prevTurnIndex: prevTurn.turnIndex,
     cacheHitRate,
+    pricingKnown,
   };
 
   if (isHealthyHit) {
@@ -286,7 +322,7 @@ export function diagnoseCacheBreak(params: {
   let summary = lead(`Cache miss at ${where}.`);
   let fullReprocess = false;
 
-  const ttl = cacheTtlMs(provider, currObj ?? prevObj);
+  const effectiveTtl = cacheTtlMs(provider, currObj ?? prevObj);
   const gapMs = currTimestampMs - prevTurn.timestampMs;
 
   if (currModel !== prevTurn.model) {
@@ -296,10 +332,16 @@ export function diagnoseCacheBreak(params: {
     (provider === "openai" && totalPrompt > 0 && totalPrompt < OPENAI_MIN_CACHE_TOKENS) ||
     (provider === "gemini" &&
       totalPrompt > 0 &&
-      totalPrompt < (/flash/i.test(currModel) ? GEMINI_FLASH_MIN_CACHE_TOKENS : GEMINI_PRO_MIN_CACHE_TOKENS))
+      totalPrompt < (/flash/i.test(currModel) ? GEMINI_FLASH_MIN_CACHE_TOKENS : GEMINI_PRO_MIN_CACHE_TOKENS)) ||
+    (provider === "anthropic" &&
+      located.appendOnly &&
+      totalPrompt > 0 &&
+      currUsage.cacheReadTokens === 0 &&
+      currUsage.cacheWriteTokens === 0 &&
+      totalPrompt < anthropicMinCacheTokens(currModel))
   ) {
     kind = "PREFIX_TOO_SHORT";
-    summary = `Prompt (${totalPrompt} tokens) is below ${provider} minimum implicit-cache prefix threshold.`;
+    summary = `Prompt (${totalPrompt} tokens) is below ${provider} minimum cacheable prefix threshold.`;
   } else if (located.section === "tools") {
     const prevTools = extractToolNames(provider, prevObj);
     const currTools = extractToolNames(provider, currObj);
@@ -318,9 +360,9 @@ export function diagnoseCacheBreak(params: {
     summary = lead(`Earlier conversation history mutated at ${where}.`);
   } else if (located.appendOnly) {
     // The cached prefix is byte-identical; the miss came from outside the request body.
-    if (ttl !== null && gapMs > ttl && currUsage.cacheReadTokens === 0) {
+    if (effectiveTtl !== null && gapMs > effectiveTtl && currUsage.cacheReadTokens === 0) {
       kind = "TTL_EXPIRED";
-      summary = `Prefix bytes matched, but ${Math.round(gapMs / 1000)}s elapsed since previous turn (>${formatTtl(ttl)} ${provider} cache TTL).`;
+      summary = `Prefix bytes matched, but ${Math.round(gapMs / 1000)}s elapsed since previous turn (>${formatTtl(effectiveTtl)} ${provider} cache TTL).`;
     } else if (isLocal) {
       const dropped = expectedCacheable > 0 && currUsage.cacheReadTokens < expectedCacheable * LOCAL_DROPPED_FRACTION;
       if (dropped) {

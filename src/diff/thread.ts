@@ -47,12 +47,23 @@ const EMPTY_IGNORED = new Set<string>();
  */
 export function extractConversationFingerprint(
   provider: ProviderKind,
-  rawBody: Buffer
+  rawBody: Buffer,
+  preParsed?: Record<string, unknown> | null
 ): ConversationFingerprint {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(rawBody.toString("utf8"));
-  } catch {
+  let parsed: unknown = preParsed;
+  if (parsed === undefined) {
+    try {
+      parsed = JSON.parse(rawBody.toString("utf8"));
+    } catch {
+      const prefix = rawBody.subarray(0, 128).toString("utf8");
+      return {
+        explicitKey: null,
+        firstUserHash: prefix.length > 0 ? hashValue(prefix) : null,
+        systemHash: null,
+        messageCount: 1,
+      };
+    }
+  } else if (parsed === null) {
     const prefix = rawBody.subarray(0, 128).toString("utf8");
     return {
       explicitKey: null,

@@ -18,17 +18,28 @@ import { detectProvider } from "../providers/detect.js";
 import { parseAnthropicUsage } from "../providers/anthropic.js";
 import { parseOpenAiUsage } from "../providers/openai.js";
 import { extractGeminiModel, parseGeminiUsage } from "../providers/gemini.js";
-import { diagnoseCacheBreak } from "../diff/diagnose.js";
+import { cacheTtlMs, diagnoseCacheBreak } from "../diff/diagnose.js";
 import { extractConversationFingerprint } from "../diff/thread.js";
 import { healRequestPayload } from "../heal/canonicalize.js";
 import { estimateCost } from "../pricing.js";
-import { SseTeeParser } from "./sse.js";
+import { StreamingUsageSseParser } from "./sse.js";
+
+const DEFAULT_MAX_REQUEST_BYTES = 32 * 1024 * 1024;
+const MINUTE_MS = 60_000;
 
 export interface ProxyServerOptions {
   store: KvStore;
   port: number;
   host?: string;
   heal: boolean;
+  /** Opt-in: inject a deterministic per-session prompt_cache_key on OpenAI requests when absent. */
+  healCacheKey?: boolean;
+  /** Opt-in: pin volatile ISO/clock timestamps in system prompts to the thread's baseline turn. */
+  healTimestamps?: boolean;
+  /** Privacy mode: do not persist raw request bodies in SQLite (keep rolling in-memory baselines only). */
+  noStoreBody?: boolean;
+  /** Cap request/decompression buffer size in bytes (default: 32 MiB). */
+  maxRequestBytes?: number;
   defaultSessionId: string;
   upstreamAnthropic?: string;
   upstreamOpenAi?: string;
@@ -307,48 +318,79 @@ async function listenAndVerifyProxyServer(
   return addr.port;
 }
 
-function decompressIfNeeded(buf: Buffer, encodingHeader: string | string[] | undefined): Buffer {
+function decompressIfNeeded(
+  buf: Buffer,
+  encodingHeader: string | string[] | undefined,
+  maxOutputLength = DEFAULT_MAX_REQUEST_BYTES
+): Buffer {
   const enc = (Array.isArray(encodingHeader) ? encodingHeader[0] : encodingHeader ?? "").toLowerCase().trim();
   if (!enc || buf.length === 0) return buf;
   try {
-    if (enc.includes("gzip")) return gunzipSync(buf);
-    if (enc.includes("br")) return brotliDecompressSync(buf);
-    if (enc.includes("deflate")) return inflateSync(buf);
+    if (enc.includes("gzip")) return gunzipSync(buf, { maxOutputLength });
+    if (enc.includes("br")) return brotliDecompressSync(buf, { maxOutputLength });
+    if (enc.includes("deflate")) return inflateSync(buf, { maxOutputLength });
   } catch {
     return buf;
   }
   return buf;
 }
 
-function createStreamingDecompressor(encodingHeader: string | string[] | undefined): Transform | null {
+function createStreamingDecompressor(
+  encodingHeader: string | string[] | undefined,
+  maxOutputLength = DEFAULT_MAX_REQUEST_BYTES
+): Transform | null {
   const enc = (Array.isArray(encodingHeader) ? encodingHeader[0] : encodingHeader ?? "").toLowerCase().trim();
   if (!enc) return null;
-  if (enc.includes("gzip")) return createGunzip();
-  if (enc.includes("br")) return createBrotliDecompress();
-  if (enc.includes("deflate")) return createInflate();
+  if (enc.includes("gzip")) return createGunzip({ maxOutputLength });
+  if (enc.includes("br")) return createBrotliDecompress({ maxOutputLength });
+  if (enc.includes("deflate")) return createInflate({ maxOutputLength });
   return null;
 }
 
-function readStreamToBuffer(req: http.IncomingMessage): Promise<Buffer> {
+function readStreamToBuffer(
+  req: http.IncomingMessage,
+  maxBytes = DEFAULT_MAX_REQUEST_BYTES
+): Promise<{ buf: Buffer; truncated: boolean }> {
   return new Promise((resolveBuf, reject) => {
     const chunks: Buffer[] = [];
-    req.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
-    req.on("end", () => resolveBuf(Buffer.concat(chunks)));
+    let total = 0;
+    let truncated = false;
+    req.on("data", (c) => {
+      const chunk = Buffer.isBuffer(c) ? c : Buffer.from(c);
+      if (total + chunk.length <= maxBytes) {
+        chunks.push(chunk);
+        total += chunk.length;
+      } else {
+        truncated = true;
+      }
+    });
+    req.on("end", () => resolveBuf({ buf: Buffer.concat(chunks), truncated }));
     req.on("error", reject);
   });
 }
 
-function extractModelFromRequest(provider: ProviderKind, urlPath: string, bodyBuf: Buffer): string {
+function safeParseJsonObject(buf: Buffer): Record<string, unknown> | null {
+  if (buf.length === 0) return null;
+  try {
+    const parsed = JSON.parse(buf.toString("utf8"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function extractModelFromRequest(
+  provider: ProviderKind,
+  urlPath: string,
+  parsedObj: Record<string, unknown> | null
+): string {
   if (provider === "gemini") {
     return extractGeminiModel(urlPath);
   }
-  try {
-    const parsed = JSON.parse(bodyBuf.toString("utf8")) as Record<string, unknown>;
-    if (typeof parsed.model === "string" && parsed.model.trim()) {
-      return parsed.model.trim();
-    }
-  } catch {
-    // ignore non-JSON body
+  if (parsedObj && typeof parsedObj.model === "string" && parsedObj.model.trim()) {
+    return parsedObj.model.trim();
   }
   return `${provider}-unknown`;
 }
@@ -380,9 +422,13 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
   close: () => Promise<void>;
 }> {
   const host = opts.host ?? "127.0.0.1";
+  const maxRequestBytes = opts.maxRequestBytes ?? DEFAULT_MAX_REQUEST_BYTES;
   const resolvedUiDir = resolve(opts.uiDir ?? resolveDefaultUiDir());
   const uiDirPrefix = resolvedUiDir.endsWith(sep) ? resolvedUiDir : `${resolvedUiDir}${sep}`;
   const sseClients = new Set<http.ServerResponse>();
+  // In-memory rolling cache of the most recent raw body per turnId when --no-store-body is enabled
+  const ephemeralBodies = new Map<number, string>();
+  const MAX_EPHEMERAL_BODIES = 32;
 
   const broadcastEvent = (payload: unknown): void => {
     const msg = `data: ${JSON.stringify(payload)}\n\n`;
@@ -503,8 +549,18 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
 
       // Reverse proxy LLM API traffic
       const startedAt = Date.now();
-      const rawReqBuf = await readStreamToBuffer(req);
-      const inspectReqBuf = decompressIfNeeded(rawReqBuf, req.headers["content-encoding"]);
+      const { buf: rawReqBuf, truncated: reqTruncated } = await readStreamToBuffer(req, maxRequestBytes);
+      if (reqTruncated) {
+        res.writeHead(413, { "content-type": "application/json; charset=utf-8" });
+        res.end(
+          JSON.stringify({
+            error: "kvdiff_payload_too_large",
+            message: `Request body exceeded kvdiff buffer limit (${maxRequestBytes} bytes).`,
+          })
+        );
+        return;
+      }
+      const inspectReqBuf = decompressIfNeeded(rawReqBuf, req.headers["content-encoding"], maxRequestBytes);
       const provider = detectProvider(normalized, req.headers, Boolean(opts.upstreamLocal));
       const upstreamBase = resolveUpstreamBase(provider, opts);
       const upstreamUrl = buildUpstreamUrl(
@@ -514,13 +570,31 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
         provider === "openai" && Boolean(opts.upstreamOpenAiIsClientBase)
       );
 
+      const sessionHeader = req.headers["x-kvdiff-session"];
+      const sessionId =
+        (typeof sessionHeader === "string" && sessionHeader.trim()) || opts.defaultSessionId;
+
       let forwardReqBuf = rawReqBuf;
       let healed = false;
       let healChanges: string[] = [];
       let recordedReqBuf = inspectReqBuf;
 
-      if (opts.heal && inspectReqBuf.length > 0 && req.method === "POST") {
-        const healRes = healRequestPayload(provider, inspectReqBuf);
+      const anyHealEnabled = Boolean(opts.heal || opts.healCacheKey || opts.healTimestamps);
+      if (anyHealEnabled && inspectReqBuf.length > 0 && req.method === "POST") {
+        let baselineBody: string | undefined;
+        if (opts.healTimestamps && isGenerationEndpoint(provider, pathname)) {
+          const preFp = extractConversationFingerprint(provider, inspectReqBuf);
+          const baselineTurn = opts.store.findBaselineTurn(sessionId, provider, preFp);
+          if (baselineTurn) {
+            baselineBody = baselineTurn.rawRequestBody || ephemeralBodies.get(baselineTurn.id);
+          }
+        }
+        const healRes = healRequestPayload(provider, inspectReqBuf, {
+          sortTools: opts.heal,
+          cacheKey: opts.healCacheKey ? `kvdiff-${sessionId}` : undefined,
+          healTimestamps: Boolean(opts.healTimestamps),
+          baselineBody,
+        });
         if (healRes.changes.length > 0) {
           forwardReqBuf = healRes.body;
           recordedReqBuf = healRes.body;
@@ -543,10 +617,6 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
         forwardHeaders["content-length"] = String(forwardReqBuf.length);
       }
 
-      const sessionHeader = req.headers["x-kvdiff-session"];
-      const sessionId =
-        (typeof sessionHeader === "string" && sessionHeader.trim()) || opts.defaultSessionId;
-
       const transport = upstreamUrl.protocol === "https:" ? https : http;
       const upstreamReq = transport.request(
         upstreamUrl,
@@ -566,8 +636,10 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
 
           const contentType = String(upstreamRes.headers["content-type"] ?? "").toLowerCase();
           const isSse = contentType.includes("text/event-stream");
-          const sseParser = isSse ? new SseTeeParser() : null;
-          const sseDecompressor = isSse ? createStreamingDecompressor(upstreamRes.headers["content-encoding"]) : null;
+          const sseParser = isSse ? new StreamingUsageSseParser(provider) : null;
+          const sseDecompressor = isSse
+            ? createStreamingDecompressor(upstreamRes.headers["content-encoding"], maxRequestBytes)
+            : null;
           let sseDecompressDone: Promise<void> | null = null;
 
           if (sseParser && sseDecompressor) {
@@ -585,7 +657,13 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
 
           upstreamRes.on("data", (chunk: Buffer) => {
             if (!res.writableEnded && !res.destroyed) {
-              res.write(chunk);
+              const ok = res.write(chunk);
+              if (!ok) {
+                upstreamRes.pause();
+                res.once("drain", () => {
+                  if (!upstreamRes.destroyed) upstreamRes.resume();
+                });
+              }
             }
             if (sseParser) {
               if (sseDecompressor) {
@@ -620,52 +698,80 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
                 return;
               }
 
-              let parsedPayload: unknown = null;
+              let usage: TokenUsage;
               if (sseParser) {
-                parsedPayload = sseParser.finish();
+                usage = sseParser.finishUsage();
               } else {
                 const rawResp = decompressIfNeeded(
                   Buffer.concat(respChunks),
-                  upstreamRes.headers["content-encoding"]
+                  upstreamRes.headers["content-encoding"],
+                  maxRequestBytes
                 );
+                let parsedPayload: unknown = null;
                 try {
                   parsedPayload = JSON.parse(rawResp.toString("utf8"));
                 } catch {
                   parsedPayload = null;
                 }
+                usage = parseProviderUsage(provider, parsedPayload);
               }
 
-              const model = extractModelFromRequest(provider, normalized, recordedReqBuf);
-              const usage = parseProviderUsage(provider, parsedPayload);
-              const fingerprint = extractConversationFingerprint(provider, recordedReqBuf);
+              const currObj = safeParseJsonObject(recordedReqBuf);
+              const model = extractModelFromRequest(provider, normalized, currObj);
+              const fingerprint = extractConversationFingerprint(provider, recordedReqBuf, currObj);
+              const ttl1h = provider === "anthropic" && cacheTtlMs(provider, currObj) === 60 * MINUTE_MS;
               const nowMs = Date.now();
-              const turn = opts.store.recordTurnAtomic(sessionId, provider, fingerprint, (prevTurn, turnIndex) => {
-                const diagnosis = diagnoseCacheBreak({
-                  provider,
-                  prevTurn,
-                  currBody: recordedReqBuf,
-                  currModel: model,
-                  currTimestampMs: nowMs,
-                  currUsage: usage,
-                });
-                const { costUsd } = estimateCost(model, usage, prevTurn?.usage.totalPromptTokens ?? 0);
-                return {
-                  sessionId,
-                  turnIndex,
-                  timestampMs: nowMs,
-                  provider,
-                  endpoint: pathname,
-                  model,
-                  statusCode,
-                  latencyMs: nowMs - startedAt,
-                  healed,
-                  healChanges,
-                  usage,
-                  costUsd,
-                  diagnosis,
-                  rawRequestBody: recordedReqBuf.toString("utf8"),
-                };
-              });
+              const rawBodyStr = recordedReqBuf.toString("utf8");
+
+              const turn = opts.store.recordTurnAtomic(
+                sessionId,
+                provider,
+                fingerprint,
+                (rawPrevTurn, turnIndex) => {
+                  const prevTurn =
+                    rawPrevTurn && !rawPrevTurn.rawRequestBody && ephemeralBodies.has(rawPrevTurn.id)
+                      ? { ...rawPrevTurn, rawRequestBody: ephemeralBodies.get(rawPrevTurn.id)! }
+                      : rawPrevTurn;
+                  const diagnosis = diagnoseCacheBreak({
+                    provider,
+                    prevTurn,
+                    currBody: recordedReqBuf,
+                    currObj,
+                    currModel: model,
+                    currTimestampMs: nowMs,
+                    currUsage: usage,
+                  });
+                  const { costUsd } = estimateCost(model, usage, prevTurn?.usage.totalPromptTokens ?? 0, {
+                    provider,
+                    ttl1h,
+                  });
+                  return {
+                    sessionId,
+                    turnIndex,
+                    timestampMs: nowMs,
+                    provider,
+                    endpoint: pathname,
+                    model,
+                    statusCode,
+                    latencyMs: nowMs - startedAt,
+                    healed,
+                    healChanges,
+                    usage,
+                    costUsd,
+                    diagnosis,
+                    rawRequestBody: rawBodyStr,
+                  };
+                },
+                { storeBody: !opts.noStoreBody, ttl1h }
+              );
+
+              if (opts.noStoreBody) {
+                ephemeralBodies.set(turn.id, rawBodyStr);
+                if (ephemeralBodies.size > MAX_EPHEMERAL_BODIES) {
+                  const oldest = ephemeralBodies.keys().next().value;
+                  if (oldest !== undefined) ephemeralBodies.delete(oldest);
+                }
+              }
 
               opts.onTurnRecorded?.(turn);
               const { rawRequestBody: _raw, ...turnSummary } = turn;

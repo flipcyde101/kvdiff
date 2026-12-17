@@ -1,9 +1,15 @@
 import type { TokenUsage } from "../types.js";
 
+interface AnthropicCacheCreationShape {
+  ephemeral_5m_input_tokens?: number;
+  ephemeral_1h_input_tokens?: number;
+}
+
 interface AnthropicUsageShape {
   input_tokens?: number;
   cache_read_input_tokens?: number;
   cache_creation_input_tokens?: number;
+  cache_creation?: AnthropicCacheCreationShape;
   output_tokens?: number;
 }
 
@@ -13,24 +19,58 @@ function asRecord(v: unknown): Record<string, unknown> | null {
     : null;
 }
 
-export function parseAnthropicUsage(bodyOrSseEvents: unknown): TokenUsage {
+export interface UsageAccumulator {
+  push(obj: unknown): void;
+  finish(): TokenUsage;
+}
+
+export function createAnthropicUsageAccumulator(): UsageAccumulator {
   let inputTokens = 0;
   let cacheReadTokens = 0;
   let cacheWriteTokens = 0;
+  let cacheWrite5mTokens: number | undefined;
+  let cacheWrite1hTokens: number | undefined;
   let outputTokens = 0;
+  let sawUsage = false;
 
   const applyUsage = (u: AnthropicUsageShape | null | undefined): void => {
     if (!u) return;
-    if (typeof u.input_tokens === "number") inputTokens = u.input_tokens;
-    if (typeof u.cache_read_input_tokens === "number") cacheReadTokens = u.cache_read_input_tokens;
-    if (typeof u.cache_creation_input_tokens === "number") cacheWriteTokens = u.cache_creation_input_tokens;
-    if (typeof u.output_tokens === "number") outputTokens = Math.max(outputTokens, u.output_tokens);
+    if (typeof u.input_tokens === "number") {
+      inputTokens = u.input_tokens;
+      sawUsage = true;
+    }
+    if (typeof u.cache_read_input_tokens === "number") {
+      cacheReadTokens = u.cache_read_input_tokens;
+      sawUsage = true;
+    }
+    if (typeof u.cache_creation_input_tokens === "number") {
+      cacheWriteTokens = u.cache_creation_input_tokens;
+      sawUsage = true;
+    }
+    const cc = asRecord(u.cache_creation) as AnthropicCacheCreationShape | null;
+    if (cc) {
+      if (typeof cc.ephemeral_5m_input_tokens === "number") {
+        cacheWrite5mTokens = cc.ephemeral_5m_input_tokens;
+        sawUsage = true;
+      }
+      if (typeof cc.ephemeral_1h_input_tokens === "number") {
+        cacheWrite1hTokens = cc.ephemeral_1h_input_tokens;
+        sawUsage = true;
+      }
+      if (cacheWriteTokens === 0 && (cacheWrite5mTokens !== undefined || cacheWrite1hTokens !== undefined)) {
+        cacheWriteTokens = (cacheWrite5mTokens ?? 0) + (cacheWrite1hTokens ?? 0);
+      }
+    }
+    if (typeof u.output_tokens === "number") {
+      outputTokens = Math.max(outputTokens, u.output_tokens);
+      sawUsage = true;
+    }
   };
 
-  if (Array.isArray(bodyOrSseEvents)) {
-    for (const ev of bodyOrSseEvents) {
+  return {
+    push(ev: unknown): void {
       const rec = asRecord(ev);
-      if (!rec) continue;
+      if (!rec) return;
       if (rec.type === "message_start") {
         const msg = asRecord(rec.message);
         applyUsage(asRecord(msg?.usage) as AnthropicUsageShape | null);
@@ -39,19 +79,31 @@ export function parseAnthropicUsage(bodyOrSseEvents: unknown): TokenUsage {
       } else if (rec.usage) {
         applyUsage(asRecord(rec.usage) as AnthropicUsageShape | null);
       }
+    },
+    finish(): TokenUsage {
+      const result: TokenUsage = {
+        inputTokens,
+        cacheReadTokens,
+        cacheWriteTokens,
+        outputTokens,
+        totalPromptTokens: inputTokens + cacheReadTokens + cacheWriteTokens,
+        usageAvailable: sawUsage,
+      };
+      if (cacheWrite5mTokens !== undefined) result.cacheWrite5mTokens = cacheWrite5mTokens;
+      if (cacheWrite1hTokens !== undefined) result.cacheWrite1hTokens = cacheWrite1hTokens;
+      return result;
+    },
+  };
+}
+
+export function parseAnthropicUsage(bodyOrSseEvents: unknown): TokenUsage {
+  const acc = createAnthropicUsageAccumulator();
+  if (Array.isArray(bodyOrSseEvents)) {
+    for (const ev of bodyOrSseEvents) {
+      acc.push(ev);
     }
   } else {
-    const rec = asRecord(bodyOrSseEvents);
-    if (rec?.usage) {
-      applyUsage(asRecord(rec.usage) as AnthropicUsageShape | null);
-    }
+    acc.push(bodyOrSseEvents);
   }
-
-  return {
-    inputTokens,
-    cacheReadTokens,
-    cacheWriteTokens,
-    outputTokens,
-    totalPromptTokens: inputTokens + cacheReadTokens + cacheWriteTokens,
-  };
+  return acc.finish();
 }
