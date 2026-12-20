@@ -41,7 +41,11 @@ describe("M3: generic acknowledgements are not completed generations", () => {
     expect(status("openai", "/v1/chat/completions", { usage: { prompt_tokens: 10, completion_tokens: 2 } })).toBe("complete");
     expect(status("openai", undefined, { usage: { prompt_tokens: 10, completion_tokens: 2 } })).toBe("complete");
     expect(status("openai", "/v1/chat/completions", { usage: {} })).toBe("unterminated");
-    expect(status("openai", "/v1/responses", { id: "r", object: "response", usage: { input_tokens: 5, output_tokens: 1 } })).toBe("complete");
+    expect(status("openai", "/v1/responses", { id: "r", usage: { input_tokens: 5, output_tokens: 1 } })).toBe("complete");
+    // Round 7 (M3): an object that names itself a Responses response needs its status; counters
+    // alone no longer complete it (this line expected "complete" before).
+    expect(status("openai", "/v1/responses", { id: "r", object: "response", usage: { input_tokens: 5, output_tokens: 1 } })).toBe("unterminated");
+    expect(status("openai", "/v1/responses", { id: "r", object: "response", status: "completed", usage: { input_tokens: 5, output_tokens: 1 } })).toBe("complete");
     expect(status("openai", "/v1/responses", { id: "r", object: "response" })).toBe("unterminated");
     expect(status("anthropic", "/v1/messages", { type: "message", stop_reason: "end_turn" })).toBe("complete");
     expect(status("anthropic", "/v1/messages", { usage: { input_tokens: 3, output_tokens: 1 } })).toBe("complete");

@@ -290,7 +290,7 @@ describe("M6: Responses API lineage and request-start ordering", () => {
         return;
       }
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ id, object: "response", model: "gpt-5", usage: responsesUsage }));
+      res.end(JSON.stringify({ id, object: "response", status: "completed", model: "gpt-5", usage: responsesUsage }));
     });
     cleanups.push(() => closeServer(upstream.server));
     const store = new KvStore(":memory:");

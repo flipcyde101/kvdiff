@@ -813,16 +813,18 @@ function hasPromptCounters(provider: ProviderKind, obj: JsonObj): boolean {
 
 /**
  * One operation's reading of a buffered object: null when the object carries none of that
- * operation's generation fields (a minimal body), else what the container's own terminal evidence
- * says. Round 6 (M3): a container is recognised by the PRESENCE of its fields, whatever their
- * values; invalid values are then simply not terminal evidence. `known`: the route named this
- * operation (a Responses `status` member is then the response's own; on an unknown route only an
- * `output` member or `object: "response"` shows one).
+ * operation's generation fields (a usage-only reply at most), else what the container's own
+ * terminal evidence says. Round 6 (M3): a container is recognised by the PRESENCE of its fields,
+ * whatever their values; invalid values are then simply not terminal evidence. Round 7 (M3): an
+ * object that names itself (`object: "response"`, `"chat.completion"`, `"text_completion"`,
+ * `type: "message"`) is that operation's response whatever else it carries, so it never completes
+ * on counters alone. `known`: the route or the body named this operation (a Responses `status`
+ * member is then the response's own; otherwise only an `output` member shows one).
  */
 type Classifier = (obj: JsonObj, known: boolean, requestedChoices: number | null) => GenerationStatus | null;
 
 const responsesEvidence: Classifier = (obj, known) => {
-  const container = "output" in obj || ("status" in obj && (known || obj.object === "response"));
+  const container = "output" in obj || obj.object === "response" || ("status" in obj && known);
   if (!container) return null;
   const status = typeof obj.status === "string" ? obj.status.toLowerCase() : null;
   const outputOk = obj.output === undefined || Array.isArray(obj.output);
@@ -831,18 +833,21 @@ const responsesEvidence: Classifier = (obj, known) => {
 
 /**
  * Every choice finished, and the choices are exactly the expected ones: `n` of them when `n > 1`
- * was requested, else as many as were returned, each index (its position when it has none) an
- * integer from 0 below that count, none repeated.
+ * was requested, else as many as were returned (round 7: never more, so a repeated index cannot
+ * hide among them), each index an integer from 0 below that count, none repeated. A choice
+ * without an `index` member takes its position; an explicit `index: null` is not a position.
  */
 const choicesEvidence: Classifier = (obj, _known, requestedChoices) => {
-  if (!("choices" in obj)) return null;
+  if (!("choices" in obj) && obj.object !== "chat.completion" && obj.object !== "text_completion") return null;
   const choices = Array.isArray(obj.choices) ? obj.choices.map(asObj) : null;
   if (choices === null || choices.length === 0) return "unterminated";
   if (!choices.every((c) => c !== null && typeof c.finish_reason === "string")) return "unterminated";
   const expected = requestedChoices ?? choices.length;
+  if (choices.length !== expected) return "unterminated";
   const indexes = new Set<number>();
   for (let i = 0; i < choices.length; i++) {
-    const index = choices[i]!.index ?? i;
+    const choice = choices[i]!;
+    const index = "index" in choice ? choice.index : i;
     if (typeof index !== "number" || !Number.isInteger(index) || index < 0 || index >= expected) return "unterminated";
     indexes.add(index);
   }
@@ -878,8 +883,22 @@ const CLASSIFIERS: Record<HealOperation, Classifier> = {
   "gemini.generateContent": geminiEvidence,
   "llamacpp.completion": llamaEvidence,
 };
-/** Unknown route: the first operation whose container the body carries (most specific first). */
-const SHAPE_ORDER: Classifier[] = [responsesEvidence, anthropicEvidence, choicesEvidence, geminiEvidence, llamaEvidence];
+/** The operations a provider's responses can belong to, most specific first (an unknown route reads only these). */
+const PROVIDER_OPERATIONS: Record<ProviderKind, HealOperation[]> = {
+  anthropic: ["anthropic.messages"],
+  gemini: ["gemini.generateContent"],
+  openai: ["openai.responses", "openai.chat"],
+  "local-openai": ["openai.responses", "openai.chat", "llamacpp.completion"],
+};
+
+/** 7A01: the operation a response names itself, by its own discriminator; null when it names none. */
+function namedOperation(obj: JsonObj): HealOperation | null {
+  if (obj.object === "response") return "openai.responses";
+  if (obj.object === "chat.completion") return "openai.chat";
+  if (obj.object === "text_completion") return "openai.completions";
+  if (obj.type === "message") return "anthropic.messages";
+  return null;
+}
 
 /**
  * M3 / C02: completion evidence for one buffered response object, provider-specific and positive.
@@ -888,33 +907,52 @@ const SHAPE_ORDER: Classifier[] = [responsesEvidence, anthropicEvidence, choices
  *    the Responses API's own `status` must be `completed` or `incomplete`; elsewhere it is
  *    unrelated metadata (a gateway's `"status": "ok"`) and neither completes nor invalidates.
  * 2. The recognized operation's container, when present, decides (see the classifiers): every
- *    chat choice has a string `finish_reason` (and at least the requested `n` distinct choices);
+ *    chat choice has a string `finish_reason` (and exactly the requested `n` distinct choices);
  *    an Anthropic message has a string `stop_reason`; every Gemini candidate has a `finishReason`,
  *    or the prompt was blocked; llama.cpp says `stop: true`. Another provider's fields are not read.
- * 3. Only a minimal body without any such container (see `isMinimalBody`: no `status`, no foreign
- *    `type` or `object`) falls back to real prompt counters.
+ *    The operation is the route's. On an unknown route (7A01) it is the one the body names itself
+ *    (`namedOperation`), read just as strictly; a body that names none is read as the first of the
+ *    provider's own operations whose container it carries.
+ * 3. Only a usage-only reply (see `isUsageOnlyReply`) falls back to real prompt counters.
  */
 function bufferedObjectStatus(provider: ProviderKind, operation: HealOperation | null, obj: JsonObj, requestedChoices: number | null): GenerationStatus {
   const status = typeof obj.status === "string" ? obj.status.toLowerCase() : null;
   if (status !== null && FAILED_STATUS.has(status)) return "provider_error";
   if (status !== null && NONTERMINAL_STATUS.has(status)) return "unterminated";
-  const classifiers = operation === null ? SHAPE_ORDER : [CLASSIFIERS[operation]];
-  for (const classify of classifiers) {
-    const evidence = classify(obj, operation !== null, requestedChoices);
+  const established = operation ?? namedOperation(obj);
+  const operations = established !== null ? [established] : PROVIDER_OPERATIONS[provider];
+  for (const op of operations) {
+    const evidence = CLASSIFIERS[op](obj, established !== null, requestedChoices);
     if (evidence !== null) return evidence;
   }
-  return isMinimalBody(obj) && hasPromptCounters(provider, obj) ? "complete" : "unterminated";
+  return operations.some((op) => isUsageOnlyReply(op, obj)) && hasPromptCounters(provider, obj) ? "complete" : "unterminated";
 }
 
 /**
- * 6A03: the only bodies whose usage counters alone can show a finished generation: a minimal
- * compatible server's reply with no `status` at all (a status word there is an acknowledgement
- * such as `"accepted"`) and no discriminator naming something other than a completion.
+ * 6A03 (round 7): the members a usage-only reply may have, per operation: who answered (`id`,
+ * `model`, a creation time, a service tier) and the counters. Nothing that says what happened: no
+ * `status`, no `object` or `type` (a body that names itself needs its operation's own evidence),
+ * no job id, queue flag, message or result.
  */
-function isMinimalBody(obj: JsonObj): boolean {
-  if ("status" in obj) return false;
-  if (obj.type !== undefined && obj.type !== "message") return false;
-  return obj.object === undefined || obj.object === "chat.completion" || obj.object === "text_completion" || obj.object === "response";
+const IDENTITY_MEMBERS = ["id", "model"];
+const OPENAI_USAGE_ONLY = new Set([...IDENTITY_MEMBERS, "created", "system_fingerprint", "service_tier", "usage", "timings"]);
+const USAGE_ONLY_MEMBERS: Record<HealOperation, ReadonlySet<string>> = {
+  "openai.chat": OPENAI_USAGE_ONLY,
+  "openai.completions": OPENAI_USAGE_ONLY,
+  "openai.responses": new Set([...IDENTITY_MEMBERS, "created_at", "service_tier", "usage"]),
+  "anthropic.messages": new Set([...IDENTITY_MEMBERS, "usage"]),
+  "gemini.generateContent": new Set(["modelVersion", "responseId", "usageMetadata"]),
+  "llamacpp.completion": new Set([...IDENTITY_MEMBERS, "usage", "timings", "tokens_evaluated", "tokens_predicted", "tokens_cached"]),
+};
+
+/**
+ * The only bodies whose usage counters alone can show a finished generation: a minimal compatible
+ * server's reply that carries nothing but the operation's usage-only members. An acknowledgement
+ * envelope (`{"queued":true,"job_id":"j","usage":{...}}`, `"status":"accepted"`) is not one.
+ */
+function isUsageOnlyReply(operation: HealOperation, obj: JsonObj): boolean {
+  const allowed = USAGE_ONLY_MEMBERS[operation];
+  return Object.keys(obj).every((key) => allowed.has(key));
 }
 
 function generationStatusOf(outcome: StreamOutcome): GenerationStatus {
