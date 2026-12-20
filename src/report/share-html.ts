@@ -46,6 +46,8 @@ header .meta { margin-left: auto; text-align: right; }
 .title p { margin-top: 10px; color: var(--soft); overflow-wrap: anywhere; }
 .notice { padding: 10px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); text-transform: none; letter-spacing: 0.01em; color: var(--soft); }
 .notice b { color: var(--ink); font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; margin-right: 6px; }
+.notice.raw { border-top-color: var(--hot); border-bottom-color: var(--hot); color: var(--ink); }
+.notice.raw b { color: var(--hot); }
 .stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin-top: 22px; border-top: 1px solid var(--line); }
 .stat { padding: 16px 18px 18px; border-bottom: 1px solid var(--line); min-width: 0; }
 .stat + .stat { border-left: 1px solid var(--line); }
@@ -60,11 +62,15 @@ section { margin-top: 30px; }
 section > h2 { font: 500 12px/1.2 var(--mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--soft); padding-bottom: 10px; border-bottom: 1px solid var(--line); }
 .strip { display: block; width: 100%; height: 72px; margin-top: 14px; }
 .strip .hit { fill: #e8e8ea; } .strip .warmup { fill: #7d7d86; } .strip .unmeasured { fill: #ffffff2e; }
+.strip .compaction { fill: #8fa7bf; } .strip .nocompare { fill: none; stroke: #a9a9b0; stroke-width: 1; stroke-dasharray: 2 2; }
+.strip .partial { fill: #ffffff59; stroke: #e8e8ea; stroke-width: 1; stroke-dasharray: 3 2; }
 .strip .break { fill: var(--hot); } .strip .break-bg { fill: #ff4b3030; } .strip .base { fill: var(--line-strong); }
 .axis { display: flex; justify-content: space-between; gap: 12px; margin-top: 6px; }
 .legend { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-top: 10px; }
 .legend span::before { content: ""; display: inline-block; width: 9px; height: 9px; margin-right: 6px; vertical-align: -1px; background: #e8e8ea; }
 .legend .l-break::before { background: var(--hot); } .legend .l-warm::before { background: #7d7d86; } .legend .l-un::before { background: #ffffff2e; }
+.legend .l-comp::before { background: #8fa7bf; } .legend .l-nocmp::before { background: none; border: 1px dashed #a9a9b0; }
+.legend .l-part::before { background: #ffffff59; border: 1px dashed #e8e8ea; }
 table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 th { text-align: left; font-weight: 500; padding: 12px 12px 8px 0; border-bottom: 1px solid var(--line); }
 td { padding: 12px 12px 12px 0; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; }
@@ -112,6 +118,7 @@ ul.heal li { padding: 6px 0; color: var(--soft); border-bottom: 1px solid var(--
   main { max-width: none; padding: 0; }
   .mark .mark-hex { fill: #111114; }
   .strip .hit { fill: #55555e; } .strip .warmup { fill: #a0a0a8; } .strip .unmeasured { fill: #d6d6da; }
+  .strip .compaction { fill: #6f8aa6; } .strip .partial { fill: #c4c4ca; stroke: #55555e; }
   .legend span::before { background: #55555e; }
   .stat.hot { box-shadow: none; }
   tr, .excerpt, .stat { break-inside: avoid; }
@@ -126,9 +133,28 @@ function stat(label: string, value: string, note: string | null, hot: boolean, e
 }
 
 function barTitle(b: ShareTurnBar): string {
-  const rate = b.hitRate === null ? (b.state === "warmup" ? "warm-up" : "no usage reported") : `${Math.round(b.hitRate * 100)}% hit`;
+  const rate =
+    b.state === "nocompare"
+      ? "not compared"
+      : b.hitRate === null
+        ? b.state === "warmup"
+          ? "warm-up"
+          : "no usage reported"
+        : b.state === "partial"
+          ? `~${Math.round(b.hitRate * 100)}% hit · incomplete generation, partial counters`
+          : `${Math.round(b.hitRate * 100)}% hit`;
   return `Turn ${b.turn} · ${b.label} · ${rate}`;
 }
+
+const LEGEND: Array<[ShareTurnBar["state"], string, string]> = [
+  ["hit", "", "Cache hit"],
+  ["break", "l-break", "Break"],
+  ["compaction", "l-comp", "Compaction (expected)"],
+  ["warmup", "l-warm", "Warm-up"],
+  ["nocompare", "l-nocmp", "Not compared"],
+  ["partial", "l-part", "Incomplete generation"],
+  ["unmeasured", "l-un", "No usage"],
+];
 
 function turnStrip(m: ShareModel): string {
   if (m.bars.length === 0) return `<p class="empty">No turns recorded.</p>`;
@@ -138,7 +164,8 @@ function turnStrip(m: ShareModel): string {
     .map((b, i) => {
       const x = i * W + 1;
       const w = W - 2;
-      const h = b.hitRate === null ? (b.state === "warmup" ? 14 : 6) : Math.max(3, Math.round(b.hitRate * (H - 4)));
+      const h =
+        b.hitRate === null ? (b.state === "warmup" || b.state === "nocompare" ? 14 : 6) : Math.max(3, Math.round(b.hitRate * (H - 4)));
       const cls = b.state;
       const bg = b.state === "break" ? `<rect class="break-bg" x="${x}" y="0" width="${w}" height="${H}"/>` : "";
       return `<g><title>${e(barTitle(b))}</title>${bg}<rect class="${cls}" x="${x}" y="${H - h}" width="${w}" height="${h}"/></g>`;
@@ -152,7 +179,9 @@ function turnStrip(m: ShareModel): string {
     `<svg class="strip" viewBox="0 0 ${m.bars.length * W} ${H + 1}" preserveAspectRatio="none" role="img" aria-label="${e(aria)}">` +
     `${rects}<rect class="base" x="0" y="${H}" width="${m.bars.length * W}" height="1"/></svg>` +
     `<div class="axis label"><span>Turn ${first}</span><span>Bar height = cache hit rate</span><span>Turn ${last}</span></div>` +
-    `<div class="legend label"><span>Cache hit</span><span class="l-break">Break</span><span class="l-warm">Warm-up</span><span class="l-un">No usage</span></div>`
+    `<div class="legend label">${LEGEND.filter(([state]) => state === "hit" || state === "break" || m.bars.some((b) => b.state === state))
+      .map(([, cls, text]) => `<span${cls ? ` class="${cls}"` : ""}>${text}</span>`)
+      .join("")}</div>`
   );
 }
 
@@ -161,20 +190,23 @@ function breaksTable(m: ShareModel): string {
   const rows = m.breaks
     .map((b) => {
       const where = b.locationNote ? `<span class="unknown">${e(b.locationNote)}</span>` : b.jsonPath ? `<code>${e(b.jsonPath)}</code>` : "–";
-      const note = b.note ? `<span class="note">${e(b.note)}</span>` : "";
+      const note =
+        (b.note ? `<span class="note">${e(b.note)}</span>` : "") +
+        b.qualifiers.map((q) => `<span class="note">${e(q)}</span>`).join("");
       const kindName = b.knownKind ? e(b.label) : `<code>${e(b.kind)}</code>`;
       let excerpt = "";
       if (m.excerptsIncluded) {
         excerpt = b.excerpt
           ? `<div class="excerpt"><div><span class="label">Before</span><pre>${e(b.excerpt.prev)}</pre></div><div><span class="label">After</span><pre>${e(b.excerpt.curr)}</pre></div></div>`
           : `<span class="note">Turn ${b.turn}: ${e(b.excerptNote ?? "no excerpt")}</span>`;
+        if (b.excerpt) excerpt = `<span class="label">Raw excerpt, not scrubbed</span>${excerpt}`;
       }
       return (
         `<tr><td class="num" data-label="Turn">${b.turn}</td>` +
         `<td class="kind" data-label="What broke"><b>${kindName}</b>${note}</td>` +
         `<td class="num" data-label="Byte">${b.byteOffset === null ? "–" : fmtInt(b.byteOffset)}</td>` +
         `<td class="path" data-label="JSON path">${where}</td>` +
-        `<td class="num" data-label="Re-read">${fmtInt(b.tokens)} tok</td>` +
+        `<td class="num${b.tokens === null ? " unknown" : ""}" data-label="Re-read">${e(b.tokensText)}</td>` +
         `<td class="num ${b.costUnknown ? "unknown" : "hot-text"}" data-label="Cost">${e(b.costText)}</td></tr>` +
         (excerpt ? `<tr class="excerpt-row"><td colspan="6">${excerpt}</td></tr>` : "")
       );
@@ -194,7 +226,7 @@ export function renderHtml(m: ShareModel): string {
   const kinds =
     m.kinds.length > 0
       ? `<div class="kinds">${m.kinds
-          .map((k) => `<div><b>${e(k.label)}</b> ×${k.count} · ${e(k.lostText)} · ${fmtInt(k.tokens)} tok</div>`)
+          .map((k) => `<div><b>${e(k.label)}</b> ×${k.count} · ${e(k.lostText)} · ${e(k.tokensText)}</div>`)
           .join("")}</div>`
       : "";
   const heal =
@@ -227,7 +259,11 @@ export function renderHtml(m: ShareModel): string {
 <h1>${e(scope)}</h1>
 <p>${e(when)}</p>
 </div>
-<p class="notice"><b>Redacted</b>${e(m.redactionNote.replace(/^Redacted share[,.]\s*/, ""))}</p>
+${
+  m.redacted
+    ? `<p class="notice"><b>Redacted</b>${e(m.redactionNote.replace(/^Redacted share[,.]\s*/, ""))}</p>`
+    : `<p class="notice raw" role="note"><b>Raw prompt excerpts</b>${e(m.redactionNote.replace(/^Not fully redacted:\s*/, ""))}</p>`
+}
 <div class="stats">
 ${stat("Cache hit rate", m.hitRate, m.hitRateNote, false)}
 ${stat("Cache breaks", String(m.breakCount), (m.breakCount === 1 ? "1 turn re-read its prefix" : `${m.breakCount} turns re-read their prefix`) + (m.compactionCount > 0 ? ` · ${m.compactionCount} context ${m.compactionCount === 1 ? "compaction" : "compactions"}, expected` : ""), m.breakCount > 0)}
@@ -238,7 +274,7 @@ ${stat("Lost to misses", m.lost.value, m.lost.note, m.lostIsMoney, m.compactionR
   m.unreliableBaselineTurns.length > 0
     ? `<p class="note">No reliable comparison turn: ${m.unreliableBaselineTurns.length === 1 ? "turn" : "turns"} ${e(m.unreliableBaselineTurns.join(", "))} (not compared: no proven parent).</p>`
     : ""
-}</section>
+}${m.incompleteNote !== null ? `<p class="note">${e(m.incompleteNote)}</p>` : ""}</section>
 <section><h2>Cache breaks</h2>${kinds}${breaksTable(m)}</section>
 ${heal}
 <footer class="foot">

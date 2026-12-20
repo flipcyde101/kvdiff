@@ -232,13 +232,13 @@ describe("kvdiff report --format md|html (shareable, redacted)", () => {
     }
   });
 
-  it("renders an unknown diagnosis kind with its raw name and a scrubbed summary", async () => {
+  it("renders an unknown diagnosis kind with its raw name and a generic note, never its summary", async () => {
     const dbPath = tempDb();
     seedSensitive(dbPath);
     const { stdout } = await runCli(["report", "s-share", "--format", "md", "--db", dbPath]);
     expect(stdout).toContain("FUTURE_KIND");
-    expect(stdout).toContain("Conversation compacted at");
-    expect(stdout).toContain("$.messages[1][…]");
+    expect(stdout).toContain("has no name for");
+    expect(stdout).not.toContain("Conversation compacted at");
     expectNoMarkers(stdout, dbPath);
 
     const store = new KvStore(dbPath);
@@ -246,7 +246,8 @@ describe("kvdiff report --format md|html (shareable, redacted)", () => {
       const report = buildSessionReport(store, "s-share")!;
       const html = renderHtml(buildShareModel(report, { includeExcerpts: false, version: "9.9.9" }));
       expect(html).toContain("FUTURE_KIND");
-      expect(html).toContain("Conversation compacted at");
+      expect(html).toContain("has no name for");
+      expect(html).not.toContain("Conversation compacted at");
     } finally {
       store.close();
     }
@@ -302,19 +303,45 @@ describe("kvdiff report --format md|html (shareable, redacted)", () => {
     expect(page).toMatch(/price unknown/i);
   });
 
-  it("escapes every string: a <script> in a model name stays text", async () => {
+  it("a model name that is not a recognised public name never reaches the report", async () => {
     const dbPath = tempDb();
     seedSensitive(dbPath, { model: 'gpt-x<script>alert("x")</script>&|`*' });
     const out = join(tempDir(), "e.html");
     const res = await runCli(["report", "s-share", "--format", "html", "--out", out, "--db", dbPath]);
     expect(res.exitCode).toBe(0);
     const page = readFileSync(out, "utf8");
-    expect(page).not.toMatch(/<script/i);
-    expect(page).toContain("gpt-x&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;&amp;");
+    expect(page).not.toMatch(/<script|alert/i);
+    expect(page).toContain("unlisted model");
+  });
 
-    const md = await runCli(["report", "s-share", "--format", "md", "--db", dbPath]);
-    expect(md.stdout).not.toMatch(/<script/i);
-    expect(md.stdout).toContain("&lt;script&gt;");
+  it("escapes every string: a <script> in an opted-in excerpt stays text", async () => {
+    const dbPath = tempDb();
+    const store = new KvStore(dbPath);
+    try {
+      store.createSession({ id: "s-esc", label: "x", healed: false });
+      store.recordTurn(turn("s-esc", 1, diag("FIRST_TURN", { cacheHitRate: 0 })));
+      store.recordTurn(
+        turn("s-esc", 2, diag("TOOL_REORDER", {
+          byteOffset: 1,
+          jsonPath: "$.tools[0]",
+          prevSnippet: 'a<script>alert("x")</script>&|`*',
+          currSnippet: "b",
+          wastedTokens: 10,
+        }))
+      );
+    } finally {
+      store.close();
+    }
+    const out = join(tempDir(), "e.html");
+    const res = await runCli(["report", "s-esc", "--format", "html", "--include-excerpts", "--out", out, "--db", dbPath]);
+    expect(res.exitCode).toBe(0);
+    const page = readFileSync(out, "utf8");
+    expect(page).not.toMatch(/<script/i);
+    expect(page).toContain("a&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;&amp;");
+
+    const md = await runCli(["report", "s-esc", "--format", "md", "--include-excerpts", "--db", dbPath]);
+    // Markdown keeps excerpts in a fenced code block, which GitHub shows as text.
+    expect(md.stdout).toMatch(/```+text\na<script>/);
   });
 
   it("writes a self-contained HTML page with no external requests", async () => {
@@ -364,7 +391,16 @@ describe("kvdiff report --format md|html (shareable, redacted)", () => {
     const res = await runCli(["report", "s-share", "--format", "md", "--out", out, "--json", "--db", dbPath]);
     expect(res.exitCode).toBe(0);
     const receipt = JSON.parse(res.stdout) as Record<string, unknown>;
-    expect(receipt).toMatchObject({ schemaVersion: 1, format: "md", sessionId: "s-share", path: out, redacted: true, excerptsIncluded: false });
+    expect(receipt).toMatchObject({
+      schemaVersion: 2,
+      format: "md",
+      sessionId: "s-share",
+      path: out,
+      redacted: true,
+      excerpts: "none",
+      excerptsIncluded: false,
+      excerptCount: 0,
+    });
     expect(receipt.bytes).toBe(readFileSync(out).byteLength);
 
     const missing = await runCli(["report", "nope", "--format", "html", "--json", "--db", dbPath]);

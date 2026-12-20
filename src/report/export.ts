@@ -1,5 +1,5 @@
 /**
- * `kvdiff report --format md|html`: render a redacted share report and write it to stdout or a
+ * `kvdiff report --format md|html`: render a share report and write it to stdout or a
  * file. Never overwrites a file unless forced. Errors are ShareReportError with a stable code.
  */
 import { writeFileSync } from "node:fs";
@@ -25,7 +25,7 @@ export interface ShareExportOptions {
   cwd?: string;
 }
 
-/** What `--json` prints after a share export. */
+/** What `--json` prints after a share export (schemaVersion 2). */
 export interface ShareExportReceipt {
   schemaVersion: typeof SHARE_EXPORT_SCHEMA_VERSION;
   format: ShareFormat;
@@ -33,8 +33,13 @@ export interface ShareExportReceipt {
   /** Absolute path written, or null when Markdown went to stdout (then `content` holds it). */
   path: string | null;
   bytes: number;
-  redacted: true;
+  /** False when the report holds raw prompt excerpts (--include-excerpts). */
+  redacted: boolean;
+  /** "raw": before/after prompt excerpts copied in, clipped but not scrubbed. "none": no excerpt. */
+  excerpts: "none" | "raw";
   excerptsIncluded: boolean;
+  /** Breaks that carry an excerpt. */
+  excerptCount: number;
   content?: string;
 }
 
@@ -50,8 +55,10 @@ export function exportShareReport(
     format: opts.format,
     sessionId: report.session.id,
     bytes,
-    redacted: true as const,
+    redacted: model.redacted,
+    excerpts: model.excerpts,
     excerptsIncluded: opts.includeExcerpts,
+    excerptCount: model.excerptCount,
     content,
   };
 

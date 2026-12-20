@@ -2,13 +2,22 @@
  * Shareable session reports (`kvdiff report --format md|html`).
  *
  * A share report is built from a redacted model: it never holds prompt or response text, request
- * bodies, the session label or command, endpoints, hostnames, file paths or keys. Diff excerpts are
- * added only with --include-excerpts. Renderers read the model only, so nothing else can leak.
+ * bodies, the session label or command, endpoints, hostnames, file paths or keys. Model names are
+ * kept only when they are recognised public model names; generated prose is never carried over.
+ * Raw diff excerpts are added only with --include-excerpts, and such a report is then marked as
+ * not redacted everywhere (artifact, CLI line, receipt). Renderers read the model only.
  */
-import { PRICING_AS_OF } from "../pricing.js";
+import { lookupModelPricingInfo, PRICING_AS_OF } from "../pricing.js";
 import type { CacheDiagnosis, LocationUnavailableReason, SessionSummary, TurnSummary } from "../types.js";
+import { costUncertainNote, formatTokens, formatUsd, generationStatusText, sessionWastedLabel } from "./measure-labels.js";
 
-export const SHARE_EXPORT_SCHEMA_VERSION = 1 as const;
+export { formatUsd };
+
+/**
+ * 2: `redacted` is false and `excerpts` is "raw" for a report made with --include-excerpts;
+ * `excerptCount` added. 1 always said `redacted: true`.
+ */
+export const SHARE_EXPORT_SCHEMA_VERSION = 2 as const;
 export const BACKLINK_URL = "https://github.com/flipcyde101/kvdiff";
 export const BACKLINK_TEXT = "github.com/flipcyde101/kvdiff";
 
@@ -55,7 +64,8 @@ const BASELINE_UNRELIABLE_LABEL = "No reliable comparison turn";
 
 function turnLabel(d: CacheDiagnosis): string {
   if (d.kind === "FIRST_TURN" && d.baselineUnreliable) return BASELINE_UNRELIABLE_LABEL;
-  return KIND_LABEL[d.kind as string] ?? (d.kind as string);
+  const kind = safeKindName(d.kind as string);
+  return KIND_LABEL[kind] ?? kind;
 }
 
 /** Why a break has no byte offset or JSON path. */
@@ -141,37 +151,37 @@ function redactHealNote(note: string): string {
 }
 
 /**
- * A diagnosis summary for a kind this renderer has no plain name for. It is kvdiff-generated text,
- * but can quote JSON paths, URLs or file paths, so those and every quoted string are scrubbed.
+ * The note for a diagnosis kind this renderer has no plain name for. Its generated summary can
+ * quote hostnames, paths or prompt words in forms no scrubber can recognise, so it is never used.
  */
-function scrubSummary(summary: string): string {
-  const scrubbed = summary
-    .replace(/https?:\/\/\S+/gi, "[url]")
-    .replace(/(?:[A-Za-z]:[\\/]|\\\\|~[\\/]|\/(?:home|Users|root|tmp|var|etc|opt|mnt|private)\/)\S*/g, "[path]")
-    .replace(/\$(?:\.[A-Za-z_$][A-Za-z0-9_$]*|\[\d+\]|\["(?:[^"\\]|\\.)*"\])*/g, (p) => redactJsonPath(p) ?? "$")
-    .replace(/"(?:[^"\\]|\\.)*"/g, '"…"')
-    .replace(/\s+/g, " ")
-    .trim();
-  return scrubbed.length > 240 ? `${scrubbed.slice(0, 239)}…` : scrubbed;
+export const UNKNOWN_KIND_NOTE =
+  "A cache miss of a kind this kvdiff version has no name for. Open the session in kvdiff's local UI for details.";
+
+/** A kind name from a newer kvdiff is shown only in its enum form; anything else is replaced. */
+function safeKindName(kind: string): string {
+  return /^[A-Z][A-Z0-9_]{0,39}$/.test(kind) ? kind : "UNRECOGNISED_KIND";
 }
 
-/** Model ids stay; a model given as a file path (local servers) keeps its file name only. */
-function redactModel(model: string): string {
-  const m = model.trim();
-  if (/^(?:[A-Za-z]:[\\/]|\\\\|~|\/)/.test(m) || m.includes("\\")) {
-    const parts = m.split(/[\\/]/).filter(Boolean);
-    return parts[parts.length - 1] ?? "local model";
-  }
-  return m;
+export const LOCAL_MODEL_LABEL = "local model";
+export const UNLISTED_MODEL_LABEL = "unlisted model";
+
+/**
+ * The model name a share may show. Only a recognised public model name (an exact or dated id in
+ * kvdiff's pricing table) is kept. Local inference becomes "local model"; any other id (a private
+ * deployment name, a gateway alias, a relative or absolute path) becomes "unlisted model", since
+ * whether its form is public cannot be known.
+ */
+export function publicModelLabel(model: string, provider: string): string {
+  const m = (model ?? "").trim();
+  if (provider === "local-openai") return LOCAL_MODEL_LABEL;
+  // No provider: a public name served through a gateway is still a public name.
+  const info = lookupModelPricingInfo(m);
+  if (info.tier === "local") return LOCAL_MODEL_LABEL;
+  if (info.family !== null && /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(m)) return m;
+  return UNLISTED_MODEL_LABEL;
 }
 
-function fmtInt(n: number): string {
-  return Math.round(n).toLocaleString("en-US");
-}
-
-export function formatUsd(n: number): string {
-  return `$${n.toFixed(n >= 1 ? 2 : 4)}`;
-}
+const fmtInt = formatTokens;
 
 function fmtSeconds(ms: number): string {
   return ms >= 10_000 ? `${(ms / 1000).toFixed(0)} s` : `${(ms / 1000).toFixed(1)} s`;
@@ -206,19 +216,28 @@ export interface ShareExcerpt {
 
 export interface ShareBreak {
   turn: number;
+  /** The diagnosis kind in enum form ("UNRECOGNISED_KIND" when it is not one). */
   kind: string;
-  /** Plain name, or the raw kind when kvdiff's renderer does not know it. */
+  /** Plain name, or the kind when kvdiff's renderer does not know it. */
   label: string;
   knownKind: boolean;
-  /** Scrubbed generated summary, for kinds without a plain name only. */
+  /** UNKNOWN_KIND_NOTE for kinds without a plain name; null otherwise. Never generated prose. */
   note: string | null;
   byteOffset: number | null;
   jsonPath: string | null;
   /** Why there is no location, e.g. "location unavailable (pruned)". */
   locationNote: string | null;
-  tokens: number;
+  /** Tokens re-read; null when the diagnosis has no token figure. */
+  tokens: number | null;
+  /** "41,200 tok", or "unknown" without a figure. */
+  tokensText: string;
   costText: string;
   costUnknown: boolean;
+  /**
+   * Measurement qualifiers the UI shows for this turn: an incomplete generation (partial usage,
+   * not counted in the session totals) and the assumptions its cost rests on.
+   */
+  qualifiers: string[];
   excerpt: ShareExcerpt | null;
   excerptNote: string | null;
 }
@@ -227,15 +246,21 @@ export interface ShareKindRow {
   kind: string;
   label: string;
   count: number;
-  tokens: number;
+  /** "45,200 tok", "41,200 tok + 1 unknown", or "unknown". */
+  tokensText: string;
   lostText: string;
 }
 
 export interface ShareTurnBar {
   turn: number;
-  /** 0..1, or null for warm-ups and turns without measured usage. */
+  /** 0..1, or null for warm-ups, unreliable comparisons and turns without measured usage. */
   hitRate: number | null;
-  state: "hit" | "break" | "warmup" | "unmeasured";
+  /**
+   * hit / break: a measured turn. compaction: an expected re-cache, neutral. warmup: a first turn.
+   * nocompare: no proven parent, nothing compared. partial: an incomplete generation, its rate
+   * from partial counters. unmeasured: no usage.
+   */
+  state: "hit" | "break" | "compaction" | "warmup" | "nocompare" | "partial" | "unmeasured";
   label: string;
 }
 
@@ -265,7 +290,17 @@ export interface ShareModel {
   breaks: ShareBreak[];
   bars: ShareTurnBar[];
   healNotes: Array<{ turn: number; notes: string[] }>;
+  /** Incomplete generations; the session totals (hit rate, breaks, losses) leave them out. */
+  incompleteTurns: Array<{ turn: number; status: string }>;
+  /** One line on the incomplete generations, or null without any. */
+  incompleteNote: string | null;
   excerptsIncluded: boolean;
+  /** "raw" when --include-excerpts copied prompt text in; such a report is not redacted. */
+  excerpts: "none" | "raw";
+  /** Breaks that carry an excerpt. */
+  excerptCount: number;
+  /** False when the report holds raw prompt excerpts. */
+  redacted: boolean;
   redactionNote: string;
 }
 
@@ -280,35 +315,53 @@ function clip(s: string): string {
   return s.length > EXCERPT_MAX ? `${s.slice(0, EXCERPT_MAX - 1)}…` : s;
 }
 
-function spendText(s: SessionSummary): { value: string; note: string | null } {
+function isIncomplete(t: TurnSummary): boolean {
+  return generationStatusText(t.generationStatus) !== null;
+}
+
+/** Union of the cost assumptions of the given turns, as one "approximate: …" note. */
+function approxNote(turns: TurnSummary[]): string | null {
+  return costUncertainNote(turns.flatMap((t) => t.costUncertainReasons ?? []));
+}
+
+/** "~" in front of a dollar figure that rests on assumptions. */
+function approx(value: string, isApprox: boolean): string {
+  return isApprox && value.startsWith("$") ? `~${value}` : value;
+}
+
+function joinNotes(...notes: Array<string | null>): string | null {
+  const list = notes.filter((n): n is string => Boolean(n));
+  return list.length > 0 ? list.join(" · ") : null;
+}
+
+function spendText(s: SessionSummary, turns: TurnSummary[]): { value: string; note: string | null } {
   if (s.turnCount === 0) return { value: "$0", note: null };
   if (s.knownCostUsd === null) {
     return { value: "Price unknown", note: `${plural(s.unpricedTurnCount, "turn")} without a known price` };
   }
+  const uncertain = turns.filter((t) => t.costUsd !== null && (t.costUncertainReasons?.length ?? 0) > 0);
+  const assumed = approxNote(uncertain);
+  const assumedNote = assumed ? `${assumed} (${plural(uncertain.length, "turn")})` : null;
   if (s.unpricedTurnCount > 0) {
     const coverage = s.priceCoverage === null ? "" : ` · ${Math.round(s.priceCoverage * 100)}% of turns priced`;
-    return { value: `${formatUsd(s.knownCostUsd)} known`, note: `+ ${plural(s.unpricedTurnCount, "unpriced turn")}${coverage}` };
-  }
-  if (s.localTurnCount === s.turnCount && s.knownCostUsd === 0) return { value: "$0 · local", note: "Local inference" };
-  return { value: formatUsd(s.knownCostUsd), note: null };
-}
-
-function lostText(s: SessionSummary): { value: string; note: string | null; money: boolean } {
-  const unknown = s.unpricedWasteTurnCount;
-  const known = s.knownWastedUsd ?? 0;
-  if (known > 0) {
-    return unknown > 0
-      ? { value: `${formatUsd(known)} known`, note: `+ ${plural(unknown, "unpriced miss", "unpriced misses")}`, money: true }
-      : { value: formatUsd(known), note: null, money: true };
-  }
-  if (s.totalWastedTokens > 0) {
     return {
-      value: `${fmtInt(s.totalWastedTokens)} tok`,
-      note: unknown > 0 ? `price unknown for ${plural(unknown, "miss", "misses")}` : "re-read, no dollar loss",
-      money: false,
+      value: approx(`${formatUsd(s.knownCostUsd)} known`, assumed !== null),
+      note: joinNotes(`+ ${plural(s.unpricedTurnCount, "unpriced turn")}${coverage}`, assumedNote),
     };
   }
-  return { value: "$0", note: null, money: false };
+  if (s.localTurnCount === s.turnCount && s.knownCostUsd === 0) return { value: "$0 · local", note: "Local inference" };
+  return { value: approx(formatUsd(s.knownCostUsd), assumed !== null), note: assumedNote };
+}
+
+/** The shared availability-aware loss figure (as in the UI), qualified when it rests on assumptions. */
+function lostText(s: SessionSummary, countedBreaks: TurnSummary[]): { value: string; note: string | null; money: boolean } {
+  const label = sessionWastedLabel(s);
+  const assumed = approxNote(countedBreaks.filter((t) => t.diagnosis.wastedUsd !== null && t.diagnosis.wastedUsd > 0));
+  return {
+    value: approx(label.value, assumed !== null),
+    note: joinNotes(label.unpricedNote, assumed),
+    money: s.knownWastedUsd !== null && s.knownWastedUsd > 0,
+  };
 }
 
 function recacheText(s: SessionSummary): string | null {
@@ -324,7 +377,22 @@ function breakCost(t: TurnSummary): { text: string; unknown: boolean } {
   const time = typeof d.wastedMs === "number" && d.wastedMs > 0 ? ` · ${fmtSeconds(d.wastedMs)}` : "";
   if (d.wastedUsd === null) return { text: `price unknown${time}`, unknown: true };
   if (t.costStatus === "local") return { text: `$0 · local${time}`, unknown: false };
-  return { text: d.wastedUsd > 0 ? formatUsd(d.wastedUsd) : "$0", unknown: false };
+  // Partial counters or a cost that rests on assumptions: approximate, as in the UI.
+  const isApprox = isIncomplete(t) || (t.costUncertainReasons?.length ?? 0) > 0;
+  return { text: approx(d.wastedUsd > 0 ? formatUsd(d.wastedUsd) : "$0", isApprox), unknown: false };
+}
+
+function breakQualifiers(t: TurnSummary): string[] {
+  const out: string[] = [];
+  const status = generationStatusText(t.generationStatus);
+  if (status) out.push(`${status}: partial usage, not counted in the session totals`);
+  const assumed = costUncertainNote(t.costUncertainReasons);
+  if (assumed) out.push(assumed);
+  return out;
+}
+
+function tokensText(n: number | null): string {
+  return n === null ? "unknown" : `${fmtInt(n)} tok`;
 }
 
 /**
@@ -354,24 +422,70 @@ export function buildShareModel(
   const first = turns[0];
   const last = turns[turns.length - 1];
   const startMs = first ? first.timestampMs : s.createdAtMs;
-  const lost = lostText(s);
+  // The session totals leave incomplete generations out; the kind totals and loss qualifier follow.
+  const countedBreaks = breakTurns.filter((t) => !isIncomplete(t));
+  const lost = lostText(s, countedBreaks);
+  const incompleteTurns = turns
+    .filter(isIncomplete)
+    .map((t) => ({ turn: t.turnIndex, status: generationStatusText(t.generationStatus) ?? "incomplete" }));
 
-  const kinds = new Map<string, ShareKindRow & { known: number | null; unpriced: number }>();
-  for (const t of breakTurns) {
-    const k = t.diagnosis.kind as string;
-    const row = kinds.get(k) ?? { kind: k, label: KIND_LABEL[k] ?? k, count: 0, tokens: 0, lostText: "", known: null, unpriced: 0 };
+  const kinds = new Map<string, { kind: string; label: string; count: number; tokens: number; unknownTokens: number; known: number | null; unpriced: number }>();
+  for (const t of countedBreaks) {
+    const k = safeKindName(t.diagnosis.kind as string);
+    const row = kinds.get(k) ?? { kind: k, label: KIND_LABEL[k] ?? k, count: 0, tokens: 0, unknownTokens: 0, known: null, unpriced: 0 };
     row.count += 1;
-    row.tokens += t.diagnosis.wastedTokens ?? 0;
+    if (typeof t.diagnosis.wastedTokens === "number") row.tokens += t.diagnosis.wastedTokens;
+    else row.unknownTokens += 1;
     if (t.diagnosis.wastedUsd === null) row.unpriced += 1;
     else row.known = (row.known ?? 0) + t.diagnosis.wastedUsd;
     kinds.set(k, row);
   }
 
+  const breaks = breakTurns.map((t): ShareBreak => {
+    const d = t.diagnosis;
+    const kind = safeKindName(d.kind as string);
+    const knownKind = kind in KIND_LABEL;
+    const cost = breakCost(t);
+    // Nothing was compared byte by byte: a share never shows an offset, path or excerpt then.
+    const noLocation = Boolean(d.locationUnavailable || d.baselineUnreliable);
+    let excerpt: ShareExcerpt | null = null;
+    let excerptNote: string | null = null;
+    if (opts.includeExcerpts) {
+      if (d.excerptRedacted === "pruned") excerptNote = "excerpt pruned";
+      else if (noLocation || (!d.prevSnippet && !d.currSnippet)) excerptNote = "no excerpt";
+      else excerpt = { prev: clip(d.prevSnippet), curr: clip(d.currSnippet) };
+    }
+    const tokens = typeof d.wastedTokens === "number" ? d.wastedTokens : null;
+    return {
+      turn: t.turnIndex,
+      kind,
+      label: KIND_LABEL[kind] ?? kind,
+      knownKind,
+      note: knownKind ? null : UNKNOWN_KIND_NOTE,
+      byteOffset: noLocation ? null : d.byteOffset,
+      jsonPath: noLocation ? null : redactJsonPath(d.jsonPath),
+      locationNote: d.locationUnavailable
+        ? locationNoteFor(d.locationUnavailable)
+        : d.baselineUnreliable
+          ? BASELINE_UNRELIABLE_LABEL.toLowerCase()
+          : null,
+      tokens,
+      tokensText: tokensText(tokens),
+      costText: cost.text,
+      costUnknown: cost.unknown,
+      qualifiers: breakQualifiers(t),
+      excerpt,
+      excerptNote,
+    };
+  });
+  const excerptCount = breaks.filter((b) => b.excerpt !== null).length;
+  const raw = opts.includeExcerpts;
+
   return {
     version: opts.version,
     pricingAsOf: PRICING_AS_OF,
     providers: uniq(turns.map((t) => t.provider)),
-    models: uniq(turns.map((t) => redactModel(t.model))),
+    models: uniq(turns.map((t) => publicModelLabel(t.model, t.provider))),
     turnCount: s.turnCount,
     day: Number.isFinite(startMs) && startMs > 0 ? new Date(startMs).toISOString().slice(0, 10) : null,
     span: first && last ? formatSpan(last.timestampMs - first.timestampMs) : null,
@@ -386,66 +500,51 @@ export function buildShareModel(
     unreliableBaselineTurns: turns
       .filter((t) => t.diagnosis.kind === "FIRST_TURN" && t.diagnosis.baselineUnreliable)
       .map((t) => t.turnIndex),
-    spend: spendText(s),
+    spend: spendText(s, turns),
     lost: { value: lost.value, note: lost.note },
     lostIsMoney: lost.money,
     kinds: [...kinds.values()]
       .sort((a, b) => b.count - a.count || b.tokens - a.tokens)
-      .map(({ known, unpriced, ...row }) => ({
+      .map(({ known, unpriced, tokens, unknownTokens, ...row }) => ({
         ...row,
+        tokensText:
+          unknownTokens === row.count ? "unknown" : `${fmtInt(tokens)} tok${unknownTokens > 0 ? ` + ${unknownTokens} unknown` : ""}`,
         lostText:
           known === null ? "price unknown" : `${formatUsd(known)}${unpriced > 0 ? ` known + ${unpriced} unpriced` : ""}`,
       })),
-    breaks: breakTurns.map((t): ShareBreak => {
-      const d = t.diagnosis;
-      const kind = d.kind as string;
-      const knownKind = kind in KIND_LABEL;
-      const cost = breakCost(t);
-      // Nothing was compared byte by byte: a share never shows an offset, path or excerpt then.
-      const noLocation = Boolean(d.locationUnavailable || d.baselineUnreliable);
-      let excerpt: ShareExcerpt | null = null;
-      let excerptNote: string | null = null;
-      if (opts.includeExcerpts) {
-        if (d.excerptRedacted === "pruned") excerptNote = "excerpt pruned";
-        else if (noLocation || (!d.prevSnippet && !d.currSnippet)) excerptNote = "no excerpt";
-        else excerpt = { prev: clip(d.prevSnippet), curr: clip(d.currSnippet) };
-      }
-      return {
-        turn: t.turnIndex,
-        kind,
-        label: KIND_LABEL[kind] ?? kind,
-        knownKind,
-        note: knownKind ? null : scrubSummary(d.summary ?? ""),
-        byteOffset: noLocation ? null : d.byteOffset,
-        jsonPath: noLocation ? null : redactJsonPath(d.jsonPath),
-        locationNote: d.locationUnavailable
-          ? locationNoteFor(d.locationUnavailable)
-          : d.baselineUnreliable
-            ? BASELINE_UNRELIABLE_LABEL.toLowerCase()
-            : null,
-        tokens: d.wastedTokens ?? 0,
-        costText: cost.text,
-        costUnknown: cost.unknown,
-        excerpt,
-        excerptNote,
-      };
-    }),
+    breaks,
     bars: turns.map((t): ShareTurnBar => {
-      const k = t.diagnosis.kind as string;
-      const label = turnLabel(t.diagnosis);
-      if (k === "FIRST_TURN") return { turn: t.turnIndex, hitRate: null, state: "warmup", label };
-      if (k === "USAGE_UNAVAILABLE" || t.diagnosis.cacheHitRate === null) {
+      const d = t.diagnosis;
+      const k = d.kind as string;
+      const label = turnLabel(d);
+      if (k === "FIRST_TURN") {
+        // No proven parent: nothing was compared, so it is not a warm-up either.
+        return { turn: t.turnIndex, hitRate: null, state: d.baselineUnreliable ? "nocompare" : "warmup", label };
+      }
+      if (k === "USAGE_UNAVAILABLE" || d.cacheHitRate === null) {
         return { turn: t.turnIndex, hitRate: null, state: "unmeasured", label };
       }
-      return { turn: t.turnIndex, hitRate: t.diagnosis.cacheHitRate, state: isBreakKind(k) ? "break" : "hit", label };
+      if (isIncomplete(t)) return { turn: t.turnIndex, hitRate: d.cacheHitRate, state: "partial", label };
+      if (k === "COMPACTED") return { turn: t.turnIndex, hitRate: d.cacheHitRate, state: "compaction", label };
+      return { turn: t.turnIndex, hitRate: d.cacheHitRate, state: isBreakKind(k) ? "break" : "hit", label };
     }),
     healNotes: turns
       .filter((t) => t.healChanges.length > 0)
       .map((t) => ({ turn: t.turnIndex, notes: uniq(t.healChanges.map(redactHealNote)) })),
-    excerptsIncluded: opts.includeExcerpts,
-    redactionNote: opts.includeExcerpts
-      ? "Redacted share, with before/after prompt excerpts at each break (--include-excerpts). Left out: all other prompt and response text, request bodies, the command, file paths, hostnames and keys."
-      : "Redacted share. Left out: prompt and response text, diff excerpts, request bodies, the command, file paths, hostnames and keys. JSON paths keep indexes and known schema keys only.",
+    incompleteTurns,
+    incompleteNote:
+      incompleteTurns.length === 0
+        ? null
+        : `${plural(incompleteTurns.length, "incomplete generation")} (${incompleteTurns
+            .map((x) => `turn ${x.turn}: ${x.status}`)
+            .join(", ")}) left out of the hit rate, breaks and losses: partial usage counters.`,
+    excerptsIncluded: raw,
+    excerpts: raw ? "raw" : "none",
+    excerptCount,
+    redacted: !raw,
+    redactionNote: raw
+      ? `Not fully redacted: contains raw prompt excerpts (--include-excerpts). The before/after text at ${plural(excerptCount, "break")} is copied from the recorded prompt, clipped to ${EXCERPT_MAX} characters but not scrubbed, so it can hold file paths, hostnames, keys or other private text. Read every excerpt before sharing. The rest of the report follows the redacted-share rules (no other prompt or response text, request bodies or command).`
+      : "Redacted share. Left out: prompt and response text, diff excerpts, request bodies, the command, file paths, hostnames and keys. Model names are shown only when they are recognised public names. JSON paths keep indexes and known schema keys only.",
   };
 }
 
@@ -509,10 +608,11 @@ export function renderMarkdown(m: ShareModel): string {
     const list = m.unreliableBaselineTurns;
     lines.push(`| ${BASELINE_UNRELIABLE_LABEL} | ${list.length === 1 ? "turn" : "turns"} ${list.join(", ")} (not compared: no proven parent) |`);
   }
+  if (m.incompleteNote !== null) lines.push(`| Incomplete generations | ${mdText(m.incompleteNote)} |`);
 
   if (m.kinds.length > 0) {
     lines.push("");
-    lines.push(`**Breaks by kind:** ${m.kinds.map((k) => `${mdText(k.label)} ×${k.count} (${mdText(k.lostText)}, ${fmtInt(k.tokens)} tok)`).join(" · ")}`);
+    lines.push(`**Breaks by kind:** ${m.kinds.map((k) => `${mdText(k.label)} ×${k.count} (${mdText(k.lostText)}, ${mdText(k.tokensText)})`).join(" · ")}`);
   }
 
   if (m.breaks.length > 0) {
@@ -522,18 +622,22 @@ export function renderMarkdown(m: ShareModel): string {
     for (const b of m.breaks.slice(0, MD_BREAK_LIMIT)) {
       const where = b.locationNote ? mdText(b.locationNote) : b.jsonPath ? mdCode(b.jsonPath) : "–";
       lines.push(
-        `| ${b.turn} | ${mdText(b.label)} | ${b.byteOffset === null ? "–" : fmtInt(b.byteOffset)} | ${where} | ${fmtInt(b.tokens)} tok | ${mdText(b.costText)} |`
+        `| ${b.turn} | ${mdText(b.label)} | ${b.byteOffset === null ? "–" : fmtInt(b.byteOffset)} | ${where} | ${mdText(b.tokensText)} | ${mdText(b.costText)} |`
       );
     }
     if (m.breaks.length > MD_BREAK_LIMIT) lines.push(`| | … and ${m.breaks.length - MD_BREAK_LIMIT} more | | | | |`);
+    const qualified = m.breaks.filter((b) => b.qualifiers.length > 0);
+    for (const b of qualified.slice(0, MD_BREAK_LIMIT)) lines.push("", `Turn ${b.turn}: ${mdText(b.qualifiers.join("; "))}`);
+    if (qualified.length > MD_BREAK_LIMIT) lines.push("", `… and ${qualified.length - MD_BREAK_LIMIT} more qualified turns`);
     const notes = m.breaks.filter((b) => b.note);
     for (const b of notes.slice(0, 5)) lines.push("", `Turn ${b.turn} · ${mdText(b.kind)}: ${mdWithPaths(b.note ?? "")}`);
   }
 
+  // Every requested excerpt, also for breaks past the table's row limit.
   if (m.excerptsIncluded) {
-    for (const b of m.breaks.slice(0, MD_BREAK_LIMIT)) {
+    for (const b of m.breaks) {
       lines.push("");
-      lines.push(`<details><summary>Turn ${b.turn} excerpt</summary>`);
+      lines.push(`<details><summary>Turn ${b.turn} excerpt (raw, not scrubbed)</summary>`);
       lines.push("");
       if (b.excerpt) {
         lines.push("Before:", "", ...fence(b.excerpt.prev), "", "After:", "", ...fence(b.excerpt.curr));

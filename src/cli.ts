@@ -204,8 +204,10 @@ Options:
   --out <file>                    For report --format md|html: write to <file> (Markdown otherwise goes
                                   to stdout; HTML defaults to ./kvdiff-report-<session>.html)
   --force                         For report --format md|html: overwrite an existing --out file
-  --include-excerpts              For report --format md|html: add before/after prompt excerpts at
-                                  each break (refused for turns recorded with --no-store-body)
+  --include-excerpts              For report --format md|html: add raw before/after prompt excerpts
+                                  at every break (clipped to 400 characters, NOT scrubbed; the report
+                                  and receipt are then marked redacted: false, excerpts: "raw").
+                                  Refused for turns recorded with --no-store-body
   --older-than <dur>              For prune: age limit, e.g. 14d, 24h (sessions: by latest turn; default 14d)
   --bodies-only                   For prune: keep sessions/metadata/metrics, clear stored raw request bodies only
   --keep <n>                      For prune: keep newest N stored bodies/session (default: 2); requires --bodies-only
@@ -237,13 +239,17 @@ Session API (UI data at /__kvdiff/api/*):
 
 Share reports (report --format md|html):
   Redacted by default: no prompt or response text, diff excerpts, request bodies, session command
-  or label, endpoints, hostnames, file paths, database path, keys or headers. JSON paths keep array
-  indexes and known schema keys; other keys show as […]. Shows provider, models, turns, time span
+  or label, endpoints, hostnames, file paths, database path, keys or headers. Model names appear
+  only when they are recognised public model names ("local model" / "unlisted model" otherwise);
+  unknown diagnosis kinds get a generic sentence. JSON paths keep array indexes and known schema
+  keys; other keys show as […]. Unknown figures read "unknown" or "Price unknown", never $0;
+  approximate costs and incomplete generations are marked. Shows provider, models, turns, time span
   (date to the day), weighted hit rate, breaks (turn, kind, byte, path, tokens re-read, cost or
   "price unknown"), heal notes, pricing date and kvdiff version, with a "Made with kvdiff" footer.
   Never overwrites a file without --force. Errors exit 1 with a code (session_not_found,
   output_exists, excerpts_unavailable, write_failed); under --json as {"error":{"code":...}}, and
-  success prints {"schemaVersion":1,"format","sessionId","path","bytes","redacted":true,...}.
+  success prints {"schemaVersion":2,"format","sessionId","path","bytes","redacted","excerpts",
+  "excerptsIncluded","excerptCount"}: "redacted":false and "excerpts":"raw" with --include-excerpts.
 
 Prune rules:
   kvdiff prune [--older-than <dur>]
@@ -771,12 +777,20 @@ function runShareReport(report: SessionReportPayload | null, args: ParsedArgs, f
     throw err;
   }
   const { content, ...receipt } = res;
+  const rawWarning =
+    "contains raw prompt excerpts (--include-excerpts), clipped but not scrubbed: they can hold file paths, " +
+    "hostnames, keys or other private text. Read every excerpt before sharing.";
   if (args.json) {
     console.log(JSON.stringify(res.path === null ? { ...receipt, content } : receipt, null, 2));
   } else if (res.path === null) {
     console.log(content.replace(/\n$/, ""));
-  } else {
+    // stdout holds the report itself, so the warning goes to stderr.
+    if (!res.redacted) console.error(`[kvdiff] Warning: this report ${rawWarning}`);
+  } else if (res.redacted) {
     console.log(`[kvdiff] Wrote ${format === "html" ? "HTML" : "Markdown"} report (redacted): ${res.path}`);
+  } else {
+    console.log(`[kvdiff] Wrote ${format === "html" ? "HTML" : "Markdown"} report (NOT fully redacted): ${res.path}`);
+    console.error(`[kvdiff] Warning: this report ${rawWarning}`);
   }
 }
 

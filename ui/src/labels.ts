@@ -1,6 +1,16 @@
 import type { SessionSummary, TurnSummary } from "./api.js";
 import { highlightSnippetAt } from "../../src/diff/highlight.js";
-import type { CostUncertaintyReason, LocationUnavailableReason, UsageCounters } from "../../src/types.js";
+import type { LocationUnavailableReason, UsageCounters } from "../../src/types.js";
+import {
+  COST_UNCERTAIN_LABEL,
+  costUncertainNote,
+  formatTokens,
+  formatUsd,
+  sessionWastedLabel,
+} from "../../src/report/measure-labels.js";
+
+// One formatter per figure, shared with the share reports (src/report/measure-labels.ts).
+export { COST_UNCERTAIN_LABEL, formatTokens, formatUsd, sessionWastedLabel };
 
 type Kind = TurnSummary["diagnosis"]["kind"];
 
@@ -100,14 +110,6 @@ export function compactionCountLabel(count: number): string | null {
   return `${count} context ${count === 1 ? "compaction" : "compactions"} (expected)`;
 }
 
-export function formatUsd(n: number): string {
-  return `$${n.toFixed(n >= 1 ? 2 : 4)}`;
-}
-
-export function formatTokens(n: number): string {
-  return Math.round(n).toLocaleString("en-US");
-}
-
 export function formatSeconds(ms: number): string {
   return ms >= 10_000 ? `${(ms / 1000).toFixed(0)} s` : `${(ms / 1000).toFixed(1)} s`;
 }
@@ -157,15 +159,6 @@ const UNPRICED_REASON: Record<string, string> = {
   legacy: "recorded before kvdiff 0.2 without repriceable usage",
 };
 
-/** Plain words for the assumptions a known cost rests on (see CostUncertaintyReason). */
-export const COST_UNCERTAIN_LABEL: Record<CostUncertaintyReason, string> = {
-  CACHE_WRITE_SPLIT_INFERRED: "cache-write 5m/1h split inferred",
-  CACHE_WRITE_SPLIT_BELOW_TOTAL: "cache-write buckets below the reported total",
-  CACHE_WRITE_SPLIT_ABOVE_TOTAL: "cache-write buckets above the reported total",
-  CONTEXT_TIER_INDETERMINATE: "prompt-length price tier uncertain",
-  CACHE_WRITE_UNREPORTED: "cache-write premium not reported",
-};
-
 /**
  * One turn's cost: dollars, a labelled local $0, or "Price unknown" with the reason. Never a fake $0.
  * A cost that rests on assumptions is approximate ("~") and its note lists them.
@@ -176,10 +169,10 @@ export function turnCostLabel(t: TurnSummary): { text: string; note: string | nu
   }
   if (t.costStatus === "local") return { text: "$0 · local", note: null };
   const notes: string[] = [];
-  const reasons = t.costUncertainReasons ?? [];
-  if (reasons.length > 0) notes.push(`approximate: ${reasons.map((r) => COST_UNCERTAIN_LABEL[r] ?? r).join(" · ")}`);
+  const uncertain = costUncertainNote(t.costUncertainReasons);
+  if (uncertain) notes.push(uncertain);
   if (isIncompleteTurn(t)) notes.push("partial usage, generation incomplete");
-  const approx = reasons.length > 0 ? "~" : "";
+  const approx = uncertain ? "~" : "";
   return { text: `${approx}$${t.costUsd.toFixed(4)}`, note: notes.length > 0 ? notes.join("; ") : null };
 }
 
@@ -224,38 +217,6 @@ export function sessionSpendLabel(
   }
   const value = formatUsd(s.knownCostUsd);
   return { value, note: null, text: value };
-}
-
-/**
- * Lost to misses: known dollars (plus unpriced misses), re-read tokens when no dollar figure exists,
- * "Price unknown" when misses have no figure at all, and "n/a" when no turn has a loss figure.
- * "$0" only for a measured zero.
- */
-export function sessionWastedLabel(
-  s: Pick<SessionSummary, "knownWastedUsd" | "unpricedWasteTurnCount" | "totalWastedTokens">
-): { value: string; unpricedNote: string | null; tone: "muted" | "plain" } {
-  const unknown = s.unpricedWasteTurnCount;
-  const known = s.knownWastedUsd;
-  if (known !== null && known > 0) {
-    return unknown > 0
-      ? { value: `${formatUsd(known)} known`, unpricedNote: `+ ${plural(unknown, "unpriced miss", "unpriced misses")}`, tone: "plain" }
-      : { value: formatUsd(known), unpricedNote: null, tone: "plain" };
-  }
-  if ((s.totalWastedTokens ?? 0) > 0) {
-    return {
-      value: `${formatTokens(s.totalWastedTokens)} tok`,
-      unpricedNote: unknown > 0 ? `price unknown for ${plural(unknown, "miss", "misses")}` : null,
-      tone: "plain",
-    };
-  }
-  if (known === null) {
-    return unknown > 0
-      ? { value: "Price unknown", unpricedNote: `${plural(unknown, "miss", "misses")} without a known price`, tone: "muted" }
-      : { value: "n/a", unpricedNote: "No turn has a known loss figure", tone: "muted" };
-  }
-  return unknown > 0
-    ? { value: "$0 known", unpricedNote: `+ ${plural(unknown, "unpriced miss", "unpriced misses")}`, tone: "plain" }
-    : { value: "$0", unpricedNote: null, tone: "plain" };
 }
 
 /**
