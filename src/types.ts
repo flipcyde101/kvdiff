@@ -215,6 +215,11 @@ export interface TurnRecord {
   costUsd: number | null;
   /** Set by the store on every turn it returns; derived from model, provider and usage when recording. */
   costStatus?: CostStatus;
+  /**
+   * Assumptions the known cost rests on (see CostUncertaintyReason), persisted with the turn.
+   * Absent when the estimate needed none, or the cost is unknown.
+   */
+  costUncertainReasons?: CostUncertaintyReason[];
   diagnosis: CacheDiagnosis;
   /** See GenerationStatus. Written on every new turn (default complete); never a baseline unless complete. */
   generationStatus?: GenerationStatus;

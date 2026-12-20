@@ -3,7 +3,18 @@ import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import { gunzipSync, gzipSync } from "node:zlib";
-import type { BodyStatus, CacheDiagnosis, CostStatus, GenerationStatus, ProviderKind, SessionSummary, TokenUsage, TurnRecord, TurnSummary } from "./types.js";
+import type {
+  BodyStatus,
+  CacheDiagnosis,
+  CostStatus,
+  CostUncertaintyReason,
+  GenerationStatus,
+  ProviderKind,
+  SessionSummary,
+  TokenUsage,
+  TurnRecord,
+  TurnSummary,
+} from "./types.js";
 import { extractConversationFingerprint, type ConversationFingerprint } from "./diff/thread.js";
 import { costStatusFor, estimateCost, isCostAvailable } from "./pricing.js";
 import { cacheTtlMs, cacheTtlPolicy } from "./diff/diagnose.js";
@@ -40,6 +51,8 @@ interface RawTurnSummaryRow {
   has_body?: number | null;
   /** NULL for rows recorded before generation status existed (read as complete). */
   generation_status?: string | null;
+  /** JSON array of CostUncertaintyReason; NULL when the cost needed no assumption. */
+  cost_uncertain?: string | null;
 }
 
 interface RawTurnRow extends RawTurnSummaryRow {
@@ -55,7 +68,7 @@ interface RawTurnRow extends RawTurnSummaryRow {
 const TURN_COLUMNS = `id, session_id, turn_index, timestamp_ms, provider, endpoint, model,
         status_code, latency_ms, healed, heal_changes_json, usage_json,
         cost_usd, cost_status, diagnosis_json, request_started_ms, response_id, body_status,
-        cache_ttl_min_ms, cache_ttl_max_ms, generation_status,
+        cache_ttl_min_ms, cache_ttl_max_ms, generation_status, cost_uncertain,
         (length(raw_request_body) > 0 OR COALESCE(length(raw_request_body_gz), 0) > 0) AS has_body`;
 
 /**
@@ -289,6 +302,7 @@ export class KvStore {
         cache_ttl_min_ms INTEGER,
         cache_ttl_max_ms INTEGER,
         generation_status TEXT,
+        cost_uncertain TEXT,
         FOREIGN KEY (session_id) REFERENCES sessions(id)
       );
 
@@ -367,6 +381,10 @@ export class KvStore {
     if (!existing.has("generation_status")) {
       // NULL on older rows reads as complete (see GenerationStatus).
       this.db.exec("ALTER TABLE turns ADD COLUMN generation_status TEXT;");
+    }
+    if (!existing.has("cost_uncertain")) {
+      // The assumptions a known cost rests on (e.g. contradictory cache-write counters); NULL on older rows.
+      this.db.exec("ALTER TABLE turns ADD COLUMN cost_uncertain TEXT;");
     }
     const version = Number((this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version);
     if (version < 1) {
@@ -453,7 +471,7 @@ export class KvStore {
     if (rows.length === 0) return;
     const update = this.db.prepare(`
       UPDATE turns SET cost_status = ?, cost_usd = ?, cache_read_cost_usd = ?, cache_write_cost_usd = ?,
-        uncached_input_cost_usd = ?, wasted_usd = ?, diagnosis_json = ?
+        uncached_input_cost_usd = ?, wasted_usd = ?, diagnosis_json = ?, cost_uncertain = ?
       WHERE id = ?
     `);
     const NO_LOSS_KINDS = new Set(["NONE", "FIRST_TURN", "USAGE_UNAVAILABLE", "PREFIX_TOO_SHORT"]);
@@ -499,6 +517,7 @@ export class KvStore {
           known ? est.inputCostUsd : 0,
           known ? (diagnosis.wastedUsd ?? 0) : 0,
           JSON.stringify(diagnosis),
+          known && est.uncertainReasons.length > 0 ? JSON.stringify(est.uncertainReasons) : null,
           r.id
         );
       }
@@ -574,6 +593,8 @@ export class KvStore {
       generationStatus !== "complete" && measuredStatus !== "local" ? "unmeasured" : measuredStatus;
     const costKnown = isCostAvailable(costStatus);
     const costUsd = costKnown ? (turn.costUsd ?? costBreakdown.costUsd) : null;
+    const costUncertainReasons: CostUncertaintyReason[] | undefined =
+      costKnown && costBreakdown.uncertainReasons.length > 0 ? [...costBreakdown.uncertainReasons] : undefined;
     const persistBody = options?.storeBody !== false;
     const cacheTtl = turn.cacheTtl !== undefined ? turn.cacheTtl : cacheTtlPolicy(turn.provider, parseObject(turn.rawRequestBody));
     const normalized = normalizeDiagnosis(turn.diagnosis, costStatus);
@@ -594,8 +615,8 @@ export class KvStore {
         explicit_key, first_user_hash, system_hash, message_count,
         cache_read_cost_usd, cache_write_cost_usd, uncached_input_cost_usd, cost_status,
         response_id, previous_response_id, request_started_ms, body_status,
-        cache_ttl_min_ms, cache_ttl_max_ms, generation_status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        cache_ttl_min_ms, cache_ttl_max_ms, generation_status, cost_uncertain
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const res = stmt.run(
       turn.sessionId,
@@ -631,7 +652,8 @@ export class KvStore {
       persistBody ? "stored" : "not_stored",
       cacheTtl?.minMs ?? null,
       cacheTtl?.maxMs ?? null,
-      generationStatus
+      generationStatus,
+      costUncertainReasons ? JSON.stringify(costUncertainReasons) : null
     );
 
     const id = Number(res.lastInsertRowid);
@@ -656,6 +678,7 @@ export class KvStore {
       ...turn,
       costUsd,
       costStatus,
+      ...(costUncertainReasons ? { costUncertainReasons } : {}),
       diagnosis,
       bodyStatus: persistBody ? "stored" : "not_stored",
       cacheTtl,
@@ -1172,6 +1195,7 @@ function hydrateTurnSummary(row: RawTurnSummaryRow): TurnSummary {
     usage: JSON.parse(row.usage_json) as TokenUsage,
     costUsd: isCostAvailable(costStatus) ? Number(row.cost_usd) : null,
     costStatus,
+    ...costUncertaintyOf(row, costStatus),
     diagnosis: normalizeDiagnosis(JSON.parse(row.diagnosis_json) as CacheDiagnosis, costStatus),
     ...(row.request_started_ms !== null && row.request_started_ms !== undefined
       ? { requestStartedMs: Number(row.request_started_ms) }
@@ -1187,6 +1211,27 @@ function hydrateTurnSummary(row: RawTurnSummaryRow): TurnSummary {
         ? (row.generation_status as GenerationStatus)
         : "complete",
   };
+}
+
+const COST_UNCERTAINTY_REASONS: ReadonlySet<string> = new Set<CostUncertaintyReason>([
+  "CACHE_WRITE_SPLIT_INFERRED",
+  "CACHE_WRITE_SPLIT_BELOW_TOTAL",
+  "CACHE_WRITE_SPLIT_ABOVE_TOTAL",
+  "CONTEXT_TIER_INDETERMINATE",
+  "CACHE_WRITE_UNREPORTED",
+]);
+
+/** The stored uncertainty reasons of a known cost; unknown codes and malformed JSON are dropped. */
+function costUncertaintyOf(row: RawTurnSummaryRow, status: CostStatus): { costUncertainReasons?: CostUncertaintyReason[] } {
+  if (!row.cost_uncertain || !isCostAvailable(status)) return {};
+  try {
+    const parsed = JSON.parse(row.cost_uncertain) as unknown;
+    if (!Array.isArray(parsed)) return {};
+    const reasons = parsed.filter((r): r is CostUncertaintyReason => typeof r === "string" && COST_UNCERTAINTY_REASONS.has(r));
+    return reasons.length > 0 ? { costUncertainReasons: reasons } : {};
+  } catch {
+    return {};
+  }
 }
 
 /** Usage stored by kvdiff 0.1.x, or null when it lacks a counter a price needs. */
