@@ -10,12 +10,12 @@ describe("seedDemoSession (--demo fixture)", () => {
     store = null;
   });
 
-  it("runs the real diagnosis engine across a 16-turn session with Turn 14 MCP cache bust and Turn 15 --heal recovery", () => {
+  it("runs the real diagnosis engine across a 17-turn session with Turn 14 MCP cache bust and Turn 15 --heal recovery", () => {
     store = new KvStore(":memory:");
     const sessionId = seedDemoSession(store);
     const turns = store.getSessionTurns(sessionId);
 
-    expect(turns).toHaveLength(16);
+    expect(turns.length).toBeGreaterThanOrEqual(16);
     // Turn 14 is the showcase MCP tool-reorder cache bust
     const turn14 = turns[13];
     expect(turn14.turnIndex).toBe(14);
@@ -43,5 +43,34 @@ describe("seedDemoSession (--demo fixture)", () => {
     const turn16 = turns[15];
     expect(turn16.diagnosis.kind).toBe("NONE");
     expect(turn16.diagnosis.jsonPath).toBe("$.messages[15]");
+  });
+
+  it("ends with a Claude Code /compact turn: tools and system still cached, history re-cached once", () => {
+    store = new KvStore(":memory:");
+    const sessionId = seedDemoSession(store);
+    const turns = store.getSessionTurns(sessionId);
+    expect(turns).toHaveLength(17);
+
+    const turn17 = turns[16];
+    expect(turn17.healed).toBe(false);
+    expect(turn17.diagnosis.kind).toBe("COMPACTED");
+    expect(turn17.diagnosis.prevTurnIndex).toBe(16);
+    expect(turn17.diagnosis.jsonPath).toMatch(/^\$\.messages\[0\]/);
+    // The fixture prices a prompt as 78,000 prefix tokens (tools + system) plus 2,400 per message.
+    expect(turn17.usage.totalPromptTokens).toBe(78_000 + 2 * 2_400);
+    expect(turn17.diagnosis.compaction).toMatchObject({
+      messagesBefore: 16,
+      messagesAfter: 2,
+      replacedMessages: 16,
+      keptPrefixTokens: 78_000,
+      rewrittenTokens: 4_800,
+      expected: true,
+    });
+    // claude-sonnet-4-5: 4,640 written at $3.75/M and 160 uncached at $3/M, over the $0.30/M cache read.
+    expect(turn17.diagnosis.compaction!.recacheUsd).toBeCloseTo((4_640 * 3.45 + 160 * 2.7) / 1_000_000, 10);
+
+    const summary = store.getSessionSummary(sessionId)!;
+    expect(summary.compactionCount).toBe(1);
+    expect(summary.breakCount).toBe(1); // Turn 14's tool reorder is still the only break.
   });
 });

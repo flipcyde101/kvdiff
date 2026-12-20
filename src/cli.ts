@@ -130,7 +130,7 @@ Usage:
                                   Shareable one-page report, redacted (see "Share reports" below)
   kvdiff prune [options]          Prune old sessions or stored request bodies + VACUUM
   kvdiff audit-logs [options]     Audit local Claude Code & Codex JSONL logs offline
-  kvdiff --demo [options]         Launch pre-baked 16-turn Claude+MCP & Antigravity/Gemini demo
+  kvdiff --demo [options]         Launch pre-baked 17-turn Claude+MCP & Antigravity/Gemini demo
 
 Options:
   --port <n>                      Local port (default: 4318)
@@ -761,7 +761,7 @@ export async function main(
         writeAccessTokenFile(tokenFile, proxy.accessToken);
         log(`[kvdiff] Demo mode ready -> ${proxy.uiUrl}`);
         log(`[kvdiff] Open that link to view the UI. Session API token for scripts: ${tokenFile}`);
-        log(`[kvdiff] Seeded 16-turn Claude Code + MCP session (Turn 14 cache bust + Turn 15 --heal) & Antigravity/Gemini session.`);
+        log(`[kvdiff] Seeded 17-turn Claude Code + MCP session (Turn 14 cache bust + Turn 15 --heal + Turn 17 /compact) & Antigravity/Gemini session.`);
         log(`[kvdiff] Press Ctrl+C to stop.`);
         await untilShutdown();
       } finally {

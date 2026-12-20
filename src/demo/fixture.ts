@@ -52,14 +52,29 @@ export function seedDemoSession(store: KvStore): string {
     "You are an expert TypeScript systems engineer working on the checkout-service monorepo. Follow strict TDD, avoid unverified assumptions, and keep database migrations reversible.";
   const messages: Array<{ role: string; content: string }> = [];
 
-  for (let turn = 1; turn <= 16; turn++) {
-    messages.push({
-      role: turn % 2 === 1 ? "user" : "assistant",
-      content:
-        turn === 1
-          ? "Audit checkout webhook idempotency and fix duplicate charge race condition."
-          : `Turn ${turn}: inspected src/webhooks/stripe.ts and verified lock-key isolation.`,
-    });
+  // Turn 17: Claude Code /compact replaced the 16 earlier messages with a summary.
+  const COMPACT_TURN = 17;
+  for (let turn = 1; turn <= COMPACT_TURN; turn++) {
+    const isCompactTurn = turn === COMPACT_TURN;
+    if (isCompactTurn) {
+      messages.splice(0, messages.length, {
+        role: "user",
+        content:
+          "This session is being continued from a previous conversation that ran out of context. The conversation is summarized below: " +
+          "the duplicate charge came from two webhook deliveries racing past the idempotency check; a per-event lock key now serializes them and the Stripe handler tests pass.",
+      }, {
+        role: "user",
+        content: "Add a regression test that replays the same webhook twice in parallel.",
+      });
+    } else {
+      messages.push({
+        role: turn % 2 === 1 ? "user" : "assistant",
+        content:
+          turn === 1
+            ? "Audit checkout webhook idempotency and fix duplicate charge race condition."
+            : `Turn ${turn}: inspected src/webhooks/stripe.ts and verified lock-key isolation.`,
+      });
+    }
 
     const isTurn14Bust = turn === 14;
     const isHealedTurn = turn >= 15;
@@ -68,7 +83,8 @@ export function seedDemoSession(store: KvStore): string {
         model,
         max_tokens: 4096,
         system: systemPrompt,
-        tools: buildMcpTools(isTurn14Bust || isHealedTurn),
+        // By the compaction the MCP servers had settled, so the tools arrive in name order already.
+        tools: buildMcpTools((isTurn14Bust || isHealedTurn) && !isCompactTurn),
         messages: [...messages],
       }),
       "utf8"
@@ -84,9 +100,19 @@ export function seedDemoSession(store: KvStore): string {
       healChanges = res.changes;
     }
 
-    const totalPrompt = 78_000 + turn * 2_400;
+    // 78,000 tokens of tools + system prompt, then about 2,400 tokens per message.
+    const totalPrompt = 78_000 + messages.length * 2_400;
     let usage: TokenUsage;
-    if (turn === 1) {
+    if (isCompactTurn) {
+      // Tools and system prompt still hit; the two rewritten messages are cached once more.
+      usage = {
+        inputTokens: 160,
+        cacheReadTokens: 78_000,
+        cacheWriteTokens: totalPrompt - 78_000 - 160,
+        outputTokens: 520,
+        totalPromptTokens: totalPrompt,
+      };
+    } else if (turn === 1) {
       usage = {
         inputTokens: 1_200,
         cacheReadTokens: 0,
