@@ -228,7 +228,7 @@ export function renderHtml(m: ShareModel): string {
 <p class="notice"><b>Redacted</b>${e(m.redactionNote.replace(/^Redacted share[,.]\s*/, ""))}</p>
 <div class="stats">
 ${stat("Cache hit rate", m.hitRate, m.hitRateNote, false)}
-${stat("Cache breaks", String(m.breakCount), m.breakCount === 1 ? "1 turn re-read its prefix" : `${m.breakCount} turns re-read their prefix`, m.breakCount > 0)}
+${stat("Cache breaks", String(m.breakCount), (m.breakCount === 1 ? "1 turn re-read its prefix" : `${m.breakCount} turns re-read their prefix`) + (m.compactionCount > 0 ? ` · ${m.compactionCount} context ${m.compactionCount === 1 ? "compaction" : "compactions"}, expected` : ""), m.breakCount > 0)}
 ${stat("Spend", m.spend.value, m.spend.note, false)}
 ${stat("Lost to misses", m.lost.value, m.lost.note, m.lostIsMoney)}
 </div>

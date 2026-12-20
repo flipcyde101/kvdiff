@@ -47,10 +47,12 @@ const KIND_LABEL: Record<string, string> = {
   HISTORY_MUTATED: "History rewritten",
   USAGE_UNAVAILABLE: "No usage reported",
   UNKNOWN: "Unexplained miss",
+  COMPACTED: "Context compacted",
 };
 
 function isBreakKind(kind: string): boolean {
-  return kind !== "NONE" && kind !== "FIRST_TURN" && kind !== "USAGE_UNAVAILABLE";
+  // COMPACTED is an expected one-time re-cache, counted apart from breaks (as in the session summary).
+  return kind !== "NONE" && kind !== "FIRST_TURN" && kind !== "USAGE_UNAVAILABLE" && kind !== "COMPACTED";
 }
 
 /**
@@ -233,6 +235,7 @@ export interface ShareModel {
   hitRate: string;
   hitRateNote: string;
   breakCount: number;
+  compactionCount: number;
   spend: { value: string; note: string | null };
   lost: { value: string; note: string | null };
   lostIsMoney: boolean;
@@ -348,6 +351,7 @@ export function buildShareModel(
         ? "no measured turn after warm-up"
         : `token-weighted over ${plural(s.hitRateTurnCount, "turn")} after warm-up`,
     breakCount: s.breakCount,
+    compactionCount: s.compactionCount ?? 0,
     spend: spendText(s),
     lost: { value: lost.value, note: lost.note },
     lostIsMoney: lost.money,
@@ -455,6 +459,7 @@ export function renderMarkdown(m: ShareModel): string {
   lines.push(`| Turns | ${m.turnCount}${when ? ` ${when}` : ""} |`);
   lines.push(`| Cache hit rate | **${m.hitRate}** ${mdText(m.hitRateNote)} |`);
   lines.push(`| Cache breaks | **${m.breakCount}** |`);
+  if (m.compactionCount > 0) lines.push(`| Context compactions | ${m.compactionCount} (expected, not counted as breaks) |`);
   lines.push(`| Spend | ${mdText(m.spend.value)}${m.spend.note ? ` ${mdText(m.spend.note)}` : ""} |`);
   lines.push(`| Lost to misses | **${mdText(m.lost.value)}**${m.lost.note ? ` ${mdText(m.lost.note)}` : ""} |`);
 

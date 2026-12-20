@@ -120,7 +120,7 @@ function seedSensitive(dbPath: string, opts: { storeBody?: boolean; model?: stri
       turn(
         sid,
         5,
-        diag("COMPACTED", {
+        diag("FUTURE_KIND", {
           byteOffset: 120,
           jsonPath: "$.messages[1]",
           summary: `Conversation compacted at $.messages[1][${JSON.stringify(M.summaryKey)}] via https://${M.summaryUrl}/x "${M.prompt}".`,
@@ -236,7 +236,7 @@ describe("kvdiff report --format md|html (shareable, redacted)", () => {
     const dbPath = tempDb();
     seedSensitive(dbPath);
     const { stdout } = await runCli(["report", "s-share", "--format", "md", "--db", dbPath]);
-    expect(stdout).toContain("COMPACTED");
+    expect(stdout).toContain("FUTURE_KIND");
     expect(stdout).toContain("Conversation compacted at");
     expect(stdout).toContain("$.messages[1][…]");
     expectNoMarkers(stdout, dbPath);
@@ -245,7 +245,7 @@ describe("kvdiff report --format md|html (shareable, redacted)", () => {
     try {
       const report = buildSessionReport(store, "s-share")!;
       const html = renderHtml(buildShareModel(report, { includeExcerpts: false, version: "9.9.9" }));
-      expect(html).toContain("COMPACTED");
+      expect(html).toContain("FUTURE_KIND");
       expect(html).toContain("Conversation compacted at");
     } finally {
       store.close();
@@ -442,6 +442,30 @@ describe("share report renderers", () => {
       const report = buildSessionReport(store, "s-share")!;
       expect(() => buildShareModel(report, { includeExcerpts: true, version: "0.0.0" })).toThrow(ShareReportError);
       expect(existsSync(dbPath)).toBe(true);
+    } finally {
+      store.close();
+    }
+  });
+});
+
+describe("share report and context compaction", () => {
+  it("counts COMPACTED apart from cache breaks in Markdown and HTML", () => {
+    const dbPath = tempDb();
+    const sid = "s-compact";
+    const store = new KvStore(dbPath);
+    try {
+      store.createSession({ id: sid, label: "t", command: "claude", healed: false });
+      store.recordTurn(turn(sid, 1, diag("FIRST_TURN", { cacheHitRate: 0 })));
+      store.recordTurn(turn(sid, 2, diag("NONE")));
+      store.recordTurn(turn(sid, 3, diag("COMPACTED", { cacheHitRate: 0.6, wastedTokens: 800 })));
+      const report = buildSessionReport(store, sid)!;
+      const m = buildShareModel(report, { includeExcerpts: false, version: "9.9.9" });
+      expect(m.breakCount).toBe(0);
+      expect(m.compactionCount).toBe(1);
+      const md = renderMarkdown(m);
+      expect(md).toContain("| Context compactions | 1");
+      expect(md).not.toMatch(/\| 3 \| Context compacted/);
+      expect(renderHtml(m)).toContain("1 context compaction, expected");
     } finally {
       store.close();
     }
