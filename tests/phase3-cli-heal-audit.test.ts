@@ -100,7 +100,7 @@ describe("Phase 3: Agentic CLI, CI Gates, Expanded --heal, and Offline Log Audit
     });
 
     const report = buildSessionReport(store, "ci-1")!;
-    expect(report.schemaVersion).toBe(1);
+    expect(report.schemaVersion).toBe(2);
     expect(report.breaksByKind.VOLATILE_SYSTEM.count).toBe(1);
     expect(report.turns).toHaveLength(2);
     expect("rawRequestBody" in report.turns[0]).toBe(false);

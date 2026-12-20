@@ -26,7 +26,7 @@ export function formatTurnLine(turn: TurnRecord): string {
   const parts = [
     `[kvdiff] Turn #${turn.turnIndex} (${turn.provider}/${turn.model})`,
     d.cacheHitRate === null ? "Hit n/a (usage incomplete)" : `Hit ${Math.round(d.cacheHitRate * 100)}%`,
-    `$${turn.costUsd.toFixed(4)}`,
+    turn.costUsd === null ? "price unknown" : `$${turn.costUsd.toFixed(4)}${turn.costStatus === "local" ? " (local)" : ""}`,
   ];
   if (d.wastedUsd !== null && d.wastedUsd > 0) parts.push(`wasted -$${d.wastedUsd.toFixed(4)}`);
   const reread = formatReread(d);
@@ -53,8 +53,16 @@ export function formatExitSummary(turns: TurnRecord[], uiUrl: string): string {
   const hitRead = hitRateTurns.reduce((acc, t) => acc + t.usage.cacheReadTokens, 0);
   const hitText =
     hitRateTurns.length === 0 ? "n/a" : `${Math.round((hitPrompt > 0 ? hitRead / hitPrompt : 0) * 100)}%`;
-  const totalCost = turns.reduce((acc, t) => acc + t.costUsd, 0);
-  const totalWasted = turns.reduce((acc, t) => acc + (t.diagnosis.wastedUsd ?? 0), 0);
+  const pricedTurns = turns.filter((t) => t.costUsd !== null);
+  const unpricedTurns = count - pricedTurns.length;
+  const knownCost = pricedTurns.reduce((acc, t) => acc + (t.costUsd ?? 0), 0);
+  const spendText =
+    pricedTurns.length === 0
+      ? `price unknown (${unpricedTurns} ${unpricedTurns === 1 ? "turn" : "turns"})`
+      : `$${knownCost.toFixed(4)}${unpricedTurns > 0 ? ` known + ${unpricedTurns} unpriced ${unpricedTurns === 1 ? "turn" : "turns"}` : ""}`;
+  const knownWasted = turns.reduce((acc, t) => acc + (t.diagnosis.wastedUsd ?? 0), 0);
+  const unpricedMisses = turns.filter((t) => t.diagnosis.wastedUsd === null && (t.diagnosis.wastedTokens ?? 0) > 0).length;
+  const wastedText = `$${knownWasted.toFixed(2)}${unpricedMisses > 0 ? ` known + ${unpricedMisses} unpriced ${unpricedMisses === 1 ? "miss" : "misses"}` : ""}`;
   const totalRereadTokens = turns.reduce((acc, t) => acc + (t.diagnosis.wastedTokens ?? 0), 0);
   const totalRereadMs = turns.reduce((acc, t) => acc + (t.diagnosis.wastedMs ?? 0), 0);
   const breaks = turns.filter((t) => isBreak(t.diagnosis));
@@ -66,7 +74,7 @@ export function formatExitSummary(turns: TurnRecord[], uiUrl: string): string {
 
   const lines = [
     "",
-    `[kvdiff] Session complete: ${count} turns | Weighted Cache Hit: ${hitText} | Spend: $${totalCost.toFixed(4)} | Wasted: $${totalWasted.toFixed(2)}`,
+    `[kvdiff] Session complete: ${count} turns | Weighted Cache Hit: ${hitText} | Spend: ${spendText} | Wasted: ${wastedText}`,
   ];
 
   if (totalRereadTokens > 0) {
@@ -78,7 +86,7 @@ export function formatExitSummary(turns: TurnRecord[], uiUrl: string): string {
   if (worst) {
     const reread = formatReread(worst.diagnosis);
     lines.push(
-      `[kvdiff] Worst break: Turn #${worst.turnIndex} (${worst.diagnosis.kind}) at ${worst.diagnosis.jsonPath ?? "$"} (byte ${worst.diagnosis.byteOffset ?? 0}) -> -$${(worst.diagnosis.wastedUsd ?? 0).toFixed(2)}${reread ? `, ${reread}` : ""}`
+      `[kvdiff] Worst break: Turn #${worst.turnIndex} (${worst.diagnosis.kind}) at ${worst.diagnosis.jsonPath ?? "$"} (byte ${worst.diagnosis.byteOffset ?? 0}) -> ${worst.diagnosis.wastedUsd === null ? "price unknown" : `-$${worst.diagnosis.wastedUsd.toFixed(2)}`}${reread ? `, ${reread}` : ""}`
     );
   }
   lines.push(`[kvdiff] Inspect waterfall: ${uiUrl}`);

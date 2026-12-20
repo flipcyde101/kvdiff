@@ -1,4 +1,5 @@
-import type { ModelRates, ProviderKind, TokenUsage } from "./types.js";
+import type { CostStatus, ModelRates, ProviderKind, TokenUsage } from "./types.js";
+import { costMeasured } from "./usage.js";
 
 /**
  * Date the rate table below was last checked against each provider's official pricing page.
@@ -323,6 +324,22 @@ export function lookupModelPricingInfo(
     tier: long ? "long-context" : "standard",
     source: PRICING_SOURCES[family.provider],
   };
+}
+
+/**
+ * Whether a turn's dollar cost can be stated. Local inference is a real $0 whatever the usage
+ * says; otherwise the usage must carry every billed counter and the model a verified rate.
+ */
+export function costStatusFor(model: string, provider: ProviderKind | undefined, usage: TokenUsage): CostStatus {
+  const info = lookupModelPricingInfo(model, provider);
+  if (info.tier === "local") return "local";
+  if (!costMeasured(usage)) return "unmeasured";
+  return info.known ? "priced" : "unpriced";
+}
+
+/** Priced and local turns have a cost; unpriced, unmeasured and legacy turns do not. */
+export function isCostAvailable(status: CostStatus | undefined): boolean {
+  return status === "priced" || status === "local";
 }
 
 export function lookupModelPricing(model: string, provider?: ProviderKind, options?: PricingLookupOptions): ModelRates {

@@ -193,8 +193,8 @@ export function App() {
         : "Live";
 
   const wasted = activeSession
-    ? activeSession.totalWastedUsd > 0
-      ? formatUsd(activeSession.totalWastedUsd)
+    ? (activeSession.knownWastedUsd ?? 0) > 0
+      ? formatUsd((activeSession.knownWastedUsd ?? 0))
       : (activeSession.totalWastedTokens ?? 0) > 0
         ? `${formatTokens(activeSession.totalWastedTokens)} tok`
         : "$0"
@@ -243,7 +243,7 @@ export function App() {
               ) : (
                 "no cache breaks"
               )}
-              {activeSession.totalWastedUsd > 0 && <> · {formatUsd(activeSession.totalWastedUsd)} re-paid on misses</>}
+              {(activeSession.knownWastedUsd ?? 0) > 0 && <> · {formatUsd((activeSession.knownWastedUsd ?? 0))} re-paid on misses</>}
             </>
           ) : authNeeded ? (
             "This browser has not been signed in to this kvdiff run."
@@ -325,7 +325,7 @@ export function App() {
           </div>
           <div class="stat">
             <span class="stat-label">Session spend</span>
-            <span class="stat-value">{formatUsd(activeSession.totalCostUsd)}</span>
+            <span class="stat-value">{formatUsd(activeSession.knownCostUsd ?? 0)}</span>
             {((activeSession.cacheReadCostUsd ?? 0) > 0 || (activeSession.cacheWriteCostUsd ?? 0) > 0) && (
               <span class="stat-note">
                 Read {formatUsd(activeSession.cacheReadCostUsd ?? 0)} · Write{" "}
@@ -334,7 +334,7 @@ export function App() {
               </span>
             )}
           </div>
-          <div class={`stat ${activeSession.totalWastedUsd > 0 || (activeSession.totalWastedTokens ?? 0) > 0 ? "hot" : ""}`}>
+          <div class={`stat ${(activeSession.knownWastedUsd ?? 0) > 0 || (activeSession.totalWastedTokens ?? 0) > 0 ? "hot" : ""}`}>
             <span class="stat-label">Lost to misses</span>
             <span class="stat-value">{wasted}</span>
             {(activeSession.totalWastedTokens ?? 0) > 0 && (

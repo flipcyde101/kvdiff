@@ -356,10 +356,33 @@ export function describeRequestMutations(flags: { heal: boolean; healCacheKey: b
   return active.length === 0 ? "passthrough, requests forwarded unmodified" : `HEAL ON: ${active.join(", ")}`;
 }
 
+/**
+ * JSON schema versions of `kvdiff sessions --json` and `kvdiff report --json`.
+ * Version 2: unavailable costs are null, never 0. Turns carry costStatus
+ * (priced | local | unpriced | unmeasured | legacy) and costUsd: number | null; diagnosis.wastedUsd and
+ * diagnosis.cacheHitRate are nullable; usage.reported lists the counters the provider sent. Sessions
+ * add knownCostUsd, pricedTurnCount, localTurnCount, unpricedTurnCount, unpricedByReason,
+ * priceCoverage, knownWastedUsd, unpricedWasteTurnCount and hitRateTurnCount; totalCostUsd and
+ * totalWastedUsd are null unless every turn's figure is known; avgCacheHitRate, weightedCacheHitRate
+ * and the cost components are null when nothing backs them. breaksByKind entries add unpricedTurns
+ * and their wastedUsd is null when no turn of that kind has a known dollar loss.
+ */
+export const SESSIONS_SCHEMA_VERSION = 2 as const;
+export const REPORT_SCHEMA_VERSION = 2 as const;
+
+export interface BreakKindSummary {
+  count: number;
+  /** Known dollar loss over this kind's turns; null when none of them has a known figure. */
+  wastedUsd: number | null;
+  /** Turns of this kind whose dollar loss is unknown (their tokens are still counted). */
+  unpricedTurns: number;
+  wastedTokens: number;
+}
+
 export interface SessionReportPayload {
-  schemaVersion: 1;
+  schemaVersion: typeof REPORT_SCHEMA_VERSION;
   session: SessionSummary;
-  breaksByKind: Record<string, { count: number; wastedUsd: number; wastedTokens: number }>;
+  breaksByKind: Record<string, BreakKindSummary>;
   turns: TurnSummary[];
 }
 
@@ -369,23 +392,50 @@ export function buildSessionReport(store: KvStore, sessionId?: string): SessionR
   if (!target) return null;
 
   const turns = store.getSessionTurnSummaries(target.id);
-  const breaksByKind: Record<string, { count: number; wastedUsd: number; wastedTokens: number }> = {};
+  const breaksByKind: Record<string, BreakKindSummary> = {};
   for (const t of turns) {
     const k = t.diagnosis.kind;
     if (k === "NONE" || k === "FIRST_TURN" || k === "USAGE_UNAVAILABLE") continue;
-    const entry = breaksByKind[k] ?? { count: 0, wastedUsd: 0, wastedTokens: 0 };
+    const entry = breaksByKind[k] ?? { count: 0, wastedUsd: null, unpricedTurns: 0, wastedTokens: 0 };
     entry.count += 1;
-    entry.wastedUsd += t.diagnosis.wastedUsd ?? 0;
+    if (t.diagnosis.wastedUsd === null) entry.unpricedTurns += 1;
+    else entry.wastedUsd = (entry.wastedUsd ?? 0) + t.diagnosis.wastedUsd;
     entry.wastedTokens += t.diagnosis.wastedTokens ?? 0;
     breaksByKind[k] = entry;
   }
 
   return {
-    schemaVersion: 1,
+    schemaVersion: REPORT_SCHEMA_VERSION,
     session: target,
     breaksByKind,
     turns,
   };
+}
+
+/**
+ * Session spend for text output: "$8.0000", "$8.0000 known + 3 unpriced turns", "$0.0000 (local)",
+ * or "price unknown (3 turns)". Never prints a $0 for turns whose price is unknown.
+ */
+export function formatSessionSpend(
+  s: Pick<SessionSummary, "turnCount" | "knownCostUsd" | "localTurnCount" | "unpricedTurnCount">
+): string {
+  if (s.turnCount === 0) return "no turns";
+  if (s.knownCostUsd === null) return `price unknown (${plural(s.unpricedTurnCount, "turn")})`;
+  const known = `$${s.knownCostUsd.toFixed(4)}`;
+  if (s.unpricedTurnCount > 0) return `${known} known + ${plural(s.unpricedTurnCount, "unpriced turn")}`;
+  return s.localTurnCount === s.turnCount ? `${known} (local)` : known;
+}
+
+/** Dollars re-paid on misses: "-$0.4100", "-$0.4100 known + 1 unpriced miss", "price unknown (1 miss)". */
+export function formatSessionWasted(s: Pick<SessionSummary, "knownWastedUsd" | "unpricedWasteTurnCount">): string {
+  const unknown = s.unpricedWasteTurnCount;
+  if (s.knownWastedUsd === null) return unknown > 0 ? `price unknown (${plural(unknown, "miss", "misses")})` : "n/a";
+  const known = `-$${s.knownWastedUsd.toFixed(4)}`;
+  return unknown > 0 ? `${known} known + ${plural(unknown, "unpriced miss", "unpriced misses")}` : known;
+}
+
+function plural(n: number, one: string, many = `${one}s`): string {
+  return `${n} ${n === 1 ? one : many}`;
 }
 
 /** "90%", or "n/a" when no turn after warm-up had measured usage. */
@@ -604,14 +654,14 @@ export async function main(
     if (args.mode === "sessions") {
       const sessions = store.listSessions();
       if (args.json) {
-        console.log(JSON.stringify({ schemaVersion: 1, sessions }, null, 2));
+        console.log(JSON.stringify({ schemaVersion: SESSIONS_SCHEMA_VERSION, sessions }, null, 2));
       } else if (sessions.length === 0) {
         console.log(`[kvdiff] No sessions found in ${args.dbPath}.`);
       } else {
         for (const s of sessions) {
           const hitPct = formatHitRate(s);
           console.log(
-            `${s.id} | ${s.turnCount} turns | hit ${hitPct} | breaks ${s.breakCount} | spend $${s.totalCostUsd.toFixed(4)} | wasted -$${s.totalWastedUsd.toFixed(4)} | ${s.label}`
+            `${s.id} | ${s.turnCount} turns | hit ${hitPct} | breaks ${s.breakCount} | spend ${formatSessionSpend(s)} | wasted ${formatSessionWasted(s)} | ${s.label}`
           );
         }
       }
@@ -636,10 +686,25 @@ export async function main(
         const hitPct = formatHitRate(s);
         console.log(`[kvdiff] Session ${s.id} (${s.label})`);
         console.log(
-          `  Turns: ${s.turnCount} | Weighted Hit: ${hitPct} | Breaks: ${s.breakCount} | Spend: $${s.totalCostUsd.toFixed(4)} | Wasted: -$${s.totalWastedUsd.toFixed(4)}`
+          `  Turns: ${s.turnCount} | Weighted Hit: ${hitPct} | Breaks: ${s.breakCount} | Spend: ${formatSessionSpend(s)} | Wasted: ${formatSessionWasted(s)}`
         );
+        if (s.priceCoverage !== null && s.priceCoverage < 1) {
+          const r = s.unpricedByReason;
+          const why = [
+            r.unpriced > 0 ? `${r.unpriced} without a verified rate` : "",
+            r.unmeasured > 0 ? `${r.unmeasured} with incomplete usage` : "",
+            r.legacy > 0 ? `${r.legacy} recorded before kvdiff 0.2 pricing` : "",
+          ].filter(Boolean);
+          console.log(
+            `  Priced: ${s.pricedTurnCount} of ${s.turnCount} turns (${Math.round(s.priceCoverage * 100)}%); unpriced: ${why.join(", ")}`
+          );
+        }
         for (const [kind, info] of Object.entries(report.breaksByKind)) {
-          console.log(`  - ${kind}: ${info.count}x (-$${info.wastedUsd.toFixed(4)}, ${info.wastedTokens.toLocaleString("en-US")} tok)`);
+          const usd =
+            info.wastedUsd === null
+              ? "price unknown"
+              : `-$${info.wastedUsd.toFixed(4)}${info.unpricedTurns > 0 ? ` known + ${info.unpricedTurns} unpriced` : ""}`;
+          console.log(`  - ${kind}: ${info.count}x (${usd}, ${info.wastedTokens.toLocaleString("en-US")} tok)`);
         }
       }
       return;

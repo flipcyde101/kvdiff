@@ -3,9 +3,9 @@ import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import { gunzipSync, gzipSync } from "node:zlib";
-import type { CacheDiagnosis, ProviderKind, SessionSummary, TokenUsage, TurnRecord, TurnSummary } from "./types.js";
+import type { CacheDiagnosis, CostStatus, ProviderKind, SessionSummary, TokenUsage, TurnRecord, TurnSummary } from "./types.js";
 import { extractConversationFingerprint, type ConversationFingerprint } from "./diff/thread.js";
-import { estimateCost } from "./pricing.js";
+import { costStatusFor, estimateCost, isCostAvailable } from "./pricing.js";
 
 const GZIP_MIN_BYTES = 256;
 const MAX_DECOMPRESSED_BODY_BYTES = 32 * 1024 * 1024;
@@ -24,6 +24,8 @@ interface RawTurnSummaryRow {
   heal_changes_json: string;
   usage_json: string;
   cost_usd: number;
+  /** NULL only for a row written by an older kvdiff after this database was migrated: legacy. */
+  cost_status: string | null;
   diagnosis_json: string;
 }
 
@@ -38,13 +40,35 @@ interface RawTurnRow extends RawTurnSummaryRow {
  */
 const HIT_RATE_TURN = "t.break_kind NOT IN ('FIRST_TURN', 'USAGE_UNAVAILABLE')";
 
+/** A turn's cost status; rows from before cost status existed are legacy. NULL for the empty LEFT JOIN row. */
+const COST_STATUS = "(CASE WHEN t.id IS NULL THEN NULL ELSE COALESCE(t.cost_status, 'legacy') END)";
+const COST_KNOWN = `${COST_STATUS} IN ('priced', 'local')`;
+const WASTED_TOKENS = "COALESCE(json_extract(t.diagnosis_json, '$.wastedTokens'), 0)";
+/**
+ * The turn's wasted dollars are known: the diagnosis has a figure, and either the turn is priced or it
+ * lost no tokens (a real $0 at any price). Must match wastedUsdKnown() below.
+ */
+const WASTE_KNOWN = `(json_extract(t.diagnosis_json, '$.wastedUsd') IS NOT NULL AND (${COST_KNOWN} OR ${WASTED_TOKENS} = 0))`;
+
 /** Per-session aggregates over the joined `turns t`, shared by getSessionSummary and listSessions. */
 const TURN_AGGREGATE_COLUMNS = `
           COUNT(t.id) AS turn_count,
           SUM(CASE WHEN ${HIT_RATE_TURN} THEN 1 ELSE 0 END) AS hit_rate_turn_count,
           AVG(CASE WHEN ${HIT_RATE_TURN} THEN t.cache_hit_rate END) AS avg_cache_hit_rate,
           SUM(CASE WHEN ${HIT_RATE_TURN} THEN COALESCE(json_extract(t.usage_json, '$.cacheReadTokens'), 0) ELSE 0 END) AS weighted_cache_read_tokens,
-          SUM(CASE WHEN ${HIT_RATE_TURN} THEN COALESCE(json_extract(t.usage_json, '$.totalPromptTokens'), 0) ELSE 0 END) AS weighted_total_prompt_tokens`;
+          SUM(CASE WHEN ${HIT_RATE_TURN} THEN COALESCE(json_extract(t.usage_json, '$.totalPromptTokens'), 0) ELSE 0 END) AS weighted_total_prompt_tokens,
+          SUM(CASE WHEN ${COST_KNOWN} THEN 1 ELSE 0 END) AS priced_turn_count,
+          SUM(CASE WHEN ${COST_STATUS} = 'local' THEN 1 ELSE 0 END) AS local_turn_count,
+          SUM(CASE WHEN ${COST_STATUS} = 'unpriced' THEN 1 ELSE 0 END) AS unpriced_rate_turn_count,
+          SUM(CASE WHEN ${COST_STATUS} = 'unmeasured' THEN 1 ELSE 0 END) AS unmeasured_turn_count,
+          SUM(CASE WHEN ${COST_STATUS} = 'legacy' THEN 1 ELSE 0 END) AS legacy_turn_count,
+          SUM(CASE WHEN ${COST_KNOWN} THEN t.cost_usd END) AS known_cost_usd,
+          SUM(CASE WHEN ${COST_KNOWN} THEN t.cache_read_cost_usd END) AS cache_read_cost_usd,
+          SUM(CASE WHEN ${COST_KNOWN} THEN t.cache_write_cost_usd END) AS cache_write_cost_usd,
+          SUM(CASE WHEN ${COST_KNOWN} THEN t.uncached_input_cost_usd END) AS uncached_input_cost_usd,
+          SUM(CASE WHEN ${WASTE_KNOWN} THEN t.wasted_usd END) AS known_wasted_usd,
+          SUM(CASE WHEN t.id IS NOT NULL AND NOT ${WASTE_KNOWN} THEN 1 ELSE 0 END) AS waste_unknown_turn_count,
+          SUM(CASE WHEN t.id IS NOT NULL AND NOT ${WASTE_KNOWN} AND ${WASTED_TOKENS} > 0 THEN 1 ELSE 0 END) AS unpriced_waste_turn_count`;
 
 interface RawSessionAggRow {
   id: string;
@@ -57,8 +81,15 @@ interface RawSessionAggRow {
   avg_cache_hit_rate: number | null;
   weighted_cache_read_tokens: number | null;
   weighted_total_prompt_tokens: number | null;
-  total_cost_usd: number | null;
-  total_wasted_usd: number | null;
+  priced_turn_count: number | null;
+  local_turn_count: number | null;
+  unpriced_rate_turn_count: number | null;
+  unmeasured_turn_count: number | null;
+  legacy_turn_count: number | null;
+  known_cost_usd: number | null;
+  known_wasted_usd: number | null;
+  waste_unknown_turn_count: number | null;
+  unpriced_waste_turn_count: number | null;
   total_wasted_tokens: number | null;
   total_wasted_ms: number | null;
   break_count: number | null;
@@ -136,6 +167,7 @@ export class KvStore {
         cache_read_cost_usd REAL NOT NULL DEFAULT 0,
         cache_write_cost_usd REAL NOT NULL DEFAULT 0,
         uncached_input_cost_usd REAL NOT NULL DEFAULT 0,
+        cost_status TEXT,
         FOREIGN KEY (session_id) REFERENCES sessions(id)
       );
 
@@ -181,6 +213,15 @@ export class KvStore {
     if (!existing.has("uncached_input_cost_usd")) {
       this.db.exec("ALTER TABLE turns ADD COLUMN uncached_input_cost_usd REAL NOT NULL DEFAULT 0;");
     }
+    if (!existing.has("cost_status")) {
+      // Rows recorded before cost status were priced by an older, unverified rate table, and rows from
+      // 0.1.x got zero-filled cost components above. Their dollars are reported as unavailable (legacy),
+      // not as $0. Local inference was a real $0 then too.
+      this.db.exec("ALTER TABLE turns ADD COLUMN cost_status TEXT;");
+      this.db.exec(
+        "UPDATE turns SET cost_status = CASE WHEN provider = 'local-openai' THEN 'local' ELSE 'legacy' END WHERE cost_status IS NULL;"
+      );
+    }
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_turns_session_first_user
         ON turns (session_id, first_user_hash, turn_index DESC);
@@ -208,11 +249,22 @@ export class KvStore {
       avgCacheHitRate: null,
       weightedCacheHitRate: null,
       hitRateTurnCount: 0,
-      totalCostUsd: 0,
-      totalWastedUsd: 0,
+      totalCostUsd: null,
+      knownCostUsd: null,
+      pricedTurnCount: 0,
+      localTurnCount: 0,
+      unpricedTurnCount: 0,
+      unpricedByReason: { unpriced: 0, unmeasured: 0, legacy: 0 },
+      priceCoverage: null,
+      totalWastedUsd: null,
+      knownWastedUsd: null,
+      unpricedWasteTurnCount: 0,
       totalWastedTokens: 0,
       totalWastedMs: 0,
       breakCount: 0,
+      cacheReadCostUsd: null,
+      cacheWriteCostUsd: null,
+      uncachedInputCostUsd: null,
     };
   }
 
@@ -234,9 +286,13 @@ export class KvStore {
       provider: turn.provider,
       ttl1h: options?.ttl1h,
     });
+    const costStatus = costStatusFor(turn.model, turn.provider, turn.usage);
+    const costKnown = isCostAvailable(costStatus);
+    const costUsd = costKnown ? (turn.costUsd ?? costBreakdown.costUsd) : null;
     const persistBody = options?.storeBody !== false;
+    const normalized = normalizeDiagnosis(turn.diagnosis, costStatus);
     // Privacy mode: excerpts are cut from request text, so they are never written or returned.
-    const diagnosis = persistBody ? turn.diagnosis : redactDiagnosisExcerpts(turn.diagnosis, "privacy");
+    const diagnosis = persistBody ? normalized : redactDiagnosisExcerpts(normalized, "privacy");
     const rawBuf = persistBody ? Buffer.from(turn.rawRequestBody, "utf8") : Buffer.alloc(0);
     const useGz = persistBody && rawBuf.length >= GZIP_MIN_BYTES;
     const storedPlain = !persistBody || useGz ? "" : turn.rawRequestBody;
@@ -250,8 +306,8 @@ export class KvStore {
         cost_usd, cache_hit_rate, wasted_usd, break_kind, diagnosis_json,
         raw_request_body, raw_request_body_gz,
         explicit_key, first_user_hash, system_hash, message_count,
-        cache_read_cost_usd, cache_write_cost_usd, uncached_input_cost_usd
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        cache_read_cost_usd, cache_write_cost_usd, uncached_input_cost_usd, cost_status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const res = stmt.run(
       turn.sessionId,
@@ -265,7 +321,8 @@ export class KvStore {
       turn.healed ? 1 : 0,
       JSON.stringify(turn.healChanges),
       JSON.stringify(turn.usage),
-      turn.costUsd,
+      // The REAL NOT NULL columns hold 0 for an unavailable cost; cost_status says it is not a real $0.
+      costUsd ?? 0,
       diagnosis.cacheHitRate ?? 0,
       diagnosis.wastedUsd ?? 0,
       diagnosis.kind,
@@ -276,14 +333,17 @@ export class KvStore {
       fp.firstUserHash,
       fp.systemHash,
       fp.messageCount,
-      costBreakdown.cacheReadCostUsd,
-      costBreakdown.cacheWriteCostUsd,
-      costBreakdown.inputCostUsd
+      costKnown ? costBreakdown.cacheReadCostUsd : 0,
+      costKnown ? costBreakdown.cacheWriteCostUsd : 0,
+      costKnown ? costBreakdown.inputCostUsd : 0,
+      costStatus
     );
 
     return {
       id: Number(res.lastInsertRowid),
       ...turn,
+      costUsd,
+      costStatus,
       diagnosis,
     };
   }
@@ -326,7 +386,7 @@ export class KvStore {
       SELECT
         id, session_id, turn_index, timestamp_ms, provider, endpoint, model,
         status_code, latency_ms, healed, heal_changes_json, usage_json,
-        cost_usd, diagnosis_json, raw_request_body, raw_request_body_gz
+        cost_usd, cost_status, diagnosis_json, raw_request_body, raw_request_body_gz
       FROM turns
       WHERE session_id = ? AND status_code >= 200 AND status_code < 300
         AND break_kind != 'USAGE_UNAVAILABLE'
@@ -385,14 +445,9 @@ export class KvStore {
           s.healed,
           s.created_at_ms,
           ${TURN_AGGREGATE_COLUMNS},
-          SUM(t.cost_usd) AS total_cost_usd,
-          SUM(t.wasted_usd) AS total_wasted_usd,
           SUM(COALESCE(json_extract(t.diagnosis_json, '$.wastedTokens'), 0)) AS total_wasted_tokens,
           SUM(COALESCE(json_extract(t.diagnosis_json, '$.wastedMs'), 0)) AS total_wasted_ms,
-          SUM(CASE WHEN t.break_kind NOT IN ('NONE', 'FIRST_TURN', 'USAGE_UNAVAILABLE') THEN 1 ELSE 0 END) AS break_count,
-          SUM(t.cache_read_cost_usd) AS cache_read_cost_usd,
-          SUM(t.cache_write_cost_usd) AS cache_write_cost_usd,
-          SUM(t.uncached_input_cost_usd) AS uncached_input_cost_usd
+          SUM(CASE WHEN t.break_kind NOT IN ('NONE', 'FIRST_TURN', 'USAGE_UNAVAILABLE') THEN 1 ELSE 0 END) AS break_count
         FROM sessions s
         LEFT JOIN turns t ON t.session_id = s.id
         WHERE s.id = ?
@@ -414,14 +469,9 @@ export class KvStore {
           s.healed,
           s.created_at_ms,
           ${TURN_AGGREGATE_COLUMNS},
-          SUM(t.cost_usd) AS total_cost_usd,
-          SUM(t.wasted_usd) AS total_wasted_usd,
           SUM(COALESCE(json_extract(t.diagnosis_json, '$.wastedTokens'), 0)) AS total_wasted_tokens,
           SUM(COALESCE(json_extract(t.diagnosis_json, '$.wastedMs'), 0)) AS total_wasted_ms,
-          SUM(CASE WHEN t.break_kind NOT IN ('NONE', 'FIRST_TURN', 'USAGE_UNAVAILABLE') THEN 1 ELSE 0 END) AS break_count,
-          SUM(t.cache_read_cost_usd) AS cache_read_cost_usd,
-          SUM(t.cache_write_cost_usd) AS cache_write_cost_usd,
-          SUM(t.uncached_input_cost_usd) AS uncached_input_cost_usd
+          SUM(CASE WHEN t.break_kind NOT IN ('NONE', 'FIRST_TURN', 'USAGE_UNAVAILABLE') THEN 1 ELSE 0 END) AS break_count
         FROM sessions s
         LEFT JOIN turns t ON t.session_id = s.id
         GROUP BY s.id
@@ -438,7 +488,7 @@ export class KvStore {
         SELECT
           id, session_id, turn_index, timestamp_ms, provider, endpoint, model,
           status_code, latency_ms, healed, heal_changes_json, usage_json,
-          cost_usd, diagnosis_json
+          cost_usd, cost_status, diagnosis_json
         FROM turns
         WHERE session_id = ?
         ORDER BY turn_index ASC, id ASC
@@ -454,7 +504,7 @@ export class KvStore {
         SELECT
           id, session_id, turn_index, timestamp_ms, provider, endpoint, model,
           status_code, latency_ms, healed, heal_changes_json, usage_json,
-          cost_usd, diagnosis_json, raw_request_body, raw_request_body_gz
+          cost_usd, cost_status, diagnosis_json, raw_request_body, raw_request_body_gz
         FROM turns
         WHERE session_id = ?
         ORDER BY turn_index ASC, id ASC
@@ -471,7 +521,7 @@ export class KvStore {
             SELECT
               id, session_id, turn_index, timestamp_ms, provider, endpoint, model,
               status_code, latency_ms, healed, heal_changes_json, usage_json,
-              cost_usd, diagnosis_json, raw_request_body, raw_request_body_gz
+              cost_usd, cost_status, diagnosis_json, raw_request_body, raw_request_body_gz
             FROM turns
             WHERE session_id = ? AND model = ? AND status_code >= 200 AND status_code < 300
             ORDER BY turn_index DESC, id DESC
@@ -483,7 +533,7 @@ export class KvStore {
             SELECT
               id, session_id, turn_index, timestamp_ms, provider, endpoint, model,
               status_code, latency_ms, healed, heal_changes_json, usage_json,
-              cost_usd, diagnosis_json, raw_request_body, raw_request_body_gz
+              cost_usd, cost_status, diagnosis_json, raw_request_body, raw_request_body_gz
             FROM turns
             WHERE session_id = ?
             ORDER BY turn_index DESC, id DESC
@@ -671,7 +721,21 @@ export function redactDiagnosisExcerpts(d: CacheDiagnosis, reason: "privacy" | "
   };
 }
 
+function nullableNumber(v: number | null | undefined): number | null {
+  return v === null || v === undefined ? null : Number(v);
+}
+
 function hydrateSessionSummary(r: RawSessionAggRow): SessionSummary {
+  const turnCount = Number(r.turn_count ?? 0);
+  const pricedTurnCount = Number(r.priced_turn_count ?? 0);
+  const unpricedByReason = {
+    unpriced: Number(r.unpriced_rate_turn_count ?? 0),
+    unmeasured: Number(r.unmeasured_turn_count ?? 0),
+    legacy: Number(r.legacy_turn_count ?? 0),
+  };
+  const knownCostUsd = pricedTurnCount > 0 ? nullableNumber(r.known_cost_usd) : null;
+  const knownWastedUsd = nullableNumber(r.known_wasted_usd);
+  const wasteUnknown = Number(r.waste_unknown_turn_count ?? 0);
   const hitRateTurnCount = Number(r.hit_rate_turn_count ?? 0);
   const avgHit = hitRateTurnCount > 0 && r.avg_cache_hit_rate !== null ? Number(r.avg_cache_hit_rate) : null;
   const wRead = Number(r.weighted_cache_read_tokens ?? 0);
@@ -685,22 +749,43 @@ function hydrateSessionSummary(r: RawSessionAggRow): SessionSummary {
     command: r.command,
     healed: r.healed === 1,
     createdAtMs: r.created_at_ms,
-    turnCount: Number(r.turn_count ?? 0),
+    turnCount,
     avgCacheHitRate: avgHit,
     weightedCacheHitRate,
     hitRateTurnCount,
-    totalCostUsd: Number(r.total_cost_usd ?? 0),
-    totalWastedUsd: Number(r.total_wasted_usd ?? 0),
+    totalCostUsd: turnCount > 0 && pricedTurnCount === turnCount ? knownCostUsd : null,
+    knownCostUsd,
+    pricedTurnCount,
+    localTurnCount: Number(r.local_turn_count ?? 0),
+    unpricedTurnCount: unpricedByReason.unpriced + unpricedByReason.unmeasured + unpricedByReason.legacy,
+    unpricedByReason,
+    priceCoverage: turnCount > 0 ? pricedTurnCount / turnCount : null,
+    totalWastedUsd: turnCount > 0 && wasteUnknown === 0 ? (knownWastedUsd ?? 0) : null,
+    knownWastedUsd,
+    unpricedWasteTurnCount: Number(r.unpriced_waste_turn_count ?? 0),
     totalWastedTokens: Number(r.total_wasted_tokens ?? 0),
     totalWastedMs: Number(r.total_wasted_ms ?? 0),
     breakCount: Number(r.break_count ?? 0),
-    cacheReadCostUsd: Number(r.cache_read_cost_usd ?? 0),
-    cacheWriteCostUsd: Number(r.cache_write_cost_usd ?? 0),
-    uncachedInputCostUsd: Number(r.uncached_input_cost_usd ?? 0),
+    cacheReadCostUsd: pricedTurnCount > 0 ? nullableNumber(r.cache_read_cost_usd) : null,
+    cacheWriteCostUsd: pricedTurnCount > 0 ? nullableNumber(r.cache_write_cost_usd) : null,
+    uncachedInputCostUsd: pricedTurnCount > 0 ? nullableNumber(r.uncached_input_cost_usd) : null,
   };
 }
 
+const COST_STATUSES: ReadonlySet<string> = new Set(["priced", "local", "unpriced", "unmeasured", "legacy"]);
+
+/** Wasted dollars are known when the diagnosis has a figure and the turn is priced or lost nothing. */
+function wastedUsdKnown(d: CacheDiagnosis, status: CostStatus): boolean {
+  return d.wastedUsd !== null && d.wastedUsd !== undefined && (isCostAvailable(status) || (d.wastedTokens ?? 0) === 0);
+}
+
+/** Null out a dollar loss the turn's cost status cannot back (unknown price, unmeasured, legacy). */
+function normalizeDiagnosis(d: CacheDiagnosis, status: CostStatus): CacheDiagnosis {
+  return wastedUsdKnown(d, status) || d.wastedUsd === null ? d : { ...d, wastedUsd: null };
+}
+
 function hydrateTurnSummary(row: RawTurnSummaryRow): TurnSummary {
+  const costStatus = (row.cost_status && COST_STATUSES.has(row.cost_status) ? row.cost_status : "legacy") as CostStatus;
   return {
     id: Number(row.id),
     sessionId: row.session_id,
@@ -714,8 +799,9 @@ function hydrateTurnSummary(row: RawTurnSummaryRow): TurnSummary {
     healed: row.healed === 1,
     healChanges: JSON.parse(row.heal_changes_json) as string[],
     usage: JSON.parse(row.usage_json) as TokenUsage,
-    costUsd: Number(row.cost_usd),
-    diagnosis: JSON.parse(row.diagnosis_json) as CacheDiagnosis,
+    costUsd: isCostAvailable(costStatus) ? Number(row.cost_usd) : null,
+    costStatus,
+    diagnosis: normalizeDiagnosis(JSON.parse(row.diagnosis_json) as CacheDiagnosis, costStatus),
   };
 }
 

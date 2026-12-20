@@ -79,7 +79,7 @@ export interface CacheDiagnosis {
   wastedMs?: number | null;
   /** True when a local server dropped its whole cache even though most of the prefix was unchanged. */
   fullReprocess?: boolean;
-  /** False when the cloud model is not in the pricing table (costs shown as $0 are unknown, not free). */
+  /** False when the cloud model is not in the pricing table (its costs are null: unknown, not free). */
   pricingKnown?: boolean;
   /**
    * Set when prevSnippet/currSnippet were removed: "privacy" under --no-store-body (excerpts are
@@ -88,6 +88,17 @@ export interface CacheDiagnosis {
    */
   excerptRedacted?: "privacy" | "pruned";
 }
+
+/**
+ * Whether a turn's dollar cost is known.
+ * - priced: verified rate and complete usage counters.
+ * - local: local inference (local-openai, local/ ollama/ vllm/ models), a real $0.
+ * - unpriced: cloud model without a verified rate (cost unknown, not free).
+ * - unmeasured: the provider did not report every counter needed to price the turn.
+ * - legacy: recorded before kvdiff 0.2 priced turns with a dated rate table; cost not reconstructed.
+ * Only priced and local turns carry a cost; the others have costUsd null.
+ */
+export type CostStatus = "priced" | "local" | "unpriced" | "unmeasured" | "legacy";
 
 export interface TurnRecord {
   id: number;
@@ -102,7 +113,10 @@ export interface TurnRecord {
   healed: boolean;
   healChanges: string[];
   usage: TokenUsage;
-  costUsd: number;
+  /** Estimated cost in USD; null when unavailable (see costStatus), never a stand-in 0. */
+  costUsd: number | null;
+  /** Set by the store on every turn it returns; derived from model, provider and usage when recording. */
+  costStatus?: CostStatus;
   diagnosis: CacheDiagnosis;
   rawRequestBody: string;
 }
@@ -127,14 +141,32 @@ export interface SessionSummary {
   weightedCacheHitRate: number | null;
   /** Turns the hit rates are computed from. */
   hitRateTurnCount: number;
-  totalCostUsd: number;
-  totalWastedUsd: number;
+  /** Spend over every turn, only when every turn has a known cost (priceCoverage 1); otherwise null. */
+  totalCostUsd: number | null;
+  /** Spend summed over the turns with a known cost (priced or local); null when there are none. */
+  knownCostUsd: number | null;
+  /** Turns with a known cost, local $0 turns included. */
+  pricedTurnCount: number;
+  /** Turns on local inference (a real $0). */
+  localTurnCount: number;
+  /** Turns whose cost is unknown: unpriced + unmeasured + legacy. */
+  unpricedTurnCount: number;
+  unpricedByReason: { unpriced: number; unmeasured: number; legacy: number };
+  /** pricedTurnCount / turnCount; null for a session with no turns. */
+  priceCoverage: number | null;
+  /** Dollars re-paid on misses, only when every loss has a known price; otherwise null. */
+  totalWastedUsd: number | null;
+  /** Dollars re-paid on misses whose price is known; null when no turn has a known figure. */
+  knownWastedUsd: number | null;
+  /** Turns that lost cached tokens but whose dollar loss is unknown (see totalWastedTokens). */
+  unpricedWasteTurnCount: number;
   totalWastedTokens: number;
   totalWastedMs: number;
   breakCount: number;
-  cacheReadCostUsd?: number;
-  cacheWriteCostUsd?: number;
-  uncachedInputCostUsd?: number;
+  /** Cost components over the turns with a known cost; null when there are none. */
+  cacheReadCostUsd: number | null;
+  cacheWriteCostUsd: number | null;
+  uncachedInputCostUsd: number | null;
 }
 
 export interface ModelRates {

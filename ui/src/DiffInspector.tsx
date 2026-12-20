@@ -70,7 +70,7 @@ export function DiffInspector({ turn }: Props) {
         <div class="figure">
           <dt>Turn cost</dt>
           <dd>
-            ${turn.costUsd.toFixed(4)}
+            ${(turn.costUsd ?? 0).toFixed(4)}
             {d.pricingKnown === false ? " (rate unknown)" : ""}
           </dd>
         </div>

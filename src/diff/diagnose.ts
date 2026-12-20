@@ -2,7 +2,7 @@ import type { CacheBreakKind, CacheDiagnosis, ProviderKind, TokenUsage, TurnReco
 import { findByteLcp } from "./lcp.js";
 import { byteOffsetToJsonPath } from "./jsonpath.js";
 import { findSectionBreak, type BreakSection } from "./sections.js";
-import { estimateCost } from "../pricing.js";
+import { costStatusFor, estimateCost, isCostAvailable } from "../pricing.js";
 import { cacheMeasured, COUNTER_LABEL, missingCounters } from "../usage.js";
 
 const MINUTE_MS = 60_000;
@@ -223,7 +223,9 @@ export function diagnoseCacheBreak(params: {
     provider,
     ttl1h: provider === "anthropic" && ttl === 60 * MINUTE_MS,
   });
-  const { cacheHitRate, wastedUsd, pricingKnown } = costEst;
+  const { cacheHitRate, pricingKnown } = costEst;
+  // A loss in tokens is a fact; its dollar figure exists only when the turn can be priced.
+  const wastedUsd = isCostAvailable(costStatusFor(currModel, provider, currUsage)) ? costEst.wastedUsd : null;
 
   if (!cacheMeasured(currUsage)) {
     return {
@@ -427,7 +429,7 @@ export function diagnoseCacheBreak(params: {
     ...base,
     kind,
     summary,
-    wastedUsd: kind === "PREFIX_TOO_SHORT" ? 0 : wastedUsd,
+    wastedUsd: kind === "PREFIX_TOO_SHORT" || wastedTokens === 0 ? 0 : wastedUsd,
     wastedTokens: kind === "PREFIX_TOO_SHORT" ? 0 : wastedTokens,
     wastedMs: kind === "PREFIX_TOO_SHORT" ? null : wastedMs,
     ...(fullReprocess ? { fullReprocess: true } : {}),
