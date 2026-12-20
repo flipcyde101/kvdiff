@@ -142,8 +142,9 @@ export function createOpenAiUsageAccumulator(): UsageAccumulator {
       // Every choice seen has finished, and as many choices as the request asked for were seen (M3).
       const choicesDone =
         choicesSeen.size >= expectedChoices && [...choicesSeen].every((i) => choicesFinished.has(i));
-      // [DONE] ends the stream, but not a generation that never produced every requested choice.
-      const doneWithChoices = done && (expectedChoices === 1 || choicesSeen.size >= expectedChoices);
+      // [DONE] ends the stream, but not a generation that never produced every requested choice:
+      // a default single-choice request needs choice evidence too (a usage-only chunk is none, M3).
+      const doneWithChoices = done && choicesSeen.size >= expectedChoices;
       return { terminal: (terminal || choicesDone || doneWithChoices) && providerError === null, providerError };
     },
     finish(): TokenUsage {
