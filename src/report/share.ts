@@ -8,7 +8,7 @@
  * not redacted everywhere (artifact, CLI line, receipt). Renderers read the model only.
  */
 import { lookupModelPricingInfo, PRICING_AS_OF } from "../pricing.js";
-import type { CacheDiagnosis, LocationUnavailableReason, SessionSummary, TurnSummary } from "../types.js";
+import type { CacheDiagnosis, CostUncertaintyReason, LocationUnavailableReason, SessionSummary, TurnSummary } from "../types.js";
 import {
   BASELINE_INFERRED_LABEL,
   costUncertainNote,
@@ -270,6 +270,8 @@ export interface ShareKindRow {
   /** "45,200 tok", "41,200 tok + 1 unknown", or "unknown". */
   tokensText: string;
   lostText: string;
+  /** A04: the pricing qualifications of the kind's breaks ("approximate: ..."), as on each break. */
+  qualifiers: string[];
 }
 
 export interface ShareTurnBar {
@@ -283,6 +285,8 @@ export interface ShareTurnBar {
    */
   state: "hit" | "break" | "compaction" | "warmup" | "nocompare" | "partial" | "unmeasured";
   label: string;
+  /** A04: an incomplete generation, whatever the state (a warm-up or unmeasured turn can be one). */
+  incomplete: boolean;
 }
 
 export interface ShareModel {
@@ -463,11 +467,15 @@ export function buildShareModel(
     .filter(isIncomplete)
     .map((t) => ({ turn: t.turnIndex, status: generationStatusText(t.generationStatus) ?? "incomplete" }));
 
-  const kinds = new Map<string, { kind: string; label: string; count: number; tokens: number; unknownTokens: number; known: number | null; unpriced: number }>();
+  const kinds = new Map<
+    string,
+    { kind: string; label: string; count: number; tokens: number; unknownTokens: number; known: number | null; unpriced: number; reasons: CostUncertaintyReason[] }
+  >();
   for (const t of countedBreaks) {
     const k = safeKindName(t.diagnosis.kind as string);
-    const row = kinds.get(k) ?? { kind: k, label: KIND_LABEL[k] ?? k, count: 0, tokens: 0, unknownTokens: 0, known: null, unpriced: 0 };
+    const row = kinds.get(k) ?? { kind: k, label: KIND_LABEL[k] ?? k, count: 0, tokens: 0, unknownTokens: 0, known: null, unpriced: 0, reasons: [] };
     row.count += 1;
+    row.reasons.push(...(t.costUncertainReasons ?? []));
     if (typeof t.diagnosis.wastedTokens === "number") row.tokens += t.diagnosis.wastedTokens;
     else row.unknownTokens += 1;
     if (t.diagnosis.wastedUsd === null) row.unpriced += 1;
@@ -545,28 +553,35 @@ export function buildShareModel(
     lostIsMoney: lost.money,
     kinds: [...kinds.values()]
       .sort((a, b) => b.count - a.count || b.tokens - a.tokens)
-      .map(({ known, unpriced, tokens, unknownTokens, ...row }) => ({
-        ...row,
-        tokensText:
-          unknownTokens === row.count ? "unknown" : `${fmtInt(tokens)} tok${unknownTokens > 0 ? ` + ${unknownTokens} unknown` : ""}`,
-        lostText:
-          known === null ? "price unknown" : `${formatUsd(known)}${unpriced > 0 ? ` known + ${unpriced} unpriced` : ""}`,
-      })),
+      .map(({ known, unpriced, tokens, unknownTokens, reasons, ...row }) => {
+        const assumed = costUncertainNote(reasons);
+        return {
+          ...row,
+          tokensText:
+            unknownTokens === row.count ? "unknown" : `${fmtInt(tokens)} tok${unknownTokens > 0 ? ` + ${unknownTokens} unknown` : ""}`,
+          lostText:
+            known === null
+              ? "price unknown"
+              : `${approx(formatUsd(known), assumed !== null)}${unpriced > 0 ? ` known + ${unpriced} unpriced` : ""}`,
+          qualifiers: assumed ? [assumed] : [],
+        };
+      }),
     breaks,
     bars: turns.map((t): ShareTurnBar => {
       const d = t.diagnosis;
       const k = d.kind as string;
       const label = turnLabel(d);
+      const incomplete = isIncomplete(t);
       if (k === "FIRST_TURN") {
         // No proven parent: nothing was compared, so it is not a warm-up either.
-        return { turn: t.turnIndex, hitRate: null, state: d.baselineUnreliable ? "nocompare" : "warmup", label };
+        return { turn: t.turnIndex, hitRate: null, state: d.baselineUnreliable ? "nocompare" : "warmup", label, incomplete };
       }
       if (k === "USAGE_UNAVAILABLE" || d.cacheHitRate === null) {
-        return { turn: t.turnIndex, hitRate: null, state: "unmeasured", label };
+        return { turn: t.turnIndex, hitRate: null, state: "unmeasured", label, incomplete };
       }
-      if (isIncomplete(t)) return { turn: t.turnIndex, hitRate: d.cacheHitRate, state: "partial", label };
-      if (k === "COMPACTED") return { turn: t.turnIndex, hitRate: d.cacheHitRate, state: "compaction", label };
-      return { turn: t.turnIndex, hitRate: d.cacheHitRate, state: isBreakKind(k) ? "break" : "hit", label };
+      if (incomplete) return { turn: t.turnIndex, hitRate: d.cacheHitRate, state: "partial", label, incomplete };
+      if (k === "COMPACTED") return { turn: t.turnIndex, hitRate: d.cacheHitRate, state: "compaction", label, incomplete };
+      return { turn: t.turnIndex, hitRate: d.cacheHitRate, state: isBreakKind(k) ? "break" : "hit", label, incomplete };
     }),
     healNotes: turns
       .filter((t) => t.healChanges.length > 0)
@@ -664,7 +679,11 @@ export function renderMarkdown(m: ShareModel): string {
 
   if (m.kinds.length > 0) {
     lines.push("");
-    lines.push(`**Breaks by kind:** ${m.kinds.map((k) => `${mdText(k.label)} ×${k.count} (${mdText(k.lostText)}, ${mdText(k.tokensText)})`).join(" · ")}`);
+    lines.push(
+      `**Breaks by kind:** ${m.kinds
+        .map((k) => `${mdText(k.label)} ×${k.count} (${[k.lostText, k.tokensText, ...k.qualifiers].map(mdText).join(", ")})`)
+        .join(" · ")}`
+    );
   }
 
   if (m.breaks.length > 0) {

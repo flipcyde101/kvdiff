@@ -107,6 +107,32 @@ describe("B04: an unfinished generation is not called a cut-off stream", () => {
   });
 });
 
+describe("A04: kind subtotals keep pricing qualifications; every chart state keeps incompleteness", () => {
+  it("an approximate break makes its kind subtotal approximate", () => {
+    const m = build(session(), [
+      turn(1, { kind: "FIRST_TURN", cacheHitRate: 0 }),
+      turn(2, { kind: "TOOL_REORDER", wastedUsd: 0.04, wastedTokens: 4_000 }, { costUncertainReasons: ["CACHE_WRITE_SPLIT_INFERRED"] }),
+    ]);
+    const k = m.kinds.find((x) => x.kind === "TOOL_REORDER")!;
+    expect(k.lostText).toBe("~$0.0400");
+    expect(k.qualifiers).toContain("approximate: cache-write 5m/1h split inferred");
+    for (const text of [renderMarkdown(m), renderHtml(m)]) expect(text).not.toMatch(/\| \$0\.0400 \|/);
+  });
+
+  it("an incomplete first turn or unmeasured turn is still marked incomplete in the chart", () => {
+    const m = build(session(), [
+      turn(1, { kind: "FIRST_TURN", cacheHitRate: 0 }, { generationStatus: "unterminated" }),
+      turn(2, { kind: "USAGE_UNAVAILABLE", cacheHitRate: null }, { generationStatus: "provider_error" }),
+      turn(3, { kind: "NONE", cacheHitRate: 0.9 }),
+    ]);
+    expect(m.bars.map((b) => [b.turn, b.state, b.incomplete])).toEqual([
+      [1, "warmup", true],
+      [2, "unmeasured", true],
+      [3, "hit", false],
+    ]);
+  });
+});
+
 describe("H8: heal-skip prefix is shared by the healer and the presenters", () => {
   it("uses one prefix", async () => {
     const { HEAL_SKIPPED_PREFIX } = await import("../src/heal/canonicalize.js");

@@ -143,7 +143,9 @@ function barTitle(b: ShareTurnBar): string {
         : b.state === "partial"
           ? `~${Math.round(b.hitRate * 100)}% hit · incomplete generation, partial counters`
           : `${Math.round(b.hitRate * 100)}% hit`;
-  return `Turn ${b.turn} · ${b.label} · ${rate}`;
+  // A04: a warm-up or unmeasured turn can also be an incomplete generation; say so on every state.
+  const incomplete = b.incomplete && b.state !== "partial" ? " · incomplete generation" : "";
+  return `Turn ${b.turn} · ${b.label} · ${rate}${incomplete}`;
 }
 
 const LEGEND: Array<[ShareTurnBar["state"], string, string]> = [
@@ -231,7 +233,7 @@ export function renderHtml(m: ShareModel): string {
   const kinds =
     m.kinds.length > 0
       ? `<div class="kinds">${m.kinds
-          .map((k) => `<div><b>${e(k.label)}</b> ×${k.count} · ${e(k.lostText)} · ${e(k.tokensText)}</div>`)
+          .map((k) => `<div><b>${e(k.label)}</b> ×${k.count} · ${[k.lostText, k.tokensText, ...k.qualifiers].map(e).join(" · ")}</div>`)
           .join("")}</div>`
       : "";
   const heal =
