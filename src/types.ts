@@ -273,7 +273,7 @@ export interface SessionSummary {
   unpricedByReason: { unpriced: number; unmeasured: number; legacy: number };
   /** pricedTurnCount / turnCount; null for a session with no turns. */
   priceCoverage: number | null;
-  /** Dollars re-paid on misses, only when every loss has a known price; otherwise null. */
+  /** Dollars re-paid on misses (compaction re-cache excluded), only when every loss has a known price; otherwise null. */
   totalWastedUsd: number | null;
   /** Dollars re-paid on misses whose price is known; null when no turn has a known figure. */
   knownWastedUsd: number | null;
@@ -285,6 +285,13 @@ export interface SessionSummary {
   breakCount: number;
   /** Turns diagnosed COMPACTED: the agent compacted its context, an expected one-time re-cache each. */
   compactionCount: number;
+  /**
+   * Dollars the compactions' one-time re-cache cost over cache reads; kept out of the loss to misses
+   * (knownWastedUsd / totalWastedUsd). Null when a compaction's price is unknown; 0 with none.
+   */
+  compactionRecacheUsd: number | null;
+  /** Prompt tokens cached again after compactions; kept out of totalWastedTokens. */
+  compactionRecacheTokens: number;
   /** Cost components over the turns with a known cost; null when there are none. */
   cacheReadCostUsd: number | null;
   cacheWriteCostUsd: number | null;

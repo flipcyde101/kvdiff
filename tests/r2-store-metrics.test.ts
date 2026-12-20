@@ -154,3 +154,43 @@ describe("H3: an entirely unmeasured session never prints a $0.00 loss", () => {
     expect(formatTurnLine(t)).toContain("wasted price unknown");
   });
 });
+
+describe("Compaction re-cache is reported apart from the loss to misses", () => {
+  it("keeps COMPACTED out of wasted dollars and tokens and exposes it separately (SQL and incremental)", () => {
+    const store = memStore();
+    store.createSession({ id: "c", label: "c", healed: false });
+    store.getLiveSessionSummary("c");
+    store.recordTurn(turn("c", 1));
+    store.recordTurn(turn("c", 2, { kind: "TOOL_REORDER", wastedUsd: 0.3767, wastedTokens: 50_000 }));
+    store.recordTurn(
+      turn("c", 3, {
+        kind: "COMPACTED",
+        wastedUsd: 0.0164,
+        wastedTokens: 6_500,
+        diagnosis: {
+          compaction: { messagesBefore: 20, messagesAfter: 2, keptMessages: 0, replacedMessages: 20, keptPrefixTokens: 1_000, rewrittenTokens: 6_500, recacheUsd: 0.0164, expected: true },
+        },
+      })
+    );
+    for (const s of [store.getSessionSummary("c")!, store.getLiveSessionSummary("c")!, store.listSessions()[0]]) {
+      expect(s.knownWastedUsd).toBeCloseTo(0.3767, 10);
+      expect(s.totalWastedUsd).toBeCloseTo(0.3767, 10);
+      expect(s.totalWastedTokens).toBe(50_000);
+      expect(s.compactionCount).toBe(1);
+      expect(s.compactionRecacheUsd).toBeCloseTo(0.0164, 10);
+      expect(s.compactionRecacheTokens).toBe(6_500);
+    }
+    expect(formatExitSummary(store.getSessionTurnSummaries("c"), "ui")).toContain("Wasted: $0.38");
+  });
+
+  it("an unpriced compaction has an unknown re-cache price but leaves the loss total known", () => {
+    const store = memStore();
+    store.recordTurn(turn("cu", 1, { model: "mystery-model" }));
+    store.recordTurn(turn("cu", 2, { model: "mystery-model", kind: "COMPACTED", wastedUsd: null, wastedTokens: 6_500 }));
+    const s = store.getSessionSummary("cu")!;
+    expect(s.compactionRecacheUsd).toBeNull();
+    expect(s.compactionRecacheTokens).toBe(6_500);
+    expect(s.totalWastedUsd).toBe(0);
+    expect(s.unpricedWasteTurnCount).toBe(0);
+  });
+});

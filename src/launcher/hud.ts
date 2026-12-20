@@ -98,16 +98,21 @@ export function formatExitSummary(turns: TurnSummary[], uiUrl: string): string {
       : `$${knownCost.toFixed(4)}${unpricedTurns > 0 ? ` known + ${unpricedTurns} unpriced ${unpricedTurns === 1 ? "turn" : "turns"}` : ""}`;
   // A dollar loss is known only where the store kept a figure; an unmeasured or unpriced turn is
   // never a stand-in $0.
-  const wasteKnownTurns = turns.filter((t) => t.diagnosis.wastedUsd !== null);
-  const wasteUnknownTurns = turns.length - wasteKnownTurns.length;
+  // A compaction's expected re-cache is reported on its own line, not as a loss.
+  const lossTurns = turns.filter((t) => t.diagnosis.kind !== "COMPACTED");
+  const wasteKnownTurns = lossTurns.filter((t) => t.diagnosis.wastedUsd !== null);
+  const wasteUnknownTurns = lossTurns.length - wasteKnownTurns.length;
   const knownWasted = wasteKnownTurns.reduce((acc, t) => acc + (t.diagnosis.wastedUsd ?? 0), 0);
-  const unpricedMisses = measured.filter((t) => t.diagnosis.wastedUsd === null && (t.diagnosis.wastedTokens ?? 0) > 0).length;
+  const unpricedMisses = measured.filter(
+    (t) => t.diagnosis.kind !== "COMPACTED" && t.diagnosis.wastedUsd === null && (t.diagnosis.wastedTokens ?? 0) > 0
+  ).length;
   const wastedText =
     wasteKnownTurns.length === 0
       ? `unknown (${wasteUnknownTurns} ${wasteUnknownTurns === 1 ? "turn" : "turns"} unmeasured or unpriced)`
       : `$${knownWasted.toFixed(2)}${unpricedMisses > 0 ? ` known + ${unpricedMisses} unpriced ${unpricedMisses === 1 ? "miss" : "misses"}` : ""}`;
-  const totalRereadTokens = measured.reduce((acc, t) => acc + (t.diagnosis.wastedTokens ?? 0), 0);
-  const totalRereadMs = measured.reduce((acc, t) => acc + (t.diagnosis.wastedMs ?? 0), 0);
+  const lossMeasured = measured.filter((t) => t.diagnosis.kind !== "COMPACTED");
+  const totalRereadTokens = lossMeasured.reduce((acc, t) => acc + (t.diagnosis.wastedTokens ?? 0), 0);
+  const totalRereadMs = lossMeasured.reduce((acc, t) => acc + (t.diagnosis.wastedMs ?? 0), 0);
   const breaks = measured.filter((t) => isBreak(t.diagnosis));
   const worst = [...breaks].sort(
     (a, b) =>

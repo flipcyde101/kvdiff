@@ -101,6 +101,13 @@ const ZERO_LOSS = `(json_type(t.diagnosis_json, '$.wastedTokens') IN ('integer',
  */
 const WASTE_KNOWN = `(json_extract(t.diagnosis_json, '$.wastedUsd') IS NOT NULL AND (${COST_KNOWN} OR ${ZERO_LOSS}))`;
 
+/**
+ * A loss to a miss: every turn but a context compaction, whose one-time re-cache is expected and
+ * reported apart (compaction_recache_*), never as wasted spend. Must match foldTurn().
+ */
+const LOSS_TURN = "t.break_kind != 'COMPACTED'";
+const COMPACTION_TURN = `(t.break_kind = 'COMPACTED' AND ${GENERATION_COMPLETE})`;
+
 /** Per-session aggregates over the joined `turns t`, shared by getSessionSummary and listSessions. */
 const TURN_AGGREGATE_COLUMNS = `
           COUNT(t.id) AS turn_count,
@@ -118,11 +125,14 @@ const TURN_AGGREGATE_COLUMNS = `
           SUM(CASE WHEN ${COST_KNOWN} THEN t.cache_read_cost_usd END) AS cache_read_cost_usd,
           SUM(CASE WHEN ${COST_KNOWN} THEN t.cache_write_cost_usd END) AS cache_write_cost_usd,
           SUM(CASE WHEN ${COST_KNOWN} THEN t.uncached_input_cost_usd END) AS uncached_input_cost_usd,
-          SUM(CASE WHEN ${WASTE_KNOWN} THEN t.wasted_usd END) AS known_wasted_usd,
-          SUM(CASE WHEN t.id IS NOT NULL AND NOT ${WASTE_KNOWN} THEN 1 ELSE 0 END) AS waste_unknown_turn_count,
-          SUM(CASE WHEN t.id IS NOT NULL AND NOT ${WASTE_KNOWN} AND ${WASTED_TOKENS} > 0 AND ${GENERATION_COMPLETE} THEN 1 ELSE 0 END) AS unpriced_waste_turn_count,
-          SUM(CASE WHEN ${GENERATION_COMPLETE} THEN ${WASTED_TOKENS} ELSE 0 END) AS total_wasted_tokens,
-          SUM(CASE WHEN ${GENERATION_COMPLETE} THEN COALESCE(json_extract(t.diagnosis_json, '$.wastedMs'), 0) ELSE 0 END) AS total_wasted_ms`;
+          SUM(CASE WHEN ${LOSS_TURN} AND ${WASTE_KNOWN} THEN t.wasted_usd END) AS known_wasted_usd,
+          SUM(CASE WHEN t.id IS NOT NULL AND ${LOSS_TURN} AND NOT ${WASTE_KNOWN} THEN 1 ELSE 0 END) AS waste_unknown_turn_count,
+          SUM(CASE WHEN t.id IS NOT NULL AND ${LOSS_TURN} AND NOT ${WASTE_KNOWN} AND ${WASTED_TOKENS} > 0 AND ${GENERATION_COMPLETE} THEN 1 ELSE 0 END) AS unpriced_waste_turn_count,
+          SUM(CASE WHEN ${LOSS_TURN} AND ${GENERATION_COMPLETE} THEN ${WASTED_TOKENS} ELSE 0 END) AS total_wasted_tokens,
+          SUM(CASE WHEN ${LOSS_TURN} AND ${GENERATION_COMPLETE} THEN COALESCE(json_extract(t.diagnosis_json, '$.wastedMs'), 0) ELSE 0 END) AS total_wasted_ms,
+          SUM(CASE WHEN ${COMPACTION_TURN} AND ${WASTE_KNOWN} THEN t.wasted_usd END) AS compaction_recache_usd,
+          SUM(CASE WHEN ${COMPACTION_TURN} AND NOT ${WASTE_KNOWN} THEN 1 ELSE 0 END) AS compaction_recache_unknown_count,
+          SUM(CASE WHEN ${COMPACTION_TURN} THEN ${WASTED_TOKENS} ELSE 0 END) AS compaction_recache_tokens`;
 
 interface RawSessionAggRow {
   id: string;
@@ -148,6 +158,9 @@ interface RawSessionAggRow {
   total_wasted_ms: number | null;
   break_count: number | null;
   compaction_count: number | null;
+  compaction_recache_usd: number | null;
+  compaction_recache_unknown_count: number | null;
+  compaction_recache_tokens: number | null;
   cache_read_cost_usd: number | null;
   cache_write_cost_usd: number | null;
   uncached_input_cost_usd: number | null;
@@ -230,18 +243,27 @@ function foldTurn(agg: LiveAggregate, t: FoldedTurn): void {
   if (t.costStatus === "unpriced") r.unpriced_rate_turn_count = Number(r.unpriced_rate_turn_count ?? 0) + 1;
   if (t.costStatus === "unmeasured") r.unmeasured_turn_count = Number(r.unmeasured_turn_count ?? 0) + 1;
   if (t.costStatus === "legacy") r.legacy_turn_count = Number(r.legacy_turn_count ?? 0) + 1;
-  if (wasteKnown) {
-    r.known_wasted_usd = addNullable(r.known_wasted_usd, t.wastedUsd ?? 0);
+  if (t.kind === "COMPACTED") {
+    // An expected one-time re-cache, reported apart from the loss to misses.
+    if (t.complete) {
+      r.compaction_count = Number(r.compaction_count ?? 0) + 1;
+      r.compaction_recache_tokens = Number(r.compaction_recache_tokens ?? 0) + wastedTokens;
+      if (wasteKnown) r.compaction_recache_usd = addNullable(r.compaction_recache_usd, t.wastedUsd ?? 0);
+      else r.compaction_recache_unknown_count = Number(r.compaction_recache_unknown_count ?? 0) + 1;
+    }
   } else {
-    r.waste_unknown_turn_count = Number(r.waste_unknown_turn_count ?? 0) + 1;
-    if (wastedTokens > 0 && t.complete) r.unpriced_waste_turn_count = Number(r.unpriced_waste_turn_count ?? 0) + 1;
-  }
-  if (t.complete) {
-    r.total_wasted_tokens = Number(r.total_wasted_tokens ?? 0) + wastedTokens;
-    r.total_wasted_ms = Number(r.total_wasted_ms ?? 0) + t.wastedMs;
+    if (wasteKnown) {
+      r.known_wasted_usd = addNullable(r.known_wasted_usd, t.wastedUsd ?? 0);
+    } else {
+      r.waste_unknown_turn_count = Number(r.waste_unknown_turn_count ?? 0) + 1;
+      if (wastedTokens > 0 && t.complete) r.unpriced_waste_turn_count = Number(r.unpriced_waste_turn_count ?? 0) + 1;
+    }
+    if (t.complete) {
+      r.total_wasted_tokens = Number(r.total_wasted_tokens ?? 0) + wastedTokens;
+      r.total_wasted_ms = Number(r.total_wasted_ms ?? 0) + t.wastedMs;
+    }
   }
   if (breakTurn) r.break_count = Number(r.break_count ?? 0) + 1;
-  if (t.kind === "COMPACTED" && t.complete) r.compaction_count = Number(r.compaction_count ?? 0) + 1;
 }
 
 export class KvStore {
@@ -559,6 +581,8 @@ export class KvStore {
       totalWastedMs: 0,
       breakCount: 0,
       compactionCount: 0,
+      compactionRecacheUsd: 0,
+      compactionRecacheTokens: 0,
       cacheReadCostUsd: null,
       cacheWriteCostUsd: null,
       uncachedInputCostUsd: null,
@@ -1154,6 +1178,9 @@ function hydrateSessionSummary(r: RawSessionAggRow): SessionSummary {
     totalWastedMs: Number(r.total_wasted_ms ?? 0),
     breakCount: Number(r.break_count ?? 0),
     compactionCount: Number(r.compaction_count ?? 0),
+    compactionRecacheUsd:
+      Number(r.compaction_recache_unknown_count ?? 0) > 0 ? null : Number(r.compaction_recache_usd ?? 0),
+    compactionRecacheTokens: Number(r.compaction_recache_tokens ?? 0),
     cacheReadCostUsd: pricedTurnCount > 0 ? nullableNumber(r.cache_read_cost_usd) : null,
     cacheWriteCostUsd: pricedTurnCount > 0 ? nullableNumber(r.cache_write_cost_usd) : null,
     uncachedInputCostUsd: pricedTurnCount > 0 ? nullableNumber(r.uncached_input_cost_usd) : null,

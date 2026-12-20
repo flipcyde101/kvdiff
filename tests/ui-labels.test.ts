@@ -72,6 +72,8 @@ function session(over: Partial<SessionSummary>): SessionSummary {
     totalWastedMs: 0,
     breakCount: 0,
     compactionCount: 0,
+    compactionRecacheUsd: 0,
+    compactionRecacheTokens: 0,
     cacheReadCostUsd: null,
     cacheWriteCostUsd: null,
     uncachedInputCostUsd: null,
