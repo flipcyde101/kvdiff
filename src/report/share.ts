@@ -6,7 +6,7 @@
  * added only with --include-excerpts. Renderers read the model only, so nothing else can leak.
  */
 import { PRICING_AS_OF } from "../pricing.js";
-import type { SessionSummary, TurnSummary } from "../types.js";
+import type { CacheDiagnosis, LocationUnavailableReason, SessionSummary, TurnSummary } from "../types.js";
 
 export const SHARE_EXPORT_SCHEMA_VERSION = 1 as const;
 export const BACKLINK_URL = "https://github.com/flipcyde101/kvdiff";
@@ -49,6 +49,21 @@ const KIND_LABEL: Record<string, string> = {
   UNKNOWN: "Unexplained miss",
   COMPACTED: "Context compacted",
 };
+
+/** FIRST_TURN with look-alike earlier requests but no proven parent (mirrors the UI label). */
+const BASELINE_UNRELIABLE_LABEL = "No reliable comparison turn";
+
+function turnLabel(d: CacheDiagnosis): string {
+  if (d.kind === "FIRST_TURN" && d.baselineUnreliable) return BASELINE_UNRELIABLE_LABEL;
+  return KIND_LABEL[d.kind as string] ?? (d.kind as string);
+}
+
+/** Why a break has no byte offset or JSON path. */
+function locationNoteFor(reason: LocationUnavailableReason): string {
+  return reason === "server_side_history"
+    ? "server-side history (Responses API): not byte-comparable"
+    : `location unavailable (${reason})`;
+}
 
 function isBreakKind(kind: string): boolean {
   // COMPACTED is an expected one-time re-cache, counted apart from breaks (as in the session summary).
@@ -236,6 +251,13 @@ export interface ShareModel {
   hitRateNote: string;
   breakCount: number;
   compactionCount: number;
+  /**
+   * The compactions' one-time re-cache, kept out of `lost`: dollars, tokens for a $0 re-cache,
+   * "unknown" when a compaction's price is unknown, null without compactions.
+   */
+  compactionRecache: string | null;
+  /** FIRST_TURN turns with no proven parent: nothing was compared, so no location exists. */
+  unreliableBaselineTurns: number[];
   spend: { value: string; note: string | null };
   lost: { value: string; note: string | null };
   lostIsMoney: boolean;
@@ -287,6 +309,14 @@ function lostText(s: SessionSummary): { value: string; note: string | null; mone
     };
   }
   return { value: "$0", note: null, money: false };
+}
+
+function recacheText(s: SessionSummary): string | null {
+  if ((s.compactionCount ?? 0) <= 0) return null;
+  const usd = s.compactionRecacheUsd;
+  if (usd === null || usd === undefined) return "unknown";
+  const tokens = s.compactionRecacheTokens ?? 0;
+  return usd > 0 || tokens <= 0 ? formatUsd(usd) : `${fmtInt(tokens)} tok`;
 }
 
 function breakCost(t: TurnSummary): { text: string; unknown: boolean } {
@@ -352,6 +382,10 @@ export function buildShareModel(
         : `token-weighted over ${plural(s.hitRateTurnCount, "turn")} after warm-up`,
     breakCount: s.breakCount,
     compactionCount: s.compactionCount ?? 0,
+    compactionRecache: recacheText(s),
+    unreliableBaselineTurns: turns
+      .filter((t) => t.diagnosis.kind === "FIRST_TURN" && t.diagnosis.baselineUnreliable)
+      .map((t) => t.turnIndex),
     spend: spendText(s),
     lost: { value: lost.value, note: lost.note },
     lostIsMoney: lost.money,
@@ -367,11 +401,13 @@ export function buildShareModel(
       const kind = d.kind as string;
       const knownKind = kind in KIND_LABEL;
       const cost = breakCost(t);
+      // Nothing was compared byte by byte: a share never shows an offset, path or excerpt then.
+      const noLocation = Boolean(d.locationUnavailable || d.baselineUnreliable);
       let excerpt: ShareExcerpt | null = null;
       let excerptNote: string | null = null;
       if (opts.includeExcerpts) {
         if (d.excerptRedacted === "pruned") excerptNote = "excerpt pruned";
-        else if (d.locationUnavailable || (!d.prevSnippet && !d.currSnippet)) excerptNote = "no excerpt";
+        else if (noLocation || (!d.prevSnippet && !d.currSnippet)) excerptNote = "no excerpt";
         else excerpt = { prev: clip(d.prevSnippet), curr: clip(d.currSnippet) };
       }
       return {
@@ -380,9 +416,13 @@ export function buildShareModel(
         label: KIND_LABEL[kind] ?? kind,
         knownKind,
         note: knownKind ? null : scrubSummary(d.summary ?? ""),
-        byteOffset: d.locationUnavailable ? null : d.byteOffset,
-        jsonPath: d.locationUnavailable ? null : redactJsonPath(d.jsonPath),
-        locationNote: d.locationUnavailable ? `location unavailable (${d.locationUnavailable})` : null,
+        byteOffset: noLocation ? null : d.byteOffset,
+        jsonPath: noLocation ? null : redactJsonPath(d.jsonPath),
+        locationNote: d.locationUnavailable
+          ? locationNoteFor(d.locationUnavailable)
+          : d.baselineUnreliable
+            ? BASELINE_UNRELIABLE_LABEL.toLowerCase()
+            : null,
         tokens: d.wastedTokens ?? 0,
         costText: cost.text,
         costUnknown: cost.unknown,
@@ -392,7 +432,7 @@ export function buildShareModel(
     }),
     bars: turns.map((t): ShareTurnBar => {
       const k = t.diagnosis.kind as string;
-      const label = KIND_LABEL[k] ?? k;
+      const label = turnLabel(t.diagnosis);
       if (k === "FIRST_TURN") return { turn: t.turnIndex, hitRate: null, state: "warmup", label };
       if (k === "USAGE_UNAVAILABLE" || t.diagnosis.cacheHitRate === null) {
         return { turn: t.turnIndex, hitRate: null, state: "unmeasured", label };
@@ -462,6 +502,13 @@ export function renderMarkdown(m: ShareModel): string {
   if (m.compactionCount > 0) lines.push(`| Context compactions | ${m.compactionCount} (expected, not counted as breaks) |`);
   lines.push(`| Spend | ${mdText(m.spend.value)}${m.spend.note ? ` ${mdText(m.spend.note)}` : ""} |`);
   lines.push(`| Lost to misses | **${mdText(m.lost.value)}**${m.lost.note ? ` ${mdText(m.lost.note)}` : ""} |`);
+  if (m.compactionRecache !== null) {
+    lines.push(`| Compaction re-cache | ${mdText(m.compactionRecache)} (expected, not counted in Lost to misses) |`);
+  }
+  if (m.unreliableBaselineTurns.length > 0) {
+    const list = m.unreliableBaselineTurns;
+    lines.push(`| ${BASELINE_UNRELIABLE_LABEL} | ${list.length === 1 ? "turn" : "turns"} ${list.join(", ")} (not compared: no proven parent) |`);
+  }
 
   if (m.kinds.length > 0) {
     lines.push("");

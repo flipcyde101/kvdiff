@@ -52,6 +52,8 @@ header .meta { margin-left: auto; text-align: right; }
 .stat:first-child { padding-left: 0; }
 .stat-value { display: block; margin-top: 8px; font-weight: 470; font-size: clamp(28px, 4vw, 46px); line-height: 1; letter-spacing: -0.06em; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .stat-note { display: block; margin-top: 6px; font-size: 13px; color: var(--soft); overflow-wrap: anywhere; }
+.stat-note.expected { padding-left: 8px; border-left: 2px dashed var(--line-strong); font: 500 12px/1.4 var(--mono); color: var(--muted); }
+section > p.note { margin-top: 10px; font-size: 13px; color: var(--soft); }
 .stat.hot .stat-value { color: var(--hot); }
 .stat.hot { border-bottom-color: var(--hot); box-shadow: inset 0 -1px var(--hot); }
 section { margin-top: 30px; }
@@ -117,10 +119,10 @@ ul.heal li { padding: 6px 0; color: var(--soft); border-bottom: 1px solid var(--
 }
 `;
 
-function stat(label: string, value: string, note: string | null, hot: boolean): string {
+function stat(label: string, value: string, note: string | null, hot: boolean, extra: string | null = null): string {
   return `<div class="stat${hot ? " hot" : ""}"><span class="label">${e(label)}</span><span class="stat-value">${e(value)}</span>${
     note ? `<span class="stat-note">${e(note)}</span>` : ""
-  }</div>`;
+  }${extra ? `<span class="stat-note expected">${e(extra)}</span>` : ""}</div>`;
 }
 
 function barTitle(b: ShareTurnBar): string {
@@ -230,9 +232,13 @@ export function renderHtml(m: ShareModel): string {
 ${stat("Cache hit rate", m.hitRate, m.hitRateNote, false)}
 ${stat("Cache breaks", String(m.breakCount), (m.breakCount === 1 ? "1 turn re-read its prefix" : `${m.breakCount} turns re-read their prefix`) + (m.compactionCount > 0 ? ` · ${m.compactionCount} context ${m.compactionCount === 1 ? "compaction" : "compactions"}, expected` : ""), m.breakCount > 0)}
 ${stat("Spend", m.spend.value, m.spend.note, false)}
-${stat("Lost to misses", m.lost.value, m.lost.note, m.lostIsMoney)}
+${stat("Lost to misses", m.lost.value, m.lost.note, m.lostIsMoney, m.compactionRecache === null ? null : `+ ${m.compactionRecache} compaction re-cache (expected)`)}
 </div>
-<section><h2>Turns</h2>${turnStrip(m)}</section>
+<section><h2>Turns</h2>${turnStrip(m)}${
+  m.unreliableBaselineTurns.length > 0
+    ? `<p class="note">No reliable comparison turn: ${m.unreliableBaselineTurns.length === 1 ? "turn" : "turns"} ${e(m.unreliableBaselineTurns.join(", "))} (not compared: no proven parent).</p>`
+    : ""
+}</section>
 <section><h2>Cache breaks</h2>${kinds}${breaksTable(m)}</section>
 ${heal}
 <footer class="foot">
