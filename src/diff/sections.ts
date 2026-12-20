@@ -466,8 +466,9 @@ export function findSectionBreak(
     if (Array.isArray(pv) && Array.isArray(cv)) {
       for (let i = sec.startIndex; i < pv.length; i++) {
         if (i >= cv.length) {
-          // Conversation was truncated or compacted.
-          return report("history", [...sec.path, i], sec.path.length);
+          // Conversation was truncated or compacted. Every item the request kept is in `stable`
+          // already, so the offset of the array's closing bracket is not added on top (N28).
+          return { ...report("history", [...sec.path, i], sec.path.length), stablePrefixBytes: stable };
         }
         const d = firstStructuralDiff(pv[i], cv[i], ignore);
         if (d) return report("history", [...sec.path, i, ...d], sec.path.length + 1);
