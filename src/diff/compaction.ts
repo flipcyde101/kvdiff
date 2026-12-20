@@ -1,4 +1,4 @@
-import type { ProviderKind } from "../types.js";
+import type { CompactionEvidenceGap, ProviderKind } from "../types.js";
 
 /**
  * Context compaction detector.
@@ -8,19 +8,22 @@ import type { ProviderKind } from "../types.js";
  * conversation continues. Tools and the system prompt stay identical, so that part of the cache
  * still hits, while the rewritten history has to be cached once more.
  *
- * The rule is structural, so it does not depend on any agent's wording:
- * 1. The first change is in the conversation history (tools and system prompt are byte-identical;
- *    the caller checks this from the section break).
- * 2. The previous request had at least two conversation items.
- * 3. The earlier items were replaced, not edited: at most half of the previous items from the
- *    first changed one onward still appear in the new request.
- * 4. The history shrank: fewer items, or fewer bytes from the first changed item onward.
- * 5. The new history starts with the replacement: the first conversation item changed, or the
- *    first new item reads like a summary (the only wording check, for agents such as Codex that
- *    keep their context items in front of the summary).
- *
- * An in-place edit (same count, the rest unchanged) and a rewind (the tail dropped behind kept
- * messages, then a new prompt) fail rule 3 or 5 and stay HISTORY_MUTATED.
+ * A compaction keeps a turn out of breaks and losses, so it needs strong evidence. A history change
+ * is shaped like a compaction (anything else returns null) when:
+ * - the first change is in the conversation history, after zero or more kept items;
+ * - the request has fewer conversation items than the previous one, and at least two of the
+ *   previous items are gone (an edit of one message is not a compaction);
+ * - at most half of the previous items from the first changed one onward still appear.
+ * It is confirmed only when, in addition:
+ * - the tools and system prompt are byte-identical (context_changed);
+ * - the previous request had at least 4 items and at least half of them, and at least 3, were
+ *   replaced (small_history, few_replaced);
+ * - the first new item reads like an agent's compaction summary: agents' own continuation wording
+ *   ("continued from a previous conversation", "summary of the conversation", "<state_snapshot>",
+ *   a Responses `compaction` item), not an ordinary mention of "summary" (no_summary_marker);
+ * - at most MAX_NEW_ITEMS new items follow it (too_many_new_items).
+ * The caller adds the evidence only it has: the baseline is the proven predecessor and the kept
+ * prefix was served from cache (see diagnoseCacheBreak).
  */
 
 export interface CompactionShape {
@@ -31,11 +34,30 @@ export interface CompactionShape {
   keptMessages: number;
   /** Items of the previous request, from the first rewritten one on, that are gone. */
   replacedMessages: number;
+  /** Structural evidence that is missing; empty when the shape alone confirms a compaction. */
+  gaps: CompactionEvidenceGap[];
+  /** Bytes of the replacement item (the first new one) and of every new item from it on. */
+  summaryBytes: number;
+  rewrittenBytes: number;
 }
 
 const SURVIVOR_LIMIT = 0.5;
-const SUMMARY_WORDING =
-  /\bsummar(?:y|ies|ized|ised|ize|ise)\b|\bcompact(?:ed|ion)?\b|continued from (?:a|the) previous|previous conversation|<state_snapshot>|\bcondensed\b/i;
+const MIN_PREV_ITEMS = 4;
+const MIN_REPLACED = 3;
+/** New items after the summary: the next prompt, an acknowledgement, restored file reads. */
+const MAX_NEW_ITEMS = 8;
+/** Agents' own compaction wording (Claude Code, Codex, Gemini CLI and generic summarizers). */
+const SUMMARY_MARKER = new RegExp(
+  [
+    String.raw`continued from (?:a|the) previous (?:conversation|session)`,
+    String.raw`conversation (?:is |was |has been )?summari[sz]ed`,
+    String.raw`summary of (?:the|our|this|its|my|your) (?:previous |earlier |prior |entire )?(?:conversation|session|thinking|work|context|discussion|chat|progress)`,
+    String.raw`<state_snapshot>`,
+    String.raw`context (?:was |has been )?(?:compacted|condensed)`,
+    String.raw`"type":"compaction`,
+  ].join("|"),
+  "i"
+);
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === "object" && !Array.isArray(v);
@@ -75,6 +97,27 @@ function canonical(value: unknown, ignore: ReadonlySet<string>): string {
   return JSON.stringify(strip(value)) ?? "";
 }
 
+/** Canonical text of what renders in front of the history: tools and the system prompt. */
+function contextKey(provider: ProviderKind, obj: Record<string, unknown>, ignore: ReadonlySet<string>): string {
+  const lead = (arr: unknown): unknown[] => {
+    if (!Array.isArray(arr)) return [];
+    const out: unknown[] = [];
+    for (const m of arr) {
+      if (!isSystemRole(m)) break;
+      out.push(m);
+    }
+    return out;
+  };
+  const parts: Record<string, unknown> = { tools: obj.tools ?? null };
+  if (provider === "anthropic") parts.system = obj.system ?? null;
+  else if (provider === "gemini") parts.system = obj.systemInstruction ?? obj.system_instruction ?? null;
+  else {
+    parts.instructions = obj.instructions ?? null;
+    parts.system = Array.isArray(obj.messages) ? lead(obj.messages) : lead(obj.input);
+  }
+  return canonical(parts, ignore);
+}
+
 export function detectCompaction(
   provider: ProviderKind,
   prevObj: Record<string, unknown> | null,
@@ -93,6 +136,8 @@ export function detectCompaction(
   while (b < prevKeys.length && b < currKeys.length && prevKeys[b] === currKeys[b]) b++;
   // Nothing rewritten (append only), or only the tail was dropped: not a compaction.
   if (b >= prevKeys.length || b >= currKeys.length) return null;
+  // A compaction leaves fewer items; the same or a larger count is an edit.
+  if (curr.length >= prev.length) return null;
 
   const prevTail = prevKeys.slice(b);
   const currTail = currKeys.slice(b);
@@ -107,18 +152,24 @@ export function detectCompaction(
     }
   }
   if (survivors / prevTail.length > SURVIVOR_LIMIT) return null;
+  const replaced = prevTail.length - survivors;
+  if (replaced < 2) return null;
 
-  const bytes = (keys: string[]): number => keys.reduce((acc, k) => acc + Buffer.byteLength(k, "utf8"), 0);
-  const shrank = curr.length < prev.length || bytes(currTail) < bytes(prevTail);
-  if (!shrank) return null;
+  const gaps: CompactionEvidenceGap[] = [];
+  if (contextKey(provider, prevObj, ignore) !== contextKey(provider, currObj, ignore)) gaps.push("context_changed");
+  if (prev.length < MIN_PREV_ITEMS) gaps.push("small_history");
+  if (replaced < Math.max(MIN_REPLACED, Math.ceil(prev.length / 2))) gaps.push("few_replaced");
+  if (!SUMMARY_MARKER.test(currTail[0])) gaps.push("no_summary_marker");
+  if (currTail.length - 1 > MAX_NEW_ITEMS) gaps.push("too_many_new_items");
 
-  const startsWithReplacement = b === 0 || currTail.slice(0, 2).some((k) => SUMMARY_WORDING.test(k));
-  if (!startsWithReplacement) return null;
-
+  const bytes = (k: string): number => Buffer.byteLength(k, "utf8");
   return {
     messagesBefore: prev.length,
     messagesAfter: curr.length,
     keptMessages: b,
-    replacedMessages: prevTail.length - survivors,
+    replacedMessages: replaced,
+    gaps,
+    summaryBytes: bytes(currTail[0]),
+    rewrittenBytes: currTail.reduce((acc, k) => acc + bytes(k), 0),
   };
 }

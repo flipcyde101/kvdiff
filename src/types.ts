@@ -116,8 +116,32 @@ export type LocationUnavailableReason =
   | "server_side_history";
 
 /**
- * COMPACTED only: what the agent's context compaction replaced and what it cost to cache again.
- * One such miss per compaction is expected; repeated misses on the turns after it are not.
+ * Why a compaction-shaped history change was not confirmed as an expected compaction:
+ * - no_summary_marker: the first new item does not read like an agent's compaction summary.
+ * - small_history: the previous request had too few conversation items to be compacted.
+ * - few_replaced: less than half of the previous history (or fewer than 3 items) was replaced.
+ * - too_many_new_items: more new items follow the replacement than a compaction produces.
+ * - context_changed: the tools or system prompt differ (the caller's section break says history).
+ * - baseline_not_proven: the baseline is not the proven predecessor of this request in its conversation.
+ * - prefix_not_served: the unchanged prefix in front of the rewrite was not (or barely) read from
+ *   cache, so part of the miss has another cause (an expired or evicted prefix).
+ */
+export type CompactionEvidenceGap =
+  | "no_summary_marker"
+  | "small_history"
+  | "few_replaced"
+  | "too_many_new_items"
+  | "context_changed"
+  | "baseline_not_proven"
+  | "prefix_not_served";
+
+/**
+ * What a context compaction replaced and what it cost to cache again (uncachedTokens, newContentTokens,
+ * attribution and confidence are absent on rows recorded before kvdiff 0.2.0). On a COMPACTED turn the
+ * evidence is confirmed (`confidence: "confirmed"`, `expected: true`) and the turn is kept out of
+ * breaks and losses. Another kind can carry `confidence: "possible"` facts as a note: the history
+ * is shaped like a compaction but the evidence is incomplete (see evidenceGaps), so the turn keeps
+ * ordinary miss accounting.
  */
 export interface CompactionFacts {
   /** Conversation items (messages, Responses input items, Gemini contents) before, system messages excluded. */
@@ -129,13 +153,43 @@ export interface CompactionFacts {
   replacedMessages: number;
   /** Prompt tokens still read from cache this turn (tools, system prompt and any kept messages). */
   keptPrefixTokens: number;
-  /** Prompt tokens processed again this turn (written to cache or uncached): the rewritten history. */
+  /** Observed: prompt tokens not read from cache this turn (written to cache or uncached). */
+  uncachedTokens?: number;
+  /**
+   * Estimated share of uncachedTokens that is the replacement summary (the compaction's re-cache),
+   * by its byte share of the rewritten history. The provider does not report per-item tokens.
+   */
   rewrittenTokens: number;
-  /** Dollars this one-time re-cache cost over reading the same tokens from cache; null when the price is unknown. */
+  /** The rest of uncachedTokens: items after the summary (the next prompt), new on any turn. */
+  newContentTokens?: number;
+  /** How rewrittenTokens was split from uncachedTokens: always a byte-share estimate. */
+  attribution?: "estimated";
+  /**
+   * Counterfactual: dollars the summary's re-cache cost over reading the same tokens from cache;
+   * null when the price is unknown or the compaction is only possible.
+   */
   recacheUsd: number | null;
-  /** Always true: a compaction rewrites history on purpose, so one miss is expected. */
-  expected: true;
+  /** "confirmed" on COMPACTED turns; "possible" when the evidence is incomplete (see evidenceGaps). */
+  confidence?: "confirmed" | "possible";
+  /** Set when confidence is "possible": the evidence that is missing. */
+  evidenceGaps?: CompactionEvidenceGap[];
+  /** True only for a confirmed compaction: its one miss is expected and not counted as a break or loss. */
+  expected: boolean;
 }
+
+/**
+ * How the store's baseline selection relates a baseline to the request it is compared with. Set on
+ * the TurnRecord the store hands to the diagnosis builder; never stored.
+ * - ancestor: the baseline's history is a proven prefix of this request (or it is the explicit
+ *   Responses parent).
+ * - predecessor: the newest turn with the same system prompt and cache key, and the recent turns with
+ *   that system prompt form one chain: continuity, not ancestry (how a compaction is compared).
+ * - edited: inferred edit; the baseline shares leading messages but is not a prefix. A separate
+ *   branch from the same opener would look the same.
+ * - unproven: nothing proves the relation (rows without history proofs, a sole divergent
+ *   candidate, interleaved conversations sharing a system prompt).
+ */
+export type BaselineRelation = "ancestor" | "predecessor" | "edited" | "unproven";
 
 export interface CacheDiagnosis {
   kind: CacheBreakKind;
@@ -186,6 +240,12 @@ export interface CacheDiagnosis {
    * proven ancestor, so no comparison was made (rather than guessing the most recent one).
    */
   baselineUnreliable?: boolean;
+  /**
+   * The baseline is not a proven ancestor (see BaselineRelation: edited, predecessor or unproven), so
+   * the byte-level cause is inferred: a separate branch of the conversation would look the same.
+   * The miss is still counted.
+   */
+  baselineInferred?: boolean;
 }
 
 /**
@@ -255,6 +315,8 @@ export interface TurnRecord {
   cacheTtl?: { minMs: number; maxMs: number } | null;
   /** Whether the request body is kept; see BodyStatus. Set by the store on every turn it returns. */
   bodyStatus?: BodyStatus;
+  /** Set only on a baseline returned by the store's baseline selection; see BaselineRelation. */
+  baselineRelation?: BaselineRelation;
 }
 
 /** Lightweight turn representation returned to the UI and SSE stream (excludes rawRequestBody). */

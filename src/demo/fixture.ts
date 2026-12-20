@@ -150,7 +150,10 @@ export function seedDemoSession(store: KvStore): string {
       };
     }
 
-    const prevTurn = store.getLastTurn(sessionId);
+    const lastTurn = store.getLastTurn(sessionId);
+    // The demo's turns are one conversation in order: each extends the one before it, and the
+    // compacted request continues the turn before it (what the live store proves from history).
+    const prevTurn = lastTurn ? { ...lastTurn, baselineRelation: isCompactTurn ? ("predecessor" as const) : ("ancestor" as const) } : null;
     const ts = baseTs + turn * 20_000;
     const diagnosis = diagnoseCacheBreak({
       provider: "anthropic",

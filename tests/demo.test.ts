@@ -63,11 +63,17 @@ describe("seedDemoSession (--demo fixture)", () => {
       messagesAfter: 2,
       replacedMessages: 16,
       keptPrefixTokens: 78_000,
-      rewrittenTokens: 4_800,
+      uncachedTokens: 4_800,
+      confidence: "confirmed",
       expected: true,
     });
-    // claude-sonnet-4-5: 4,640 written at $3.75/M and 160 uncached at $3/M, over the $0.30/M cache read.
-    expect(turn17.diagnosis.compaction!.recacheUsd).toBeCloseTo((4_640 * 3.45 + 160 * 2.7) / 1_000_000, 10);
+    // The second message is the next task: new content, not the compaction's re-cache.
+    const c = turn17.diagnosis.compaction!;
+    expect(c.newContentTokens).toBeGreaterThan(0);
+    expect(c.rewrittenTokens + (c.newContentTokens ?? 0)).toBe(4_800);
+    // claude-sonnet-4-5: 4,640 written at $3.75/M and 160 uncached at $3/M, over the $0.30/M cache read,
+    // scaled to the summary's estimated share (a counterfactual).
+    expect(c.recacheUsd).toBeCloseTo(((4_640 * 3.45 + 160 * 2.7) / 1_000_000) * (c.rewrittenTokens / 4_800), 10);
 
     const summary = store.getSessionSummary(sessionId)!;
     expect(summary.compactionCount).toBe(1);

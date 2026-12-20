@@ -4,6 +4,7 @@ import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import { gunzipSync, gzipSync } from "node:zlib";
 import type {
+  BaselineRelation,
   BodyStatus,
   CacheDiagnosis,
   CostStatus,
@@ -890,9 +891,15 @@ export class KvStore {
    *    chooseAncestor(): a proven ancestor, or no reliable comparison at all, never the newest guess.
    * 4. Empty-history requests (e.g. `messages: []`) match by system prompt, else the latest
    *    empty-history turn.
-   * 5. A multi-message request whose first message was compacted or rewritten matches by system
-   *    prompt (this is how a context compaction is diagnosed). A single-message request with a new
-   *    first message is a fresh conversation.
+   * 5. Without a proven ancestor, a request whose history is shaped like a compaction of the newest
+   *    turn with the same system prompt and key (fewer messages, most of that turn's history gone) is
+   *    compared with that turn: see compactionPredecessor(). That turn is the "predecessor" only when
+   *    the recent turns with this system prompt form one chain; otherwise "unproven".
+   * 6. A multi-message request whose first message was rewritten matches by system prompt
+   *    ("unproven"). A single-message request with a new first message is a fresh conversation.
+   *
+   * The returned turn carries `baselineRelation` (see BaselineRelation), so the diagnosis knows how
+   * much the comparison is worth: only a proven predecessor can be an expected compaction.
    */
   findBaselineTurn(
     sessionId: string,
@@ -927,7 +934,10 @@ export class KvStore {
         .get(id) as unknown as RawTurnRow | undefined;
       return row ? hydrateTurn(row) : null;
     };
-    const found = (turn: TurnRecord | null) => ({ turn, unreliableCandidates: null });
+    const found = (turn: TurnRecord | null, relation: BaselineRelation) => ({
+      turn: turn ? { ...turn, baselineRelation: relation } : null,
+      unreliableCandidates: null,
+    });
     const first = (where: string, ...params: Array<string | number | null>): TurnRecord | null => {
       const row = this.db
         .prepare(`SELECT id FROM turns WHERE session_id = ? ${where} ${filters} ${order} LIMIT 1`)
@@ -936,8 +946,14 @@ export class KvStore {
     };
 
     if (fp.previousResponseId) {
-      return found(first("AND response_id = ?", fp.previousResponseId));
+      // The explicit parent is proof of ancestry.
+      return found(first("AND response_id = ?", fp.previousResponseId), "ancestor");
     }
+
+    const compaction = (): { turn: TurnRecord | null; unreliableCandidates: null } | null => {
+      const pick = this.compactionPredecessor(sessionId, provider, fp, filters, startParams);
+      return pick ? found(byId(pick.id), pick.relation) : null;
+    };
 
     if (fp.firstUserHash) {
       const candidates = this.db
@@ -950,26 +966,77 @@ export class KvStore {
         id: number;
         history_hashes: string | null;
       }>;
+      const chosen = candidates.length > 0 ? chooseAncestor(candidates, fp) : null;
+      if (chosen?.relation === "ancestor") return found(byId(chosen.id), "ancestor");
+      // A compaction keeps the opener (Codex keeps its context items) but is longer before than after,
+      // so its predecessor is never among the candidates above.
+      const compacted = compaction();
+      if (compacted) return compacted;
       if (candidates.length > 0) {
-        const chosen = chooseAncestor(candidates, fp);
         if (chosen === null) return { turn: null, unreliableCandidates: candidates.length };
-        return found(byId(chosen));
+        return found(byId(chosen.id), chosen.relation);
       }
     }
 
     if (!fp.firstUserHash) {
       if (fp.systemHash) {
         const hit = first("AND provider = ? AND system_hash = ? AND explicit_key IS ?", provider, fp.systemHash, fp.explicitKey);
-        if (hit) return found(hit);
+        if (hit) return found(hit, "unproven");
       }
-      return found(first("AND first_user_hash IS NULL AND explicit_key IS ?", fp.explicitKey));
+      return found(first("AND first_user_hash IS NULL AND explicit_key IS ?", fp.explicitKey), "unproven");
     }
 
     if (fp.systemHash && fp.messageCount > 1) {
-      return found(first("AND provider = ? AND system_hash = ? AND explicit_key IS ?", provider, fp.systemHash, fp.explicitKey));
+      return found(first("AND provider = ? AND system_hash = ? AND explicit_key IS ?", provider, fp.systemHash, fp.explicitKey), "unproven");
     }
 
-    return found(null);
+    return { turn: null, unreliableCandidates: null };
+  }
+
+  /**
+   * The turn a request that looks like a context compaction should be compared with: the newest
+   * eligible turn with the same system prompt and key, when its history is longer than this request
+   * and most of it is gone here (its stored history hashes against this request's: fewer messages
+   * and at least two of them no longer in front). It is the proven "predecessor" only when the turn
+   * before it with the same system prompt is its ancestor or the turn it compacted, so the recent traffic
+   * with this system prompt is one conversation; otherwise the relation is "unproven" and the
+   * diagnosis keeps ordinary accounting. Rows without comparable history are never used.
+   */
+  private compactionPredecessor(
+    sessionId: string,
+    provider: ProviderKind,
+    fp: ConversationFingerprint,
+    filters: string,
+    startParams: number[]
+  ): { id: number; relation: BaselineRelation } | null {
+    if (!fp.systemHash || !fp.history || fp.history.kind !== "messages" || fp.messageCount < 1) return null;
+    const rows = this.db
+      .prepare(`
+        SELECT id, turn_index, message_count, history_hashes, break_kind,
+          CASE WHEN json_valid(diagnosis_json) THEN json_extract(diagnosis_json, '$.prevTurnIndex') END AS prev_turn_index
+        FROM turns
+        WHERE session_id = ? AND system_hash = ? AND explicit_key IS ? ${filters}
+        ORDER BY ${STARTED} DESC, id DESC LIMIT 2
+      `)
+      .all(sessionId, fp.systemHash, fp.explicitKey, provider, ...startParams) as Array<{
+      id: number;
+      turn_index: number;
+      message_count: number;
+      history_hashes: string | null;
+      break_kind: string;
+      prev_turn_index: number | null;
+    }>;
+    const p = rows[0];
+    if (!p || Number(p.message_count) <= fp.messageCount) return null;
+    const cmp = compareHistory(p.history_hashes, fp.history);
+    if (!cmp || cmp.ancestor || cmp.length - cmp.shared < 2) return null;
+    const q = rows[1];
+    const oneChain =
+      q === undefined ||
+      (q.history_hashes !== null && p.history_hashes !== null && p.history_hashes.startsWith(q.history_hashes)) ||
+      // A confirmed compaction of q is a link too (a second compaction in one conversation).
+      (p.break_kind === "COMPACTED" && p.prev_turn_index !== null && Number(p.prev_turn_index) === Number(q.turn_index));
+    return { id: Number(p.id), relation: oneChain ? "predecessor" : "unproven" };
   }
 
   /** The query plan of the opener lookup (rule 3), for checking it stays on an index. */
@@ -1485,24 +1552,27 @@ function hydrateTurnSummary(row: RawTurnSummaryRow): TurnSummary {
 function chooseAncestor(
   candidates: Array<{ id: number; history_hashes: string | null }>,
   fp: ConversationFingerprint
-): number | null {
-  if (candidates.length === 1) return Number(candidates[0].id);
+): { id: number; relation: BaselineRelation } | null {
   const compared = candidates.map((c) => ({ id: Number(c.id), stored: c.history_hashes, cmp: compareHistory(c.history_hashes, fp.history) }));
-  if (compared[0].cmp?.ancestor) return compared[0].id;
+  if (compared.length === 1) {
+    const only = compared[0];
+    return { id: only.id, relation: only.cmp?.ancestor ? "ancestor" : only.cmp ? "edited" : "unproven" };
+  }
+  if (compared[0].cmp?.ancestor) return { id: compared[0].id, relation: "ancestor" };
   const known = compared.filter((c) => c.cmp !== null);
-  if (known.length === 0) return compared[0].id;
+  if (known.length === 0) return { id: compared[0].id, relation: "unproven" };
   const ancestors = known.filter((c) => c.cmp!.ancestor);
   if (ancestors.length === 0) return null;
   // Longest proven ancestor; among equal lengths the newest (list order).
   const bestAncestor = ancestors.reduce((best, c) => (c.cmp!.length > best.cmp!.length ? c : best));
   const others = known.filter((c) => !c.cmp!.ancestor);
   const bestShared = others.reduce((max, c) => Math.max(max, c.cmp!.shared), 0);
-  if (bestShared <= bestAncestor.cmp!.length) return bestAncestor.id;
+  if (bestShared <= bestAncestor.cmp!.length) return { id: bestAncestor.id, relation: "ancestor" };
   const closest = others.filter((c) => c.cmp!.shared === bestShared).sort((x, y) => y.cmp!.length - x.cmp!.length);
   // Several turns share the most: fine when they are one chain (each a prefix of the longest).
   const longest = closest[0];
   const oneChain = closest.every((c) => c.stored !== null && longest.stored !== null && longest.stored.startsWith(c.stored));
-  return oneChain ? longest.id : null;
+  return oneChain ? { id: longest.id, relation: "edited" } : null;
 }
 
 const COST_UNCERTAINTY_REASONS: ReadonlySet<string> = new Set<CostUncertaintyReason>([

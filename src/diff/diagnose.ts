@@ -2,6 +2,7 @@ import type {
   BodyStatus,
   CacheBreakKind,
   CacheDiagnosis,
+  CompactionEvidenceGap,
   CompactionFacts,
   LocationUnavailableReason,
   ProviderKind,
@@ -345,16 +346,38 @@ function compactionSummary(provider: ProviderKind, facts: CompactionFacts, waste
   const replaced =
     `${fmtInt(n)} earlier ${n === 1 ? "message was" : "messages were"} replaced by a summary` +
     (facts.keptMessages > 0 ? ` after ${fmtInt(facts.keptMessages)} kept ${facts.keptMessages === 1 ? "message" : "messages"}` : "");
-  const kept =
-    facts.keptPrefixTokens > 0
-      ? `Tools and system prompt were unchanged, and ${fmtInt(facts.keptPrefixTokens)} prompt tokens in front of the rewritten history were still read from cache.`
-      : "Tools and system prompt were unchanged, but nothing was read from cache this turn, so they were processed again too.";
-  const cost = facts.recacheUsd === null ? "price unknown" : `$${facts.recacheUsd.toFixed(4)}`;
+  const kept = `Tools and system prompt were unchanged, and ${fmtInt(facts.keptPrefixTokens)} prompt tokens in front of the rewritten history were still read from cache.`;
+  const cost =
+    facts.recacheUsd === null ? "price unknown" : `$${facts.recacheUsd.toFixed(4)} over cache reads, a counterfactual estimate`;
   const time = wastedMs !== null ? `, ${formatSeconds(wastedMs)}` : "";
+  const rest =
+    (facts.newContentTokens ?? 0) > 0
+      ? ` The other ${fmtInt(facts.newContentTokens ?? 0)} are the new items after the summary, uncached on any turn.`
+      : "";
   return (
     `Context compacted (${fmtInt(facts.messagesBefore)} → ${fmtInt(facts.messagesAfter)} messages): ${replaced}. ${kept} ` +
-    `${fmtInt(facts.rewrittenTokens)} tokens of rewritten history had to be cached again, a one-time re-cache (${cost}${time}). ` +
+    `${fmtInt(facts.uncachedTokens ?? 0)} prompt tokens were not read from cache; by its byte share the summary is an estimated ` +
+    `${fmtInt(facts.rewrittenTokens)} of them, a one-time re-cache (${cost}${time}).${rest} ` +
     `One miss per compaction is expected; only repeated misses on the turns after it are a problem. ${compactionAdvice(provider)}`
+  );
+}
+
+const GAP_TEXT: Record<CompactionEvidenceGap, string> = {
+  no_summary_marker: "the first new message does not read like an agent's compaction summary",
+  small_history: "the previous request had too few messages",
+  few_replaced: "less than half of the earlier history was replaced",
+  too_many_new_items: "too many new messages follow the replacement",
+  context_changed: "the tools or system prompt changed too",
+  baseline_not_proven: "the baseline is not the proven predecessor of this request",
+  prefix_not_served: "the unchanged prefix in front of the rewrite was not read from cache, so part of the miss has another cause",
+};
+
+/** Note on a miss whose history is shaped like a compaction but whose evidence is incomplete. */
+function possibleCompactionNote(facts: CompactionFacts): string {
+  const gaps = (facts.evidenceGaps ?? []).map((g) => GAP_TEXT[g]).join("; ");
+  return (
+    ` Possibly a context compaction (${fmtInt(facts.messagesBefore)} → ${fmtInt(facts.messagesAfter)} messages), ` +
+    `but the evidence is incomplete (${gaps}), so it is counted as an ordinary miss.`
   );
 }
 
@@ -498,49 +521,72 @@ export function diagnoseCacheBreak(params: {
     ...(locationReason ? { locationUnavailable: locationReason } : {}),
   };
 
-  // Compaction rewrites the history on purpose. It is reported even when the shrunken prompt lost
-  // less than the healthy-hit margin of the old one, because the history did change.
+  // Compaction rewrites the history on purpose. A confirmed one is reported even when the shrunken
+  // prompt lost less than the healthy-hit margin of the old one, because the history did change.
   const compactionShape: CompactionShape | null =
     !unavailable && !serverSide && located.section === "history" && currModel === prevTurn.model
       ? detectCompaction(provider, prevObj, currObj)
       : null;
+  let possibleCompaction: CompactionFacts | null = null;
   if (compactionShape) {
-    const rewrittenTokens = Math.max(0, totalPrompt - currUsage.cacheReadTokens);
-    // The premium over reading those tokens from cache, priced the same way as any miss.
-    const recache = estimateCost(currModel, currUsage, totalPrompt, {
-      provider,
-      ttl1h: provider === "anthropic" && ttl === 60 * MINUTE_MS,
-      atMs,
-    }).wastedUsd;
-    const priced = isCostAvailable(costStatusFor(currModel, provider, currUsage));
-    const recacheUsd = !priced ? null : rewrittenTokens > 0 ? recache : 0;
-    let compactionMs: number | null = null;
-    if (
-      rewrittenTokens > 0 &&
-      typeof currUsage.promptMs === "number" &&
-      currUsage.promptMs > 0 &&
-      typeof currUsage.promptEvalTokens === "number" &&
-      currUsage.promptEvalTokens > 0
-    ) {
-      compactionMs = Math.round(currUsage.promptMs * Math.min(1, rewrittenTokens / currUsage.promptEvalTokens));
-    }
-    const facts: CompactionFacts = {
-      ...compactionShape,
+    const gaps: CompactionEvidenceGap[] = [...compactionShape.gaps];
+    // Continuity: only the store's selection can prove the baseline is this request's predecessor.
+    if (prevTurn.baselineRelation !== "predecessor") gaps.push("baseline_not_proven");
+    // The prefix in front of the rewrite (tools, system, kept items) was cached before; when it is
+    // not served now, that loss is not the compaction's. Its size is estimated from its byte share.
+    const keptPrefixEstimate = currBody.length > 0 ? (totalPrompt * located.stablePrefixBytes) / currBody.length : 0;
+    if (currUsage.cacheReadTokens === 0 || currUsage.cacheReadTokens < keptPrefixEstimate * 0.5) gaps.push("prefix_not_served");
+    const uncachedTokens = Math.max(0, totalPrompt - currUsage.cacheReadTokens);
+    const share =
+      compactionShape.rewrittenBytes > 0 ? Math.min(1, compactionShape.summaryBytes / compactionShape.rewrittenBytes) : 1;
+    const rewrittenTokens = Math.round(uncachedTokens * share);
+    const shapeFacts = {
+      messagesBefore: compactionShape.messagesBefore,
+      messagesAfter: compactionShape.messagesAfter,
+      keptMessages: compactionShape.keptMessages,
+      replacedMessages: compactionShape.replacedMessages,
       keptPrefixTokens: currUsage.cacheReadTokens,
+      uncachedTokens,
       rewrittenTokens,
-      recacheUsd,
-      expected: true,
+      newContentTokens: uncachedTokens - rewrittenTokens,
+      attribution: "estimated" as const,
     };
-    return {
-      ...base,
-      kind: "COMPACTED",
-      summary: compactionSummary(provider, facts, compactionMs),
-      wastedUsd: recacheUsd,
-      wastedTokens: rewrittenTokens,
-      wastedMs: compactionMs,
-      compaction: facts,
-    };
+    if (gaps.length > 0) {
+      possibleCompaction = { ...shapeFacts, recacheUsd: null, confidence: "possible", evidenceGaps: gaps, expected: false };
+    } else {
+      // Counterfactual premium: what processing the summary's tokens cost over reading them from
+      // cache, priced like any miss and scaled to the summary's share of the uncached tokens.
+      const allUncachedPremium = estimateCost(currModel, currUsage, totalPrompt, {
+        provider,
+        ttl1h: provider === "anthropic" && ttl === 60 * MINUTE_MS,
+        atMs,
+      }).wastedUsd;
+      const priced = isCostAvailable(costStatusFor(currModel, provider, currUsage));
+      const recacheUsd = !priced ? null : uncachedTokens > 0 ? allUncachedPremium * (rewrittenTokens / uncachedTokens) : 0;
+      let compactionMs: number | null = null;
+      if (
+        rewrittenTokens > 0 &&
+        typeof currUsage.promptMs === "number" &&
+        currUsage.promptMs > 0 &&
+        typeof currUsage.promptEvalTokens === "number" &&
+        currUsage.promptEvalTokens > 0
+      ) {
+        compactionMs = Math.round(currUsage.promptMs * Math.min(1, rewrittenTokens / currUsage.promptEvalTokens));
+      }
+      const facts: CompactionFacts = { ...shapeFacts, recacheUsd, confidence: "confirmed", expected: true };
+      return {
+        ...base,
+        kind: "COMPACTED",
+        summary: compactionSummary(provider, facts, compactionMs),
+        wastedUsd: recacheUsd,
+        wastedTokens: rewrittenTokens,
+        wastedMs: compactionMs,
+        compaction: facts,
+      };
+    }
   }
+  const notes = possibleCompaction ? possibleCompactionNote(possibleCompaction) : "";
+  const extras = possibleCompaction ? { compaction: possibleCompaction } : {};
 
   if (isHealthyHit) {
     const reuse = isLocal
@@ -549,10 +595,13 @@ export function diagnoseCacheBreak(params: {
     return {
       ...base,
       kind: "NONE",
-      summary: `Cache hit (${Math.round(cacheHitRate * 100)}%): prefix stayed stable.${reuse}`,
+      summary:
+        `Cache hit (${Math.round(cacheHitRate * 100)}%): prefix stayed stable.${reuse}` +
+        (possibleCompaction ? possibleCompactionNote(possibleCompaction) : ""),
       wastedUsd: 0,
       wastedTokens: 0,
       wastedMs: null,
+      ...(possibleCompaction ? { compaction: possibleCompaction } : {}),
     };
   }
 
@@ -722,10 +771,11 @@ export function diagnoseCacheBreak(params: {
       " this is how hybrid or recurrent-attention models (Qwen 3.5, Qwen 4 and similar) behave in llama.cpp, so any change re-reads the whole prompt. Keep the prefix byte-stable.";
   }
 
-  summary += reread;
+  summary += reread + notes;
 
   return {
     ...base,
+    ...extras,
     kind,
     summary,
     wastedUsd: kind === "PREFIX_TOO_SHORT" || wastedTokens === 0 ? 0 : wastedUsd,

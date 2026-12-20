@@ -83,7 +83,7 @@ describe("COMPACTED through the store, gates and HUD", () => {
     const { turns } = compactedSession();
     expect(turns[2].diagnosis.prevTurnIndex).toBe(turns[1].turnIndex);
     expect(turns[2].diagnosis.kind).toBe("COMPACTED");
-    expect(turns[2].diagnosis.compaction).toMatchObject({ messagesBefore: 12, messagesAfter: 2, keptPrefixTokens: 8_000, rewrittenTokens: 3_000 });
+    expect(turns[2].diagnosis.compaction).toMatchObject({ messagesBefore: 12, messagesAfter: 2, keptPrefixTokens: 8_000, uncachedTokens: 3_000, confidence: "confirmed" });
     expect(turns[2].diagnosis.compaction!.recacheUsd).toBeGreaterThan(0);
   });
 

@@ -34,6 +34,8 @@ function prevTurn(provider: ProviderKind, model: string, body: unknown, usage: T
       cacheHitRate: 0.95,
     },
     rawRequestBody: JSON.stringify(body),
+    // As the store's baseline selection marks the proven predecessor of a compacted request.
+    baselineRelation: "predecessor",
   };
 }
 
@@ -97,13 +99,18 @@ describe("COMPACTED: Anthropic Messages (Claude Code /compact)", () => {
     expect(c.keptMessages).toBe(0);
     expect(c.replacedMessages).toBe(20);
     expect(c.keptPrefixTokens).toBe(18_000);
-    expect(c.rewrittenTokens).toBe(6_500);
+    expect(c.uncachedTokens).toBe(6_500);
+    // The summary's byte share of the rewritten history; the next prompt is new content.
+    expect(c.rewrittenTokens + (c.newContentTokens ?? 0)).toBe(6_500);
+    expect(c.rewrittenTokens).toBeGreaterThan(c.newContentTokens ?? 0);
     expect(c.expected).toBe(true);
-    // claude-sonnet-4-5: 6,200 written at $3.75/M and 300 uncached at $3/M, less the $0.30/M cache read rate.
-    const expectedUsd = (6_200 * (3.75 - 0.3) + 300 * (3 - 0.3)) / 1_000_000;
+    expect(c.confidence).toBe("confirmed");
+    // claude-sonnet-4-5: 6,200 written at $3.75/M and 300 uncached at $3/M, less the $0.30/M cache read rate,
+    // scaled to the summary's share.
+    const expectedUsd = ((6_200 * (3.75 - 0.3) + 300 * (3 - 0.3)) / 1_000_000) * (c.rewrittenTokens / 6_500);
     expect(c.recacheUsd).toBeCloseTo(expectedUsd, 10);
     expect(d.wastedUsd).toBeCloseTo(expectedUsd, 10);
-    expect(d.wastedTokens).toBe(6_500);
+    expect(d.wastedTokens).toBe(c.rewrittenTokens);
     expect(d.summary).toContain("20 → 2 messages");
     expect(d.summary).toContain("18,000");
     expect(d.summary).toContain("6,500");
@@ -117,9 +124,11 @@ describe("COMPACTED: Anthropic Messages (Claude Code /compact)", () => {
     expect(d.kind).toBe("COMPACTED");
   });
 
-  it("detects compaction without summary wording when the first message was replaced and history shrank", () => {
+  it("without summary wording a replaced history is only a possible compaction, with ordinary accounting", () => {
     const plain = { ...compacted, messages: [{ role: "user", content: "Context: lock added, keys fixed." }, { role: "user", content: "Next task." }] };
-    expect(diagnose("anthropic", model, prev, plain, usage).kind).toBe("COMPACTED");
+    const d = diagnose("anthropic", model, prev, plain, usage);
+    expect(d.kind).not.toBe("COMPACTED");
+    expect(d.compaction).toMatchObject({ confidence: "possible", expected: false, evidenceGaps: ["no_summary_marker"] });
   });
 
   it("states the cost as unknown (null) for a model without a verified price", () => {
@@ -314,9 +323,11 @@ describe("COMPACTED: Gemini contents (Gemini CLI compression)", () => {
       messagesBefore: 14,
       messagesAfter: 3,
       keptPrefixTokens: 6_000,
-      rewrittenTokens: 1_500,
+      uncachedTokens: 1_500,
     });
-    expect(d.compaction!.recacheUsd).toBeCloseTo((1_500 * (2 - 0.2)) / 1_000_000, 10);
+    const c = d.compaction!;
+    expect(c.rewrittenTokens + (c.newContentTokens ?? 0)).toBe(1_500);
+    expect(c.recacheUsd).toBeCloseTo(((1_500 * (2 - 0.2)) / 1_000_000) * (c.rewrittenTokens / 1_500), 10);
   });
 
   it("keeps HISTORY_MUTATED for one edited content with the same count", () => {
