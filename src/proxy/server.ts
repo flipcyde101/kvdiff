@@ -710,18 +710,36 @@ function hasChoiceStream(provider: ProviderKind, generationRoute: string): boole
 }
 
 /**
- * The number of choices a chat/completions or legacy completions request asked for (`n`), when
- * more than one; otherwise null. The stream accumulator then waits for that many choices to finish
- * before a stream without [DONE] counts as complete (M3).
+ * How many prompts a legacy completions request carries: a string, a token array or no `prompt`
+ * (the API's default) is one; an array of strings or of token arrays is one each. Null when the
+ * member is something else (empty, mixed), so that no expectation is made instead of a wrong one.
+ */
+function promptBatchSize(prompt: unknown): number | null {
+  if (prompt === undefined || typeof prompt === "string") return 1;
+  if (!Array.isArray(prompt) || prompt.length === 0) return null;
+  if (prompt.every((p) => typeof p === "number")) return 1;
+  return prompt.every((p) => typeof p === "string") || prompt.every((p) => Array.isArray(p)) ? prompt.length : null;
+}
+
+/**
+ * The number of choices a chat/completions or legacy completions request asked for, when more
+ * than one; otherwise null. Chat: `n`. Legacy completions: `n` for each prompt of the request (a
+ * batch of two prompts with `n: 2` returns four choices, indexes 0 to 3). The stream accumulator
+ * waits for that many choices to finish before a stream without [DONE] counts as complete, and a
+ * buffered reply must carry exactly that many (M3).
  */
 export function requestedChoiceCount(
   provider: ProviderKind,
   generationRoute: string,
   reqObj: Record<string, unknown> | null
 ): number | null {
-  if (!hasChoiceStream(provider, generationRoute)) return null;
-  const n = reqObj?.n;
-  return typeof n === "number" && Number.isInteger(n) && n > 1 ? n : null;
+  if (!hasChoiceStream(provider, generationRoute) || reqObj === null) return null;
+  const n = reqObj.n;
+  const perPrompt = typeof n === "number" && Number.isInteger(n) && n > 1 ? n : 1;
+  const prompts = /(?:^|\/)chat\/completions$/.test(generationRoute) ? 1 : promptBatchSize(reqObj.prompt);
+  if (prompts === null) return null;
+  const total = perPrompt * prompts;
+  return total > 1 ? total : null;
 }
 
 function extractModelFromRequest(
@@ -751,7 +769,8 @@ function extractModelFromRequest(
  *   scalar. Nothing reliable about usage or completion can be read from it.
  * `generationRoute` is the provider route without the proxy's route prefix (see
  * `healOperationForRoute`); without it, the evidence of whichever operation the body's shape
- * shows is read. `requestedChoices` is the request's `n` (see `requestedChoiceCount`).
+ * shows is read. `requestedChoices` is the number of choices the request asked for (see
+ * `requestedChoiceCount`).
  */
 export type ProviderBodyOutcome =
   | { kind: "readable"; payload: object; usage: TokenUsage; providerError: string | null; generationStatus: GenerationStatus }
