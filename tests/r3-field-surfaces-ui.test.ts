@@ -33,13 +33,14 @@ describe("UI: possible compaction", () => {
 });
 
 describe("UI: compaction figures are measured token counts", () => {
-  it("confirmed: not cached, the re-cache (all of it, measured) and the one-time cost", () => {
+  // Round 7 (7A03): the measured uncached count is shown once and no longer a second time as
+  // "Summary re-cache" (nothing measures how much of it is the summary).
+  it("confirmed: the uncached count (measured, shown once) and the one-time cost", () => {
     expect(compactionFigures(confirmed)).toEqual([
       { label: "Messages", value: "12 → 4" },
       { label: "Replaced", value: "10 · 1 kept" },
       { label: "Still cached", value: "3,000 tok" },
-      { label: "Not cached", value: "9,000 tok" },
-      { label: "Summary re-cache", value: "9,000 tok" },
+      { label: "Uncached after compaction", value: "9,000 tok" },
       { label: "One-time cost", value: "$0.0123" },
     ]);
   });

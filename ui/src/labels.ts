@@ -103,10 +103,12 @@ export function possibleCompactionNote(d: TurnSummary["diagnosis"]): { title: st
 }
 
 /**
- * The inspector's compaction figures. Not cached is observed (prompt tokens not read from cache).
- * A confirmed compaction's re-cache is all of it (the kept prefix was fully served), a measured
- * figure; a possible one has none, its miss is counted as usual. Only an earlier 0.2 development
- * row still marks its re-cache as a byte-share estimate. Rows from before kvdiff 0.2.0 have no
+ * The inspector's compaction figures. The uncached count is observed (prompt tokens not read from
+ * cache) and shown once: "Uncached after compaction" for a confirmed compaction, "Not cached" for
+ * a possible one, whose miss is counted as usual. 7A03: the count is not attributed to the
+ * summary, because nothing measures the summary's part of it (the request can also carry content
+ * appended after the summary). Only an earlier 0.2 development row recorded such a part, as a
+ * byte-share estimate, and it is shown marked as one. Rows from before kvdiff 0.2.0 have no
  * uncachedTokens and keep the single Rewritten figure.
  */
 export function compactionFigures(c: CompactionFacts): Array<{ label: string; value: string }> {
@@ -122,10 +124,8 @@ export function compactionFigures(c: CompactionFacts): Array<{ label: string; va
     { label: "Still cached", value: tok(c.keptPrefixTokens) },
   ];
   if (typeof c.uncachedTokens === "number") {
-    figs.push({ label: "Not cached", value: tok(c.uncachedTokens) });
-    if (confirmed) {
-      figs.push({ label: "Summary re-cache", value: c.attribution === "estimated" ? est(c.rewrittenTokens) : tok(c.rewrittenTokens) });
-    }
+    figs.push({ label: confirmed ? "Uncached after compaction" : "Not cached", value: tok(c.uncachedTokens) });
+    if (confirmed && c.attribution === "estimated") figs.push({ label: "Summary re-cache", value: est(c.rewrittenTokens) });
   } else {
     figs.push({ label: "Rewritten", value: tok(c.rewrittenTokens) });
   }
