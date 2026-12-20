@@ -255,10 +255,12 @@ export interface HealOptions {
   cacheKey?: string;
   /**
    * Pin standalone harness clock fields in system prompts to the baseline turn: a dedicated
-   * field (`Current time: ...`, `Current date and time: ...`) at a line or sentence start, or a
-   * whole line stating the clock (`Today's date is ...`). Never prose such as "only when the
-   * date is ...". Only the value's bytes are replaced, and only when every other character of
-   * the text is identical. See `CLOCK_FIELD_RE` and `CLOCK_LINE_RE`.
+   * field (`Current time: ...`, `Current date and time: ...`) at a line or sentence start whose
+   * whole value is the clock, or a whole line stating the clock (`Today's date is ...`). Never
+   * prose such as "only when the date is ..." or a rule that follows the value ("Current time:
+   * 17:00 or later requires approval"). Only the value's bytes are replaced, and only when every
+   * other character of the text is identical. See `CLOCK_FIELD_RE`, `clockFieldEnds` and
+   * `CLOCK_LINE_RE`.
    */
   healTimestamps?: boolean;
   /** Baseline raw JSON body from the previous turn in this conversation thread. */
@@ -279,13 +281,37 @@ const LINE_START = String.raw`^[ \t]*(?:[-*•][ \t]+)?`;
 
 /**
  * A dedicated clock field: `<label>: <value>` (or `=`) that starts a line or follows a sentence
- * or field boundary (`. `, `! `, `? `, `; `, `| `), and whose value ends the line, the text, or
- * its sentence. `Escalate when Current time: ...` is prose, not a field.
+ * or field boundary (`. `, `! `, `? `, `; `, `| `). `Escalate when Current time: ...` is prose,
+ * not a field. Its value must also END the field; see `clockFieldEnds`.
  */
 const CLOCK_FIELD_RE = new RegExp(
-  String.raw`(?:${LINE_START}|(?<=[.!?;|][ \t]+))(${FIELD_LABEL}[ \t]*[:=][ \t]*)(${CLOCK_VALUE})(?=[.,;]?(?:[ \t]|\r?\n|$))`,
+  String.raw`(?:${LINE_START}|(?<=[.!?;|][ \t]+))(${FIELD_LABEL}[ \t]*[:=][ \t]*)(${CLOCK_VALUE})`,
   "gim"
 );
+
+/** Another clock field right after a `;` or `|` separator (`Current date: X; Current time: Y`). */
+const NEXT_FIELD_RE = new RegExp(String.raw`^[ \t]*[;|][ \t]*${FIELD_LABEL}[ \t]*[:=]`, "i");
+
+/** Words that continue a condition into the next sentence (`17:00. Or later, ...`). */
+const CONTINUATION_RE = /^(?:or|and|but|nor|unless|until|after|before|then|otherwise|onwards|later|earlier|only|except)\b/i;
+
+/**
+ * Whether the clock value ending at `at` is the WHOLE value of its field: nothing follows it on
+ * the line, or only a closing `.`/`;`/`|`, or an unambiguous boundary before more content (a new
+ * sentence that is not a continuation, another field, a table cell). Plain whitespace followed by
+ * prose (`Current time: 17:00 or later requires approval`) is a rule, not a field, and so is a
+ * comma clause.
+ */
+function clockFieldEnds(text: string, at: number): boolean {
+  const lineEnd = text.slice(at).search(/[\r\n\u2028\u2029]/);
+  const rest = lineEnd < 0 ? text.slice(at) : text.slice(at, at + lineEnd);
+  if (/^[ \t]*[.;|]?[ \t]*$/.test(rest)) return true;
+  if (NEXT_FIELD_RE.test(rest)) return true;
+  // A table cell: `| Current time: 09:00 | Model: x |`.
+  if (/^[ \t]+\|[ \t]/.test(rest)) return true;
+  const sentence = /^[.!?][ \t]+(\S.*)$/.exec(rest);
+  return sentence !== null && /^[A-Z<*•-]/.test(sentence[1]) && !CONTINUATION_RE.test(sentence[1]);
+}
 
 /** A whole line that only states the clock: `Today is 2026-12-17.`, `Today's date is ...`. */
 const CLOCK_LINE_RE = new RegExp(String.raw`${LINE_START}(${LINE_LABEL}[ \t]+)(${CLOCK_VALUE})(?=[ \t]*\.?[ \t]*(?:\r?\n|$))`, "gim");
@@ -296,7 +322,9 @@ function clockValueSpans(text: string): Array<[number, number]> {
   for (const re of [CLOCK_FIELD_RE, CLOCK_LINE_RE]) {
     for (const m of text.matchAll(re)) {
       const valueStart = (m.index ?? 0) + m[0].length - m[2].length;
-      spans.push([valueStart, valueStart + m[2].length]);
+      const valueEnd = valueStart + m[2].length;
+      if (re === CLOCK_FIELD_RE && !clockFieldEnds(text, valueEnd)) continue;
+      spans.push([valueStart, valueEnd]);
     }
   }
   spans.sort((a, b) => a[0] - b[0]);
