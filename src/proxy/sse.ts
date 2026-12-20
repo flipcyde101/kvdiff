@@ -114,6 +114,11 @@ export class StreamingUsageSseParser {
     this.parser.push(chunk);
   }
 
+  /** The number of choices the request asked for (OpenAI n); see UsageAccumulator.expectChoices. */
+  expectChoices(n: number): void {
+    this.accumulator.expectChoices?.(n);
+  }
+
   finishUsage(): TokenUsage {
     return this.finish().usage;
   }

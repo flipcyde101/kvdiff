@@ -690,6 +690,27 @@ function safeParseJsonObject(buf: Buffer): Record<string, unknown> | null {
   }
 }
 
+/** OpenAI-compatible routes whose streams carry indexed choices (chat/completions, legacy completions). */
+function hasChoiceStream(provider: ProviderKind, generationRoute: string): boolean {
+  if (provider !== "openai" && provider !== "local-openai") return false;
+  return /^(?:\/v1)?\/(?:chat\/completions|completions)$/.test(generationRoute);
+}
+
+/**
+ * The number of choices a chat/completions or legacy completions request asked for (`n`), when
+ * more than one; otherwise null. The stream accumulator then waits for that many choices to finish
+ * before a stream without [DONE] counts as complete (M3).
+ */
+export function requestedChoiceCount(
+  provider: ProviderKind,
+  generationRoute: string,
+  reqObj: Record<string, unknown> | null
+): number | null {
+  if (!hasChoiceStream(provider, generationRoute)) return null;
+  const n = reqObj?.n;
+  return typeof n === "number" && Number.isInteger(n) && n > 1 ? n : null;
+}
+
 function extractModelFromRequest(
   provider: ProviderKind,
   urlPath: string,
@@ -1501,6 +1522,15 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
           const contentType = String(upstreamRes.headers["content-type"] ?? "").toLowerCase();
           const isSse = contentType.includes("text/event-stream");
           const sseParser = isSse ? new StreamingUsageSseParser(provider) : null;
+          // Parsed once, here or when the turn is recorded.
+          let reqObjMemo: Record<string, unknown> | null | undefined;
+          const requestObject = (): Record<string, unknown> | null =>
+            reqObjMemo === undefined ? (reqObjMemo = safeParseJsonObject(recordedReqBuf)) : reqObjMemo;
+          const route = generationPath(pathname, opts.routePrefix);
+          if (sseParser && hasChoiceStream(provider, route)) {
+            const choices = requestedChoiceCount(provider, route, requestObject());
+            if (choices !== null) sseParser.expectChoices(choices);
+          }
           const sseDecoder = isSse
             ? createStreamingDecompressor(upstreamRes.headers["content-encoding"], maxRequestBytes)
             : null;
@@ -1631,7 +1661,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
               }
 
               registerResponseId(responseId);
-              const currObj = safeParseJsonObject(recordedReqBuf);
+              const currObj = requestObject();
               const model = extractModelFromRequest(provider, normalized, currObj);
               const recordedFp = extractConversationFingerprint(provider, recordedReqBuf, currObj);
               const fingerprint =
