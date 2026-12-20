@@ -66,7 +66,10 @@ section > h2 { font: 500 12px/1.2 var(--mono); letter-spacing: 0.08em; text-tran
 table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 th { text-align: left; font-weight: 500; padding: 12px 12px 8px 0; border-bottom: 1px solid var(--line); }
 td { padding: 12px 12px 12px 0; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; }
-th.num, td.num { text-align: right; }
+th.num, td.num { text-align: right; white-space: nowrap; }
+table.breaks tr:has(+ .excerpt-row) td { border-bottom: 0; padding-bottom: 4px; }
+.excerpt-row td { padding-top: 0; }
+.excerpt-row .excerpt { margin-top: 0; }
 td.path, td code { font: 500 13px/1.4 var(--mono); letter-spacing: 0; }
 td.kind b { font-weight: 600; }
 td .note { display: block; margin-top: 4px; font-size: 13px; color: var(--soft); }
@@ -93,8 +96,12 @@ ul.heal li { padding: 6px 0; color: var(--soft); border-bottom: 1px solid var(--
   table.breaks td { display: flex; justify-content: space-between; gap: 12px; padding: 3px 0; border: 0; text-align: right; }
   table.breaks td.num { text-align: right; }
   table.breaks td::before { content: attr(data-label); flex: none; text-align: left; font: 500 11px/1.6 var(--mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+  table.breaks td > * { min-width: 0; overflow-wrap: anywhere; }
   table.breaks td.kind { display: block; text-align: left; }
   table.breaks td.kind::before { display: block; }
+  table.breaks tr.excerpt-row { padding-top: 0; }
+  table.breaks .excerpt-row td { display: block; text-align: left; }
+  table.breaks .excerpt-row td::before { content: none; }
   .excerpt { grid-template-columns: 1fr; }
 }
 @media print {
@@ -107,7 +114,6 @@ ul.heal li { padding: 6px 0; color: var(--soft); border-bottom: 1px solid var(--
   .stat.hot { box-shadow: none; }
   tr, .excerpt, .stat { break-inside: avoid; }
   a { text-decoration: none; }
-  .foot a::after { content: " (" attr(href) ")"; font-size: 9pt; }
 }
 `;
 
@@ -159,15 +165,16 @@ function breaksTable(m: ShareModel): string {
       if (m.excerptsIncluded) {
         excerpt = b.excerpt
           ? `<div class="excerpt"><div><span class="label">Before</span><pre>${e(b.excerpt.prev)}</pre></div><div><span class="label">After</span><pre>${e(b.excerpt.curr)}</pre></div></div>`
-          : `<span class="note">${e(b.excerptNote ?? "no excerpt")}</span>`;
+          : `<span class="note">Turn ${b.turn}: ${e(b.excerptNote ?? "no excerpt")}</span>`;
       }
       return (
         `<tr><td class="num" data-label="Turn">${b.turn}</td>` +
-        `<td class="kind" data-label="What broke"><b>${kindName}</b>${note}${excerpt}</td>` +
+        `<td class="kind" data-label="What broke"><b>${kindName}</b>${note}</td>` +
         `<td class="num" data-label="Byte">${b.byteOffset === null ? "–" : fmtInt(b.byteOffset)}</td>` +
         `<td class="path" data-label="JSON path">${where}</td>` +
         `<td class="num" data-label="Re-read">${fmtInt(b.tokens)} tok</td>` +
-        `<td class="num ${b.costUnknown ? "unknown" : "hot-text"}" data-label="Cost">${e(b.costText)}</td></tr>`
+        `<td class="num ${b.costUnknown ? "unknown" : "hot-text"}" data-label="Cost">${e(b.costText)}</td></tr>` +
+        (excerpt ? `<tr class="excerpt-row"><td colspan="6">${excerpt}</td></tr>` : "")
       );
     })
     .join("");
