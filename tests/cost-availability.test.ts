@@ -295,8 +295,8 @@ describe("H3: CLI and JSON presentation", () => {
   });
 });
 
-describe("M15: rows recorded before cost status are unavailable, not $0", () => {
-  it("migrates a legacy database: cloud rows become legacy/null, local rows stay a real $0", () => {
+describe("M15: rows recorded before cost status are never a stand-in $0", () => {
+  it("migrates a legacy database: cloud rows are repriced with the current table, local rows stay a real $0", () => {
     const dir = mkdtempSync(join(tmpdir(), "kvdiff-legacy-cost-"));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
     const dbPath = join(dir, "legacy.db");
@@ -329,21 +329,24 @@ describe("M15: rows recorded before cost status are unavailable, not $0", () => 
     const store = new KvStore(dbPath);
     cleanups.push(() => store.close());
     const turns = store.getSessionTurnSummaries("old");
-    expect(turns.map((t) => t.costStatus)).toEqual(["legacy", "legacy", "local"]);
-    expect(turns[0].costUsd).toBeNull();
-    expect(turns[1].costUsd).toBeNull();
-    expect(turns[1].diagnosis.wastedUsd).toBeNull();
+    // The 0.1.x figures (0.0123, 0.02, wasted 0.004) came from an older rate table and are never shown;
+    // the rows are repriced with the current dated table (claude-sonnet-4-5: $3 in, $0.30 read, $15 out).
+    const sonnetCost = (1_000 * 3 + 9_000 * 0.3 + 50 * 15) / 1e6;
+    expect(turns.map((t) => t.costStatus)).toEqual(["priced", "priced", "local"]);
+    expect(turns[0].costUsd).toBeCloseTo(sonnetCost, 12);
+    expect(turns[1].costUsd).toBeCloseTo(sonnetCost, 12);
+    expect(turns[1].diagnosis.wastedUsd).toBeCloseTo((1_000 * 2.7) / 1e6, 12);
     expect(turns[1].diagnosis.wastedTokens).toBe(1_000);
     expect(turns[2].costUsd).toBe(0);
 
     const s = store.getSessionSummary("old")!;
-    expect(s.cacheReadCostUsd).toBe(0); // only the local turn is priced, at a real $0
-    expect(s.knownCostUsd).toBe(0);
-    expect(s.totalCostUsd).toBeNull();
-    expect(s.unpricedByReason).toEqual({ unpriced: 0, unmeasured: 0, legacy: 2 });
-    expect(s.priceCoverage).toBeCloseTo(1 / 3, 10);
-    expect(s.knownWastedUsd).toBe(0);
-    expect(s.unpricedWasteTurnCount).toBe(1);
+    expect(s.cacheReadCostUsd).toBeCloseTo((2 * 9_000 * 0.3) / 1e6, 12);
+    expect(s.knownCostUsd).toBeCloseTo(2 * sonnetCost, 12);
+    expect(s.totalCostUsd).toBeCloseTo(2 * sonnetCost, 12);
+    expect(s.unpricedByReason).toEqual({ unpriced: 0, unmeasured: 0, legacy: 0 });
+    expect(s.priceCoverage).toBe(1);
+    expect(s.knownWastedUsd).toBeCloseTo((1_000 * 2.7) / 1e6, 12);
+    expect(s.unpricedWasteTurnCount).toBe(0);
 
     // A new turn on the migrated database is priced normally.
     store.recordTurn(turn("old", 4, { provider: "anthropic", model: "claude-sonnet-4-5", costUsd: 0.03 }));

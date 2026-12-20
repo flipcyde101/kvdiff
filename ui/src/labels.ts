@@ -74,7 +74,7 @@ function plural(n: number, one: string, many = `${one}s`): string {
 const UNPRICED_REASON: Record<string, string> = {
   unpriced: "no verified rate for this model",
   unmeasured: "usage counters incomplete",
-  legacy: "recorded before kvdiff 0.2 pricing",
+  legacy: "recorded before kvdiff 0.2 without repriceable usage",
 };
 
 /** One turn's cost: dollars, a labelled local $0, or "Price unknown" with the reason. Never a fake $0. */

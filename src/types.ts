@@ -153,7 +153,8 @@ export interface CacheDiagnosis {
  * - local: local inference (local-openai, local/ ollama/ vllm/ models), a real $0.
  * - unpriced: cloud model without a verified rate (cost unknown, not free).
  * - unmeasured: the provider did not report every counter needed to price the turn.
- * - legacy: recorded before kvdiff 0.2 priced turns with a dated rate table; cost not reconstructed.
+ * - legacy: recorded before kvdiff 0.2 and could not be repriced (its stored usage lacks the counters
+ *   or its model is empty). Other pre-0.2 rows are repriced on open with the current dated table.
  * Only priced and local turns carry a cost; the others have costUsd null.
  */
 export type CostStatus = "priced" | "local" | "unpriced" | "unmeasured" | "legacy";

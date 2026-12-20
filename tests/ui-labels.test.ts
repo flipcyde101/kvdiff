@@ -69,7 +69,7 @@ describe("H3: UI cost labels", () => {
     expect(turnCostLabel(turn(null, "unpriced"))).toEqual({ text: "Price unknown", note: "no verified rate for this model" });
     expect(turnCostLabel(turn(null, "unmeasured")).text).toBe("Price unknown");
     expect(turnCostLabel(turn(null, "unmeasured")).note).toBe("usage counters incomplete");
-    expect(turnCostLabel(turn(null, "legacy")).note).toBe("recorded before kvdiff 0.2 pricing");
+    expect(turnCostLabel(turn(null, "legacy")).note).toBe("recorded before kvdiff 0.2 without repriceable usage");
   });
 
   it("local inference is a labelled real $0, a priced turn shows dollars", () => {

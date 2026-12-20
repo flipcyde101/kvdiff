@@ -6,7 +6,7 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import type { BodyStatus, CacheDiagnosis, CostStatus, GenerationStatus, ProviderKind, SessionSummary, TokenUsage, TurnRecord, TurnSummary } from "./types.js";
 import { extractConversationFingerprint, type ConversationFingerprint } from "./diff/thread.js";
 import { costStatusFor, estimateCost, isCostAvailable } from "./pricing.js";
-import { cacheTtlPolicy } from "./diff/diagnose.js";
+import { cacheTtlMs, cacheTtlPolicy } from "./diff/diagnose.js";
 
 const GZIP_MIN_BYTES = 256;
 const GENERATION_STATUSES: ReadonlySet<string> = new Set<GenerationStatus>(["complete", "provider_error", "unterminated"]);
@@ -358,6 +358,7 @@ export class KvStore {
       this.backfillFingerprints();
       this.db.exec("PRAGMA user_version = 2;");
     }
+    this.repriceLegacyTurns();
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_turns_session_first_user
         ON turns (session_id, first_user_hash, turn_index DESC);
@@ -394,6 +395,90 @@ export class KvStore {
         if (body === null || body.length === 0) continue;
         const fp = extractConversationFingerprint(r.provider as ProviderKind, Buffer.from(body, "utf8"));
         update.run(fp.explicitKey, fp.firstUserHash, fp.systemHash, fp.messageCount, fp.previousResponseId ?? null, r.id);
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  /**
+   * Rows saved before kvdiff 0.2 (cost status legacy, or NULL when an older build wrote into a
+   * migrated database) carry usage and a model but were priced by an older, unverified rate table.
+   * Reprice them with the current dated table, at the time each turn was recorded: priced, local,
+   * unpriced (no verified rate) or unmeasured (counters missing). A row stays legacy only when its
+   * usage JSON lacks the counters or its model is empty. A miss's dollar loss is rebuilt from its
+   * stored re-read token count; a break recorded without one gets an unknown (null) loss. Runs on
+   * every open; repriced rows are never legacy again, so it only touches rows still unresolved.
+   */
+  private repriceLegacyTurns(): void {
+    const rows = this.db
+      .prepare(`
+        SELECT id, provider, model, usage_json, diagnosis_json, timestamp_ms, raw_request_body, raw_request_body_gz
+        FROM turns WHERE cost_status IS NULL OR cost_status = 'legacy'
+      `)
+      .all() as unknown as Array<{
+      id: number;
+      provider: string;
+      model: string;
+      usage_json: string;
+      diagnosis_json: string;
+      timestamp_ms: number;
+      raw_request_body: string;
+      raw_request_body_gz: Uint8Array | null;
+    }>;
+    if (rows.length === 0) return;
+    const update = this.db.prepare(`
+      UPDATE turns SET cost_status = ?, cost_usd = ?, cache_read_cost_usd = ?, cache_write_cost_usd = ?,
+        uncached_input_cost_usd = ?, wasted_usd = ?, diagnosis_json = ?
+      WHERE id = ?
+    `);
+    const NO_LOSS_KINDS = new Set(["NONE", "FIRST_TURN", "USAGE_UNAVAILABLE", "PREFIX_TOO_SHORT"]);
+    this.db.exec("BEGIN");
+    try {
+      for (const r of rows) {
+        const usage = parseLegacyUsage(r.usage_json);
+        const model = typeof r.model === "string" ? r.model.trim() : "";
+        if (!usage || model.length === 0) continue;
+        const provider = r.provider as ProviderKind;
+        const status = costStatusFor(model, provider, usage);
+        let diagnosis: CacheDiagnosis;
+        try {
+          diagnosis = JSON.parse(r.diagnosis_json) as CacheDiagnosis;
+        } catch {
+          continue;
+        }
+        let ttl1h = false;
+        if (provider === "anthropic" && usage.cacheWriteTokens > 0) {
+          const body = decodeStoredBody(r.raw_request_body, r.raw_request_body_gz);
+          // Same rule as a live turn: a request asking for a 1h breakpoint bills unsplit writes at the 1h rate.
+          ttl1h = body ? cacheTtlMs(provider, parseObject(body)) === 60 * 60_000 : false;
+        }
+        const atMs = Number(r.timestamp_ms);
+        const known = isCostAvailable(status);
+        const est = estimateCost(model, usage, 0, { provider, ttl1h, atMs });
+        if (known) {
+          const lost = diagnosis.wastedTokens;
+          if (typeof lost === "number" && Number.isFinite(lost)) {
+            diagnosis.wastedUsd =
+              lost > 0
+                ? estimateCost(model, usage, usage.cacheReadTokens + lost, { provider, ttl1h, atMs }).wastedUsd
+                : 0;
+          } else if (!NO_LOSS_KINDS.has(diagnosis.kind)) {
+            diagnosis.wastedUsd = null;
+          }
+        }
+        update.run(
+          status,
+          known ? est.costUsd : 0,
+          known ? est.cacheReadCostUsd : 0,
+          known ? est.cacheWriteCostUsd : 0,
+          known ? est.inputCostUsd : 0,
+          known ? (diagnosis.wastedUsd ?? 0) : 0,
+          JSON.stringify(diagnosis),
+          r.id
+        );
       }
       this.db.exec("COMMIT");
     } catch (err) {
@@ -1073,6 +1158,25 @@ function hydrateTurnSummary(row: RawTurnSummaryRow): TurnSummary {
         ? (row.generation_status as GenerationStatus)
         : "complete",
   };
+}
+
+/** Usage stored by kvdiff 0.1.x, or null when it lacks a counter a price needs. */
+function parseLegacyUsage(raw: string): TokenUsage | null {
+  let u: unknown;
+  try {
+    u = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!u || typeof u !== "object" || Array.isArray(u)) return null;
+  const rec = u as Record<string, unknown>;
+  const count = (k: string): boolean => typeof rec[k] === "number" && Number.isFinite(rec[k]) && (rec[k] as number) >= 0;
+  if (!["inputTokens", "cacheReadTokens", "cacheWriteTokens", "outputTokens"].every(count)) return null;
+  const usage = rec as unknown as TokenUsage;
+  if (!count("totalPromptTokens")) {
+    usage.totalPromptTokens = usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens;
+  }
+  return usage;
 }
 
 function parseObject(raw: string): Record<string, unknown> | null {
