@@ -291,6 +291,18 @@ function validatePruneOptions(parsed: ParsedArgs, keepProvided: boolean): void {
   }
 }
 
+/**
+ * Startup status derived from every flag that can change forwarded requests. Only reports
+ * passthrough when none of them is on; otherwise names each enabled transformation.
+ */
+export function describeRequestMutations(flags: { heal: boolean; healCacheKey: boolean; healTimestamps: boolean }): string {
+  const active: string[] = [];
+  if (flags.heal) active.push("tool/schema canonicalization (--heal)");
+  if (flags.healTimestamps) active.push("timestamp pinning (--heal-timestamps)");
+  if (flags.healCacheKey) active.push("prompt_cache_key injection (--heal-cache-key)");
+  return active.length === 0 ? "passthrough, requests forwarded unmodified" : `HEAL ON: ${active.join(", ")}`;
+}
+
 export interface SessionReportPayload {
   schemaVersion: 1;
   session: SessionSummary;
@@ -560,7 +572,7 @@ export async function main(
         },
       });
       try {
-        console.log(`[kvdiff] Listening on ${proxy.url} (${args.heal ? "HEAL ON" : "strict passthrough"})`);
+        console.log(`[kvdiff] Listening on ${proxy.url} (${describeRequestMutations(args)})`);
         console.log(`[kvdiff] Waterfall UI: ${proxy.url}`);
         if (args.mode === "serve") {
           console.log(`[kvdiff] Point clients via ANTHROPIC_BASE_URL=${proxy.url} | OPENAI_BASE_URL=${proxy.url}/v1 | GOOGLE_GEMINI_BASE_URL=${proxy.url}`);
@@ -604,7 +616,7 @@ export async function main(
       });
 
       process.stderr.write(
-        `[kvdiff] Wrapping \`${cmdLabel}\` via ${proxy.url} (${args.heal ? "HEAL ON" : "passthrough"})\n`
+        `[kvdiff] Wrapping \`${cmdLabel}\` via ${proxy.url} (${describeRequestMutations(args)})\n`
       );
 
       let exitCode = 0;
