@@ -1141,8 +1141,14 @@ export interface DrainScope {
 
 export async function createProxyServer(opts: ProxyServerOptions): Promise<{
   server: http.Server;
+  /** Where the listener is bound: `http://<host>:<port>`. A wildcard host is not a connectable address. */
   url: string;
-  /** Link that opens the UI and signs the browser in: `<url>/?token=<accessToken>`. */
+  /**
+   * The address a client on this machine connects to (N21): `url`, or the loopback address of the
+   * same listener when the host is a wildcard (`0.0.0.0` -> `127.0.0.1`, `::` -> `[::1]`).
+   */
+  clientUrl: string;
+  /** Link that opens the UI and signs the browser in: `<clientUrl>/?token=<accessToken>`. */
   uiUrl: string;
   /** Per-launch session API token (cookie or `Authorization: Bearer`). */
   accessToken: string;
@@ -2124,14 +2130,17 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
   listenerPort = boundPort;
   const formattedHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
   const normHost = normalizeHostLiteral(host);
-  // A browser cannot open a wildcard address; the loopback name reaches the same listener.
-  const uiHost = normHost === "0.0.0.0" || normHost === "::" ? "127.0.0.1" : formattedHost;
+  // Nothing can connect to a wildcard address (Windows refuses it; a browser cannot open it): the
+  // loopback address of the same family reaches the same listener.
+  const clientHost = normHost === "0.0.0.0" ? "127.0.0.1" : normHost === "::" ? "[::1]" : formattedHost;
+  const clientUrl = `http://${clientHost}:${boundPort}`;
 
   return {
     server,
     port: boundPort,
     url: `http://${formattedHost}:${boundPort}`,
-    uiUrl: `http://${uiHost}:${boundPort}/?${TOKEN_QUERY_PARAM}=${accessToken}`,
+    clientUrl,
+    uiUrl: `${clientUrl}/?${TOKEN_QUERY_PARAM}=${accessToken}`,
     accessToken,
     drainRecordings,
     close: async (closeOpts?: { drainTimeoutMs?: number }) => {

@@ -1,5 +1,6 @@
 import { homedir } from "node:os";
 import { realpathSync } from "node:fs";
+import { isIPv6 } from "node:net";
 import { basename, join, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
@@ -229,7 +230,9 @@ Usage:
 
 Options:
   --port <n>                      Local port (default: 4318)
-  --host <addr>                   Bind host (default: 127.0.0.1)
+  --host <addr>                   Bind host (default: 127.0.0.1): a host name or IP address. With a
+                                  wildcard (0.0.0.0, ::) kvdiff listens on every interface; the
+                                  wrapped command and the printed links use its loopback address
   --heal                          Opt-in: reorder tool definitions by name (lossless)
   --heal-cache-key                Opt-in: inject stable prompt_cache_key (OpenAI chat/responses)
   --heal-timestamps               Opt-in: pin whole clock lines (a line that is only "Current time: ...")
@@ -440,7 +443,7 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env):
       parsed.port = port;
       parsed.portProvided = true;
     } else if (arg === "--host") {
-      parsed.host = requireValue("--host", ++i);
+      parsed.host = parseHostOption(requireValue("--host", ++i));
     } else if (arg === "--db") {
       parsed.dbPath = requireValue("--db", ++i);
     } else if (arg === "--upstream-anthropic") {
@@ -499,6 +502,20 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env):
   }
 
   return parsed;
+}
+
+/**
+ * --host: a host name or an IP address (IPv6 with or without brackets), never blank, a URL or a
+ * host:port pair (N21). A blank host used to start a listener whose UI refused every request.
+ */
+function parseHostOption(raw: string): string {
+  const value = raw.trim();
+  const bare = value.startsWith("[") && value.endsWith("]") ? value.slice(1, -1) : value;
+  const valid = bare.includes(":") ? isIPv6(bare.split("%")[0]) && !/[\s/]/.test(bare) : /^[A-Za-z0-9._-]+$/.test(bare);
+  if (!valid) {
+    throw new Error(`Invalid --host ${JSON.stringify(raw)}: expected a host name or IP address, e.g. 127.0.0.1, localhost or ::1`);
+  }
+  return value;
 }
 
 /** The commands named by a word (`kvdiff serve`); `--demo` and `-- <command>` are the other two. */
@@ -1141,7 +1158,11 @@ export async function main(
         log(`[kvdiff] Waterfall UI: ${signInLine(proxy, tokenFile, isInteractive("stdout"))}`);
         log(`[kvdiff] Session API token for scripts: ${tokenFile} (send as Authorization: Bearer <token>)`);
         if (args.mode === "serve") {
-          log(`[kvdiff] Point clients via ANTHROPIC_BASE_URL=${proxy.url} | OPENAI_BASE_URL=${proxy.url}/v1 | GOOGLE_GEMINI_BASE_URL=${proxy.url}`);
+          // N21: a wildcard bind address is not one a client can connect to.
+          log(
+            `[kvdiff] Point clients via ANTHROPIC_BASE_URL=${proxy.clientUrl} | OPENAI_BASE_URL=${proxy.clientUrl}/v1 | GOOGLE_GEMINI_BASE_URL=${proxy.clientUrl}` +
+              (proxy.clientUrl === proxy.url ? "" : " (on this machine; from another one, use this machine's address)")
+          );
         }
         await untilShutdown();
       } finally {
@@ -1187,7 +1208,7 @@ export async function main(
       });
 
       process.stderr.write(
-        `[kvdiff] Wrapping \`${cmdLabel}\`${hiddenArgs > 0 ? ` (${hiddenArgs} argument${hiddenArgs === 1 ? "" : "s"} not shown)` : ""} via ${proxy.url} (${describeRequestMutations(args)})\n` +
+        `[kvdiff] Wrapping \`${cmdLabel}\`${hiddenArgs > 0 ? ` (${hiddenArgs} argument${hiddenArgs === 1 ? "" : "s"} not shown)` : ""} via ${proxy.clientUrl} (${describeRequestMutations(args)})\n` +
           `[kvdiff] Live UI for this run: ${signInLine(proxy, tokenFile, isInteractive("stderr"))}\n`
       );
 
@@ -1198,7 +1219,7 @@ export async function main(
       try {
         exitCode = await runWrappedCommand({
           command: args.wrappedCommand,
-          proxyUrl: proxy.url,
+          proxyUrl: proxy.clientUrl,
           sessionId,
           env,
         });
