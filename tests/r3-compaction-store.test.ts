@@ -20,6 +20,17 @@ function record(store: KvStore, provider: ProviderKind, model: string, body: unk
   const fp = extractConversationFingerprint(provider, raw);
   clock += 15_000;
   const at = clock;
+  // The proxy hands the store its pure diagnosis, which a compaction comparison needs (S02).
+  const diagnose = (prev: TurnRecord | null) =>
+    diagnoseCacheBreak({
+      provider,
+      prevTurn: prev,
+      currBody: raw,
+      currModel: model,
+      currTimestampMs: at + 200,
+      currRequestStartMs: at,
+      currUsage: usage,
+    });
   return store.recordTurnAtomic(
     "s",
     provider,
@@ -37,18 +48,10 @@ function record(store: KvStore, provider: ProviderKind, model: string, body: unk
       healed: false,
       healChanges: [],
       usage,
-      diagnosis: diagnoseCacheBreak({
-        provider,
-        prevTurn: prev,
-        currBody: raw,
-        currModel: model,
-        currTimestampMs: at + 200,
-        currRequestStartMs: at,
-        currUsage: usage,
-      }),
+      diagnosis: diagnose(prev),
       rawRequestBody: raw.toString("utf8"),
     }),
-    { requestStartedMs: at }
+    { requestStartedMs: at, diagnose }
   );
 }
 

@@ -81,7 +81,8 @@ const longUsage: TokenUsage = { inputTokens: 100, cacheReadTokens: 120_000, cach
 const partialUsage: TokenUsage = { inputTokens: 800, cacheReadTokens: 45_000, cacheWriteTokens: 37_000, outputTokens: 50, totalPromptTokens: 82_800 };
 
 for (const judge of [false, true]) {
-  describe(`F01 (${judge ? "with" : "without"} a pure judge): a genuine continuation with a partial prefix loss keeps its loss`, () => {
+  // Without a pure judge the store offers no compaction comparison (S02, round 6): see r6-builder-baseline.
+  if (judge) describe(`F01 (with a pure judge): a genuine continuation with a partial prefix loss keeps its loss`, () => {
     it("recorded as an ordinary miss against the long predecessor, with the possible-compaction note", () => {
       const store = newStore();
       const t1 = record({ store, provider: "anthropic", model: claude, body: { ...KEYED, model: claude, system, tools: bigTools, messages: history(20) }, usage: longUsage, judge });

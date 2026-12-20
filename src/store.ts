@@ -1088,11 +1088,10 @@ export class KvStore {
    * Atomically selects the baseline turn, runs the caller's builder to produce diagnosis/cost,
    * assigns the next sequential turnIndex, and inserts the turn inside one SQLite transaction.
    *
-   * `buildTurn` is called exactly once (F06). When the selection has a provisional compaction
-   * comparison, it is resolved first (see resolveBaseline): with `options.diagnose`, a side-effect
-   * free diagnosis of this request against a given baseline, before the build; without it, the
-   * build runs against the candidate and, when the candidate is rejected, the store re-diagnoses
-   * the built request against the ordinary baseline from the turn's own fields.
+   * `buildTurn` is called exactly once (F06), with the final baseline (S02). A provisional
+   * compaction comparison is resolved before the build with `options.diagnose`, a side-effect free
+   * diagnosis of this request against a given baseline (see resolveBaseline). Without it the store
+   * cannot judge the candidate, so it uses the ordinary selection: no compaction comparison.
    */
   recordTurnAtomic(
     sessionId: string,
@@ -1114,22 +1113,10 @@ export class KvStore {
       });
       const { unreliableCandidates } = selection;
       const turnIndex = this.getNextTurnIndex(sessionId);
-      let built: NewTurn;
-      let prevTurn: TurnRecord | null;
-      if (selection.compactionCandidate && options?.diagnose) {
-        prevTurn = resolveBaseline(selection, options.diagnose);
-        built = buildTurn(prevTurn, turnIndex);
-      } else if (selection.compactionCandidate) {
-        built = buildTurn(selection.compactionCandidate, turnIndex);
-        prevTurn = selection.compactionCandidate;
-        if (!keepsCompactionComparison(built.diagnosis)) {
-          prevTurn = selection.turn;
-          built = { ...built, diagnosis: rediagnose(built, prevTurn) };
-        }
-      } else {
-        prevTurn = selection.turn;
-        built = buildTurn(prevTurn, turnIndex);
-      }
+      // The builder runs once, against the final baseline (S02): a provisional compaction comparison
+      // is resolved first with the caller's pure diagnosis, and without one it is not offered.
+      const prevTurn = options?.diagnose ? resolveBaseline(selection, options.diagnose) : selection.turn;
+      let built = buildTurn(prevTurn, turnIndex);
       // A truncated search is recorded whatever the diagnosis (R10).
       if (selection.searchTruncated) built = { ...built, diagnosis: { ...built.diagnosis, baselineSearchTruncated: true } };
       if (unreliableCandidates !== null && prevTurn === null && built.diagnosis.kind === "FIRST_TURN") {
@@ -1920,19 +1907,6 @@ export function resolveBaseline(
 ): TurnRecord | null {
   if (sel.compactionCandidate && keepsCompactionComparison(diagnose(sel.compactionCandidate))) return sel.compactionCandidate;
   return sel.turn;
-}
-
-/** The built request diagnosed against another baseline, from the turn's own fields (no caller state). */
-function rediagnose(turn: NewTurn, prevTurn: TurnRecord | null): CacheDiagnosis {
-  return diagnoseCacheBreak({
-    provider: turn.provider,
-    prevTurn,
-    currBody: Buffer.from(turn.rawRequestBody, "utf8"),
-    currModel: turn.model,
-    currTimestampMs: turn.timestampMs,
-    currUsage: turn.usage,
-    currRequestStartMs: turn.requestStartedMs,
-  });
 }
 
 /** Null out a dollar loss the turn's cost status cannot back (unknown price, unmeasured, legacy). */

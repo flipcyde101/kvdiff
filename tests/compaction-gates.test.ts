@@ -22,6 +22,17 @@ const history = Array.from({ length: 12 }, (_, i) => ({ role: i % 2 === 0 ? "use
 function record(store: KvStore, sessionId: string, body: unknown, usage: TokenUsage, atMs: number): TurnRecord {
   const raw = Buffer.from(JSON.stringify(body), "utf8");
   const fp = extractConversationFingerprint("anthropic", raw);
+  // The proxy hands the store its pure diagnosis, which a compaction comparison needs (S02).
+  const diagnose = (prev: TurnRecord | null) =>
+    diagnoseCacheBreak({
+      provider: "anthropic",
+      prevTurn: prev,
+      currBody: raw,
+      currModel: model,
+      currTimestampMs: atMs,
+      currRequestStartMs: atMs,
+      currUsage: usage,
+    });
   return store.recordTurnAtomic(
     sessionId,
     "anthropic",
@@ -40,18 +51,10 @@ function record(store: KvStore, sessionId: string, body: unknown, usage: TokenUs
       healChanges: [],
       usage,
       costUsd: null,
-      diagnosis: diagnoseCacheBreak({
-        provider: "anthropic",
-        prevTurn: prev,
-        currBody: raw,
-        currModel: model,
-        currTimestampMs: atMs,
-        currRequestStartMs: atMs,
-        currUsage: usage,
-      }),
+      diagnosis: diagnose(prev),
       rawRequestBody: raw.toString("utf8"),
     }),
-    { requestStartedMs: atMs }
+    { requestStartedMs: atMs, diagnose }
   );
 }
 
