@@ -155,6 +155,31 @@ describe("H3: an entirely unmeasured session never prints a $0.00 loss", () => {
   });
 });
 
+describe("H3 / N06: a known subtotal is labelled partial, and estimated prices say so", () => {
+  it("a $0 warm-up beside a failed and an unmeasured generation is not an unqualified $0.00", () => {
+    const store = memStore();
+    store.createSession({ id: "mx", label: "mx", healed: false });
+    store.recordTurn(turn("mx", 1));
+    store.recordTurn(turn("mx", 2, { generationStatus: "provider_error", wastedUsd: null }));
+    const unmeasured: TokenUsage = { ...usage(0, 0), usageAvailable: false, reported: { prompt: false, cacheRead: false, cacheWrite: false, output: true } };
+    store.recordTurn(turn("mx", 3, { usage: unmeasured, kind: "USAGE_UNAVAILABLE", wastedUsd: null }));
+    expect(store.getSessionSummary("mx")!.totalWastedUsd).toBeNull();
+    const summary = formatExitSummary(store.getSessionTurnSummaries("mx"), "ui");
+    expect(summary).not.toMatch(/Wasted: \$0\.00(?! known)/);
+    expect(summary).toContain("Wasted: $0.00 known + 2 turns unmeasured or unpriced (partial)");
+  });
+
+  it("an estimate resting on an assumption is marked in the spend and on the turn line", () => {
+    const store = memStore();
+    const t = store.recordTurn(
+      turn("es", 2, { provider: "anthropic", model: "claude-sonnet-4-5", usage: usage(71_000, 10_000, { cacheWriteTokens: 60_000, cacheWrite5mTokens: 20_000, cacheWrite1hTokens: 80_000 }) })
+    );
+    expect(t.costUncertainReasons?.length).toBeGreaterThan(0);
+    expect(formatExitSummary(store.getSessionTurnSummaries("es"), "ui")).toContain("(estimated: 1 turn rests on an assumption)");
+    expect(formatTurnLine(t)).toContain("estimated");
+  });
+});
+
 describe("Compaction re-cache is reported apart from the loss to misses", () => {
   it("keeps COMPACTED out of wasted dollars and tokens and exposes it separately (SQL and incremental)", () => {
     const store = memStore();

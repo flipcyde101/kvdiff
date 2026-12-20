@@ -44,13 +44,20 @@ function formatLocation(d: CacheDiagnosis): string {
   return `at ${d.jsonPath ?? "$"} (byte ${d.byteOffset ?? 0})`;
 }
 
+/** The turn's price rests on an assumption (contradictory or missing counters; see costUncertainReasons). */
+function estimated(turn: TurnSummary): boolean {
+  return turn.costUsd !== null && (turn.costUncertainReasons?.length ?? 0) > 0;
+}
+
 /** One stderr line per recorded turn in serve mode. */
 export function formatTurnLine(turn: TurnSummary): string {
   const d = turn.diagnosis;
   const parts = [
     `[kvdiff] Turn #${turn.turnIndex} (${turn.provider}/${turn.model})`,
     d.cacheHitRate === null ? "Hit n/a (usage incomplete)" : `Hit ${Math.round(d.cacheHitRate * 100)}%`,
-    turn.costUsd === null ? "price unknown" : `$${turn.costUsd.toFixed(4)}${turn.costStatus === "local" ? " (local)" : ""}`,
+    turn.costUsd === null
+      ? "price unknown"
+      : `$${turn.costUsd.toFixed(4)}${turn.costStatus === "local" ? " (local)" : ""}${estimated(turn) ? " (estimated)" : ""}`,
   ];
   if (!isComplete(turn)) {
     // Preliminary counters: shown, but never a measured hit, loss or break.
@@ -100,6 +107,9 @@ export function formatExitSummary(turns: TurnSummary[], uiUrl: string): string {
     pricedTurns.length === 0
       ? `price unknown (${unpricedTurns} ${unpricedTurns === 1 ? "turn" : "turns"})`
       : `$${knownCost.toFixed(4)}${unpricedTurns > 0 ? ` known + ${unpricedTurns} unpriced ${unpricedTurns === 1 ? "turn" : "turns"}` : ""}`;
+  const estimatedTurns = pricedTurns.filter(estimated).length;
+  const estimateText =
+    estimatedTurns > 0 ? ` (estimated: ${estimatedTurns} ${estimatedTurns === 1 ? "turn rests" : "turns rest"} on an assumption)` : "";
   // A dollar loss is known only where the store kept a figure; an unmeasured or unpriced turn is
   // never a stand-in $0.
   // A compaction's expected re-cache is reported on its own line, not as a loss.
@@ -110,10 +120,17 @@ export function formatExitSummary(turns: TurnSummary[], uiUrl: string): string {
   const unpricedMisses = measured.filter(
     (t) => t.diagnosis.kind !== "COMPACTED" && t.diagnosis.wastedUsd === null && (t.diagnosis.wastedTokens ?? 0) > 0
   ).length;
+  // Any turn whose loss is unknown makes the known figure a partial subtotal (H3), even when none of
+  // them is a priced-out miss with a token count (failed or unmeasured generations).
+  const otherUnknown = Math.max(0, wasteUnknownTurns - unpricedMisses);
   const wastedText =
     wasteKnownTurns.length === 0
       ? `unknown (${wasteUnknownTurns} ${wasteUnknownTurns === 1 ? "turn" : "turns"} unmeasured or unpriced)`
-      : `$${knownWasted.toFixed(2)}${unpricedMisses > 0 ? ` known + ${unpricedMisses} unpriced ${unpricedMisses === 1 ? "miss" : "misses"}` : ""}`;
+      : `$${knownWasted.toFixed(2)}` +
+        (unpricedMisses > 0 ? ` known + ${unpricedMisses} unpriced ${unpricedMisses === 1 ? "miss" : "misses"}` : "") +
+        (otherUnknown > 0
+          ? `${unpricedMisses > 0 ? "" : " known"} + ${otherUnknown} ${otherUnknown === 1 ? "turn" : "turns"} unmeasured or unpriced (partial)`
+          : "");
   const lossMeasured = measured.filter((t) => t.diagnosis.kind !== "COMPACTED");
   const totalRereadTokens = lossMeasured.reduce((acc, t) => acc + (t.diagnosis.wastedTokens ?? 0), 0);
   const totalRereadMs = lossMeasured.reduce((acc, t) => acc + (t.diagnosis.wastedMs ?? 0), 0);
@@ -126,7 +143,7 @@ export function formatExitSummary(turns: TurnSummary[], uiUrl: string): string {
 
   const lines = [
     "",
-    `[kvdiff] Session complete: ${count} turns | Weighted Cache Hit: ${hitText} | Spend: ${spendText} | Wasted: ${wastedText}`,
+    `[kvdiff] Session complete: ${count} turns | Weighted Cache Hit: ${hitText} | Spend: ${spendText}${estimateText} | Wasted: ${wastedText}`,
   ];
 
   if (totalRereadTokens > 0) {
