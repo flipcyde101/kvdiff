@@ -87,7 +87,7 @@ describe("Phase 1: Correctness, Privacy, Routing, and --heal", () => {
     });
     expect(resp.status).toBe(200);
     await resp.text();
-    expect(await proxy.drainRecordings(3000)).toEqual({ drained: true, pending: 0 });
+    expect(await proxy.drainRecordings(3000)).toEqual({ drained: true, pending: 0, failed: 0, unreadable: 0 });
 
     // HTTP turns endpoint must NOT expose rawRequestBody
     const apiResp = await fetch(`${proxy.url}/__kvdiff/api/sessions/s-privacy/turns`, {
@@ -193,7 +193,7 @@ describe("Phase 1: Correctness, Privacy, Routing, and --heal", () => {
       await r.text();
     }
 
-    expect(await proxy.drainRecordings(3000)).toEqual({ drained: true, pending: 0 });
+    expect(await proxy.drainRecordings(3000)).toEqual({ drained: true, pending: 0, failed: 0, unreadable: 0 });
     expect(seenPaths).toEqual(["/v1/files", "/v1/batches", "/v1/embeddings", "/v1/chat/completions"]);
     const turns = store.getSessionTurns("s-allow");
     expect(turns).toHaveLength(1);
@@ -301,7 +301,7 @@ describe("Phase 1: Correctness, Privacy, Routing, and --heal", () => {
     })();
     await expect(rest).rejects.toThrow();
 
-    expect(await proxy.drainRecordings(3000)).toEqual({ drained: true, pending: 0 });
+    expect(await proxy.drainRecordings(3000)).toEqual({ drained: true, pending: 0, failed: 0, unreadable: 0 });
     expect(store.getSessionTurns("s-reset")).toHaveLength(0);
   });
 

@@ -819,10 +819,18 @@ function forwardUnchanged(
   req.pipe(upstreamReq);
 }
 
-/** Result of waiting for pending turn recordings: drained, or how many were still in progress. */
+/**
+ * Result of waiting for pending turn recordings: drained, or how many were still in progress,
+ * plus cumulative counts (since the proxy started) of generations that did not become turns:
+ * `failed` recordings (storing the turn threw, e.g. SQLite full or locked) and `unreadable`
+ * successful (2xx) responses whose body or stream kvdiff could not decode or parse. A caller
+ * judging results (CI gates) must not treat a run with either as fully recorded.
+ */
 export interface DrainResult {
   drained: boolean;
   pending: number;
+  failed: number;
+  unreadable: number;
 }
 
 export async function createProxyServer(opts: ProxyServerOptions): Promise<{
@@ -865,11 +873,14 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
       finish();
     };
   };
+  let failedRecordings = 0;
+  let unreadableResponses = 0;
   const drainRecordings = async (timeoutMs = DEFAULT_DRAIN_TIMEOUT_MS): Promise<DrainResult> => {
     const deadline = Date.now() + Math.max(0, timeoutMs);
+    const counts = () => ({ failed: failedRecordings, unreadable: unreadableResponses });
     while (pendingRecordings.size > 0) {
       const remaining = deadline - Date.now();
-      if (remaining <= 0) return { drained: false, pending: pendingRecordings.size };
+      if (remaining <= 0) return { drained: false, pending: pendingRecordings.size, ...counts() };
       let timer: NodeJS.Timeout | undefined;
       await Promise.race([
         Promise.all([...pendingRecordings]),
@@ -877,7 +888,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
       ]);
       clearTimeout(timer);
     }
-    return { drained: true, pending: 0 };
+    return { drained: true, pending: 0, ...counts() };
   };
   // In-memory rolling cache of the most recent raw body per turnId when --no-store-body is enabled
   const ephemeralBodies = new Map<number, string>();
@@ -1221,6 +1232,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
               if (sseParser) {
                 if (sseDecodeFailure) {
                   // A stream kvdiff cannot read says nothing reliable about usage or completion.
+                  unreadableResponses++;
                   logSkippedInspection(
                     `response to ${req.method} ${pathname}`,
                     `response_${sseDecodeFailure}`,
@@ -1241,12 +1253,14 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
                 );
                 if (respDecoded.status !== "identity" && respDecoded.status !== "decoded") {
                   // Compressed bytes are never parsed as JSON; without a readable body there is no turn.
+                  unreadableResponses++;
                   logSkippedInspection(`response to ${req.method} ${pathname}`, `response_${respDecoded.reason}`, describeDecodeFailure(respDecoded));
                   return;
                 }
                 const parsedBody = parseProviderBody(provider, respDecoded.body.toString("utf8"));
                 if (parsedBody.kind === "malformed") {
                   // An HTTP 2xx alone is not a complete generation: an unreadable body is no turn.
+                  unreadableResponses++;
                   logSkippedInspection(
                     `response to ${req.method} ${pathname}`,
                     "response_malformed",
@@ -1356,6 +1370,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
                 });
               }
             } catch (persistErr) {
+              failedRecordings++;
               process.stderr.write(`[kvdiff] warning: failed to record turn: ${(persistErr as Error).message}\n`);
             } finally {
               settleRecording();

@@ -252,8 +252,10 @@ CI gate exit codes (wrap mode, when the wrapped command exits 0):
   0  every requested gate passed
   2  a gate failed: a cache break under --fail-on-break, a compaction under --fail-on-compaction,
      or a measured hit rate below --min-hit-rate
-  3  insufficient data: --min-hit-rate had no turn to judge (only warm-ups, or no usage reported)
-     or a turn was still being recorded 10 s after the command exited
+  3  insufficient data: --min-hit-rate had no turn to judge (only warm-ups, or no usage reported),
+     --fail-on-break or --fail-on-compaction had no recorded turn at all, a turn was still being
+     recorded 10 s after the command exited, storing a turn failed, or a successful (2xx) response
+     could not be read
   The hit rate is token-weighted over every turn except warm-ups (FIRST_TURN) and turns without
   measured usage. A failure outranks insufficient data; a non-zero command exit is passed through.`);
 }
@@ -588,18 +590,32 @@ export interface CiGateResult {
   reasons: string[];
 }
 
+/**
+ * Judge the requested gates. `recording` is the proxy's drain result: a turn still in progress,
+ * a recording that failed and a 2xx response kvdiff could not read all mean the session data is
+ * incomplete, so an otherwise passing gate reports insufficient data instead.
+ */
 export function evaluateCiGates(
   summary: SessionSummary | null,
-  opts: { failOnBreak: boolean; failOnCompaction?: boolean; minHitRate?: number }
+  opts: { failOnBreak: boolean; failOnCompaction?: boolean; minHitRate?: number },
+  recording?: DrainResult
 ): CiGateResult {
   const failures: string[] = [];
   const insufficient: string[] = [];
 
-  if (opts.failOnBreak && summary && summary.breakCount > 0) {
-    failures.push(`cache breaks detected (${summary.breakCount} > 0)`);
+  if (opts.failOnBreak) {
+    if (summary && summary.breakCount > 0) {
+      failures.push(`cache breaks detected (${summary.breakCount} > 0)`);
+    } else if (!summary || summary.turnCount === 0) {
+      insufficient.push("--fail-on-break cannot be checked: no turns were recorded");
+    }
   }
-  if (opts.failOnCompaction && summary && summary.compactionCount > 0) {
-    failures.push(`context compactions detected (${summary.compactionCount} > 0)`);
+  if (opts.failOnCompaction) {
+    if (summary && summary.compactionCount > 0) {
+      failures.push(`context compactions detected (${summary.compactionCount} > 0)`);
+    } else if (!summary || summary.turnCount === 0) {
+      insufficient.push("--fail-on-compaction cannot be checked: no turns were recorded");
+    }
   }
   if (opts.minHitRate !== undefined) {
     const rate = summary?.weightedCacheHitRate ?? null;
@@ -610,6 +626,17 @@ export function evaluateCiGates(
       );
     } else if (rate * 100 < opts.minHitRate) {
       failures.push(`weighted cache hit rate ${(rate * 100).toFixed(1)}% is below --min-hit-rate ${opts.minHitRate}%`);
+    }
+  }
+  if (recording) {
+    if (!recording.drained) {
+      insufficient.push(`${recording.pending} turn recording(s) did not finish in time`);
+    }
+    if (recording.failed > 0) {
+      insufficient.push(`${recording.failed} turn recording(s) failed to be stored`);
+    }
+    if (recording.unreadable > 0) {
+      insufficient.push(`${recording.unreadable} successful response(s) could not be read, so their turns are missing`);
     }
   }
   const status: CiGateStatus = failures.length > 0 ? "failed" : insufficient.length > 0 ? "insufficient_data" : "passed";
@@ -967,7 +994,7 @@ export async function main(
       );
 
       let exitCode = 0;
-      let recordingDrain: DrainResult = { drained: true, pending: 0 };
+      let recordingDrain: DrainResult = { drained: true, pending: 0, failed: 0, unreadable: 0 };
       let commandErr: unknown;
       let hasCommandErr = false;
       try {
@@ -987,6 +1014,12 @@ export async function main(
           process.stderr.write(
             `[kvdiff] warning: ${recordingDrain.pending} turn recording(s) still in progress after ${RECORDING_DRAIN_TIMEOUT_MS} ms; ` +
               `the summary and CI gates leave them out.\n`
+          );
+        }
+        if (recordingDrain.failed > 0 || recordingDrain.unreadable > 0) {
+          process.stderr.write(
+            `[kvdiff] warning: ${recordingDrain.failed} turn recording(s) failed and ${recordingDrain.unreadable} successful ` +
+              `response(s) could not be read; the summary leaves them out and CI gates report insufficient data.\n`
           );
         }
         try {
@@ -1011,22 +1044,17 @@ export async function main(
       }
 
       if (exitCode === 0 && (args.failOnBreak || args.failOnCompaction || args.minHitRate !== undefined)) {
-        const gate = evaluateCiGates(store.getSessionSummary(sessionId), {
-          failOnBreak: args.failOnBreak,
-          failOnCompaction: args.failOnCompaction,
-          minHitRate: args.minHitRate,
-        });
+        // A pass judged without every turn is not a pass: the drain result goes into the gate.
+        const gate = evaluateCiGates(
+          store.getSessionSummary(sessionId),
+          { failOnBreak: args.failOnBreak, failOnCompaction: args.failOnCompaction, minHitRate: args.minHitRate },
+          recordingDrain
+        );
         if (gate.status === "failed") {
           process.stderr.write(`[kvdiff] CI gate failed: ${gate.reasons.join("; ")}\n`);
           exitCode = CI_GATE_EXIT_CODES.failed;
         } else if (gate.status === "insufficient_data") {
           process.stderr.write(`[kvdiff] CI gate: insufficient data: ${gate.reasons.join("; ")}\n`);
-          exitCode = CI_GATE_EXIT_CODES.insufficient_data;
-        } else if (!recordingDrain.drained) {
-          // A pass judged without every turn is not a pass.
-          process.stderr.write(
-            `[kvdiff] CI gate: insufficient data: ${recordingDrain.pending} turn recording(s) did not finish in time\n`
-          );
           exitCode = CI_GATE_EXIT_CODES.insufficient_data;
         }
       }

@@ -143,11 +143,44 @@ describe("M5: CI gates", () => {
     const store = newStore("breaks");
     addTurn(store, "breaks", 1, "USAGE_UNAVAILABLE", 0, 0);
     expect(evaluateCiGates(store.getSessionSummary("breaks"), { failOnBreak: true })).toMatchObject({ status: "passed" });
-    expect(evaluateCiGates(null, { failOnBreak: true })).toMatchObject({ status: "passed" });
+    // no session or no recorded turn: nothing was judged, so --fail-on-break cannot pass
+    expect(evaluateCiGates(null, { failOnBreak: true })).toMatchObject({ status: "insufficient_data" });
     addTurn(store, "breaks", 2, "VOLATILE_SYSTEM", 10_000, 0);
     const gate = evaluateCiGates(store.getSessionSummary("breaks"), { failOnBreak: true, minHitRate: 50 });
     expect(gate.status).toBe("failed");
     expect(gate.reasons.join("; ")).toContain("cache breaks detected (1 > 0)");
+  });
+});
+
+describe("M5/N3: empty runs and failed recordings never pass a gate", () => {
+  it("--fail-on-break alone with zero recorded turns is insufficient data, not a pass", () => {
+    const store = newStore("zero");
+    const gate = evaluateCiGates(store.getSessionSummary("zero"), { failOnBreak: true });
+    expect(gate.status).toBe("insufficient_data");
+    expect(gate.reasons[0]).toMatch(/--fail-on-break cannot be checked: no turns were recorded/);
+  });
+
+  it("a recording that failed or a 2xx response that could not be read makes a passing gate insufficient", () => {
+    const store = newStore("rec");
+    addTurn(store, "rec", 1, "FIRST_TURN", 10_000, 0);
+    addTurn(store, "rec", 2, "NONE", 1_000, 9_500);
+    addTurn(store, "rec", 3, "NONE", 1_000, 9_500);
+    const s = store.getSessionSummary("rec");
+    const gates = { failOnBreak: true, minHitRate: 80 };
+    expect(evaluateCiGates(s, gates, { drained: true, pending: 0, failed: 0, unreadable: 0 }).status).toBe("passed");
+    const failed = evaluateCiGates(s, gates, { drained: true, pending: 0, failed: 1, unreadable: 0 });
+    expect(failed.status).toBe("insufficient_data");
+    expect(failed.reasons.join("; ")).toMatch(/1 turn recording\(s\) failed/);
+    const unreadable = evaluateCiGates(s, gates, { drained: true, pending: 0, failed: 0, unreadable: 2 });
+    expect(unreadable.status).toBe("insufficient_data");
+    expect(unreadable.reasons.join("; ")).toMatch(/2 successful response\(s\) could not be read/);
+    const pending = evaluateCiGates(s, gates, { drained: false, pending: 1, failed: 0, unreadable: 0 });
+    expect(pending.status).toBe("insufficient_data");
+    // a measured failure still outranks missing data
+    addTurn(store, "rec", 4, "VOLATILE_SYSTEM", 10_000, 0);
+    expect(evaluateCiGates(store.getSessionSummary("rec"), gates, { drained: true, pending: 0, failed: 3, unreadable: 0 }).status).toBe(
+      "failed"
+    );
   });
 });
 

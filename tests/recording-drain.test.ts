@@ -64,7 +64,7 @@ describe("M9: pending turn recordings are drained before results are read", () =
     expect(store.getSessionTurns("s-drain")).toHaveLength(0);
 
     release.resolve();
-    expect(await drained).toEqual({ drained: true, pending: 0 });
+    expect(await drained).toEqual({ drained: true, pending: 0, failed: 0, unreadable: 0 });
     // No wait needed: once drained, the turn is already in SQLite.
     expect(store.getSessionTurns("s-drain")).toHaveLength(1);
     await (await resp).arrayBuffer();
@@ -95,13 +95,13 @@ describe("M9: pending turn recordings are drained before results are read", () =
     await withTimeout(received.promise, 3000, "the upstream to start streaming");
 
     const started = Date.now();
-    expect(await proxy.drainRecordings(100)).toEqual({ drained: false, pending: 1 });
+    expect(await proxy.drainRecordings(100)).toEqual({ drained: false, pending: 1, failed: 0, unreadable: 0 });
     expect(Date.now() - started).toBeLessThan(2000);
 
     // The client giving up settles the pending recording without a turn.
     abort.abort();
     await resp;
-    expect(await proxy.drainRecordings(3000)).toEqual({ drained: true, pending: 0 });
+    expect(await proxy.drainRecordings(3000)).toEqual({ drained: true, pending: 0, failed: 0, unreadable: 0 });
     expect(store.getSessionTurns("s-hang")).toHaveLength(0);
   });
 
@@ -167,5 +167,99 @@ describe("M9: pending turn recordings are drained before results are read", () =
     cleanups.push(() => store.close());
     const [session] = store.listSessions();
     expect(session.turnCount).toBe(2);
+  }, 40_000);
+  it("N3: a failed SQLite insert and an unreadable 2xx body are counted, not reported as drained successes", async () => {
+    let call = 0;
+    const upstream = await startMockUpstream(async (req, res) => {
+      await readBody(req);
+      call++;
+      res.writeHead(200, { "content-type": call === 3 ? "application/json" : "text/event-stream" });
+      res.end(call === 3 ? '{"id":"msg_cut","usage":{"input_tok' : sse(call === 1 ? 0 : 9_000, call === 1 ? 9_000 : 100));
+    });
+    cleanups.push(() => closeServer(upstream.server));
+    const store = new KvStore(":memory:");
+    cleanups.push(() => store.close());
+    const proxy = await createProxyServer({ store, port: 0, heal: false, defaultSessionId: "s-fail", upstreamAnthropic: upstream.url });
+    cleanups.push(() => proxy.close());
+    const warn: string[] = [];
+    vi.spyOn(process.stderr, "write").mockImplementation(((chunk: string | Uint8Array) => {
+      warn.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write);
+    const realRecord = store.recordTurnAtomic.bind(store);
+    let inserts = 0;
+    vi.spyOn(store, "recordTurnAtomic").mockImplementation((...a: Parameters<KvStore["recordTurnAtomic"]>) => {
+      inserts++;
+      if (inserts === 2) throw new Error("SQLITE_FULL: database or disk is full");
+      return realRecord(...a);
+    });
+    const send = async () => {
+      const r = await fetch(`${proxy.url}/v1/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" },
+        body: JSON.stringify({ model: "claude-sonnet-4-5", stream: true, messages: [{ role: "user", content: "hi" }] }),
+      });
+      await r.arrayBuffer();
+    };
+    await send();
+    await send(); // recording fails
+    await send(); // 200 with a cut-off JSON body
+    expect(await proxy.drainRecordings(3000)).toEqual({ drained: true, pending: 0, failed: 1, unreadable: 1 });
+    expect(store.getSessionTurns("s-fail")).toHaveLength(1);
+    expect(warn.join("")).toContain("failed to record turn: SQLITE_FULL");
+  });
+
+  it("N3: wrap mode turns an otherwise passing gate into insufficient data when a response could not be read", async () => {
+    let call = 0;
+    const upstream = await startMockUpstream(async (req, res) => {
+      await readBody(req);
+      call++;
+      res.writeHead(200, { "content-type": call === 3 ? "application/json" : "text/event-stream" });
+      res.end(call === 3 ? "<html>gateway hiccup</html>" : sse(call === 1 ? 0 : 9_900, call === 1 ? 10_000 : 100));
+    });
+    cleanups.push(() => closeServer(upstream.server));
+    const dir = mkdtempSync(join(tmpdir(), "kvdiff-n3-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const child = `
+      const http = require("node:http");
+      const base = new URL(process.env.ANTHROPIC_BASE_URL);
+      const send = (messages) => new Promise((resolve, reject) => {
+        const req = http.request({ host: base.hostname, port: base.port, method: "POST", path: "/v1/messages",
+          headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" } }, (res) => {
+          res.on("data", () => {});
+          res.on("end", resolve);
+        });
+        req.on("error", reject);
+        req.end(JSON.stringify({ model: "claude-sonnet-4-5", stream: true, system: "sys", messages }));
+      });
+      (async () => {
+        const u = { role: "user", content: "hello" };
+        await send([u]);
+        await send([u, { role: "assistant", content: "ok" }, { role: "user", content: "more" }]);
+        await send([u, { role: "assistant", content: "ok" }, { role: "user", content: "more" }, { role: "assistant", content: "ok" }, { role: "user", content: "again" }]);
+        process.exit(0);
+      })().catch(() => process.exit(1));
+    `;
+    const stderr: string[] = [];
+    vi.spyOn(process.stderr, "write").mockImplementation(((chunk: string | Uint8Array) => {
+      stderr.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write);
+    const prevExit = process.exitCode;
+    cleanups.push(() => {
+      process.exitCode = prevExit;
+    });
+    await withTimeout(
+      main(
+        ["--db", join(dir, "kv.db"), "--upstream-anthropic", upstream.url, "--fail-on-break", "--min-hit-rate", "80", "--", process.execPath, "-e", child],
+        { ...process.env, KVDIFF_HOME: dir, ANTHROPIC_BASE_URL: "" }
+      ),
+      30_000,
+      "the wrapped run"
+    );
+    const code = process.exitCode;
+    process.exitCode = prevExit;
+    expect(code, stderr.join("")).toBe(3);
+    expect(stderr.join("")).toMatch(/insufficient data: .*1 successful response\(s\) could not be read/);
   }, 40_000);
 });
