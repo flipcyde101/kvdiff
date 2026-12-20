@@ -49,7 +49,9 @@ function prev(b: Record<string, unknown>, overrides: Partial<TurnRecord> = {}): 
     latencyMs: 1,
     healed: false,
     healChanges: [],
-    usage: usage(0),
+    // The baseline wrote its prefix and says which counters it reported: a cached prefix that can
+    // expire (a baseline with no writes and no provenance is an uncertain expiry; see r2-ttl).
+    usage: { ...usage(0), inputTokens: 1_000, cacheWriteTokens: 4_000, reported: { prompt: true, cacheRead: true, cacheWrite: true, output: true } },
     costUsd: 0,
     diagnosis: { kind: "FIRST_TURN", byteOffset: null, jsonPath: null, prevSnippet: "", currSnippet: "", summary: "", wastedUsd: 0, cacheHitRate: 0 },
     rawRequestBody: JSON.stringify(b),

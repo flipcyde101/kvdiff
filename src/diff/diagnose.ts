@@ -660,19 +660,29 @@ export function diagnoseCacheBreak(params: {
   const prevStartMs = startEstimated
     ? prevTurn.timestampMs - Math.max(0, prevTurn.latencyMs || 0)
     : (prevTurn.requestStartedMs as number);
+  // Without this request's start the gap runs to its completion time, which overstates it (M12).
+  const currStartMissing = params.currRequestStartMs === undefined || params.currRequestStartMs === null;
   const gapMs = (params.currRequestStartMs ?? currTimestampMs) - prevStartMs;
   // Nothing can expire that was never cached: an Anthropic baseline that reported neither cache
-  // reads nor writes had no cached prefix. Implicit caches (OpenAI, Gemini) do not report writes, so
-  // a baseline without reads may or may not have left one behind.
+  // reads nor writes had no cached prefix. Implicit caches (OpenAI without a write count, Gemini)
+  // do not report writes, so a baseline without reads may or may not have left one behind; an
+  // explicit positive write count confirms it did.
   const prevUsage = prevTurn.usage;
   const prevCountersReported = prevUsage.usageAvailable !== false && prevUsage.reported?.cacheWrite === true && prevUsage.reported?.cacheRead === true;
   const prevCachedNothing =
     provider === "anthropic" && prevCountersReported && prevUsage.cacheReadTokens === 0 && prevUsage.cacheWriteTokens === 0;
-  const prevCacheUnconfirmed = (provider === "openai" || provider === "gemini") && prevUsage.cacheReadTokens === 0;
+  const prevWritesExplicit = prevUsage.cacheWriteImplied !== true && prevUsage.cacheWriteTokens > 0;
+  const prevWritesUnreported = (provider === "openai" || provider === "gemini") && prevUsage.cacheReadTokens === 0 && !prevWritesExplicit;
+  // An Anthropic baseline with zero reads and writes whose counter provenance was not recorded
+  // (older rows): whether it cached anything is unknown.
+  const prevProvenanceMissing =
+    provider === "anthropic" && !prevUsage.reported && prevUsage.cacheReadTokens === 0 && prevUsage.cacheWriteTokens === 0;
+  const prevCacheUnconfirmed = prevWritesUnreported || prevProvenanceMissing;
   const verdict = prevCachedNothing ? null : ttlVerdict(prevPolicy, gapMs, currUsage.cacheReadTokens);
   const gapText =
     `${Math.round(gapMs / 1000)}s elapsed between the two requests' starts` +
-    (startEstimated ? " (the previous start is estimated from its completion time and latency)" : "");
+    (startEstimated ? " (the previous start is estimated from its completion time and latency)" : "") +
+    (currStartMissing ? " (this request's start is not recorded, so its completion time is used)" : "");
   let ttlUncertain = false;
 
   if (currModel !== prevTurn.model) {
@@ -721,10 +731,14 @@ export function diagnoseCacheBreak(params: {
     // The cached prefix is byte-identical; the miss came from outside the request body.
     if (verdict === "expired" && prevPolicy) {
       kind = "TTL_EXPIRED";
-      ttlUncertain = !policyKnown || startEstimated || prevCacheUnconfirmed;
+      ttlUncertain = !policyKnown || startEstimated || currStartMissing || prevCacheUnconfirmed;
       summary = `Prefix bytes matched, but ${gapText} (>${formatTtl(prevPolicy.maxMs)} ${provider} cache TTL of the previous prefix).`;
-      if (prevCacheUnconfirmed) {
-        summary += ` Uncertain: the previous request reported no cache reads and ${provider} does not report cache writes.`;
+      if (prevWritesUnreported) {
+        summary += ` Uncertain: the previous request reported no cache reads and no cache-write count.`;
+      } else if (prevProvenanceMissing) {
+        summary += ` Uncertain: the previous request reported no cache reads or writes, and which counters it reported was not recorded.`;
+      } else if (currStartMissing || startEstimated) {
+        summary += " Uncertain: the elapsed time is estimated.";
       }
     } else if (verdict === "partly_expired" && prevPolicy) {
       kind = "TTL_EXPIRED";

@@ -117,3 +117,44 @@ describe("M12: TTL attribution needs a prefix that was cached and a known start"
     expect(d.ttlUncertain).toBeUndefined();
   });
 });
+
+describe("M12 (third review): no definite expiry without the facts behind it", () => {
+  const legacyUsage = (read: number, write: number): TokenUsage => {
+    const u = usage(read, write);
+    delete u.reported;
+    return u;
+  };
+
+  it("an Anthropic baseline with zero reads and writes and no recorded counter provenance is an uncertain expiry", () => {
+    const p = prev("anthropic", CLAUDE, withBreakpoint(), { usage: legacyUsage(0, 0) });
+    const d = diagnose(p, withBreakpoint(true), 10 * MIN);
+    expect(d.kind).toBe("TTL_EXPIRED");
+    expect(d.ttlUncertain).toBe(true);
+    expect(d.summary).toMatch(/uncertain/i);
+  });
+
+  it("a missing current request start makes the gap an estimate", () => {
+    const p = prev("anthropic", CLAUDE, withBreakpoint());
+    const d = diagnoseCacheBreak({
+      provider: "anthropic",
+      prevTurn: p,
+      currBody: Buffer.from(JSON.stringify(withBreakpoint(true)), "utf8"),
+      currModel: CLAUDE,
+      currTimestampMs: 10 * MIN,
+      currUsage: usage(0, 0),
+    });
+    expect(d.kind).toBe("TTL_EXPIRED");
+    expect(d.ttlUncertain).toBe(true);
+    expect(d.summary).toContain("this request's start is not recorded");
+  });
+
+  it("an OpenAI baseline with explicit positive cache writes confirms a cached prefix", () => {
+    const body = { model: "gpt-5.4", messages: [{ role: "user", content: "x".repeat(6_000) }] };
+    const more = { ...body, messages: [...body.messages, { role: "assistant", content: "a" }, { role: "user", content: "b" }] };
+    const p = prev("openai", "gpt-5.4", body, { endpoint: "/v1/chat/completions", usage: usage(0, 4_000) });
+    const d = diagnose(p, more, 30 * MIN);
+    expect(d.kind).toBe("TTL_EXPIRED");
+    expect(d.ttlUncertain ?? false).toBe(false);
+    expect(d.summary).not.toContain("does not report cache writes");
+  });
+});
