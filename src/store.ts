@@ -26,6 +26,15 @@ import { costStatusFor, estimateCost, isCostAvailable } from "./pricing.js";
 import { cacheTtlMs, cacheTtlPolicy } from "./diff/diagnose.js";
 
 const GZIP_MIN_BYTES = 256;
+/** A diagnosis that still carries a prompt excerpt. */
+const HAS_EXCERPT = `(COALESCE(json_extract(diagnosis_json, '$.prevSnippet'), '') != ''
+  OR COALESCE(json_extract(diagnosis_json, '$.currSnippet'), '') != '')`;
+/** The diagnosis with its excerpts cleared and marked pruned (an earlier reason is kept). */
+const EXCERPTS_PRUNED = `json_set(diagnosis_json,
+  '$.prevSnippet', '', '$.currSnippet', '',
+  '$.prevHighlightOffset', json('null'), '$.currHighlightOffset', json('null'),
+  '$.excerptRedacted', COALESCE(json_extract(diagnosis_json, '$.excerptRedacted'), 'pruned'))`;
+
 /** Rows per transaction in open-time migrations, so memory stays bounded on large databases. */
 const MIGRATION_BATCH = 256;
 /** Newest candidates sharing an opener that are checked for ancestry. */
@@ -198,6 +207,11 @@ export interface PruneBodiesResult {
   excerptsCleared: number;
   /** Turns whose stored body was (or, in a dry run, would be) cleared, grouped by session. */
   sessions: Array<{ sessionId: string; turnIndexes: number[] }>;
+  /**
+   * Turns whose excerpts were (or would be) cleared, grouped by session: the turns whose body is
+   * cleared and the turns diagnosed against one of them. Nothing else is touched.
+   */
+  excerptTurns: Array<{ sessionId: string; turnIndexes: number[] }>;
 }
 
 /** A session's aggregate row plus what is needed to extend it one turn at a time. */
@@ -445,6 +459,7 @@ export class KvStore {
       // keys identify a conversation.
       this.db.exec("UPDATE turns SET explicit_key = NULL WHERE healed = 1 AND explicit_key = 'kvdiff-' || session_id;");
     }
+    this.scrubOlderRowsExcerpts();
     // Every open, not once: an older build can keep writing rows with its own algorithm into a
     // migrated database, and those rows must be comparable with the ones this build writes.
     this.recomputeFingerprints();
@@ -1199,13 +1214,14 @@ export class KvStore {
           .run(JSON.stringify(rows.map((r) => Number(r.id))));
         bodiesCleared = Number(res.changes ?? 0);
       }
-      const excerptsCleared = this.clearOrphanedExcerpts();
+      const excerptRows = rows.length > 0 ? this.clearExcerptsFrom(rows.map((r) => Number(r.id))) : [];
       this.db.exec(dryRun ? "ROLLBACK" : "COMMIT");
       return {
         dryRun,
         bodiesCleared,
-        excerptsCleared,
+        excerptsCleared: excerptRows.length,
         sessions: [...bySession].map(([sessionId, turnIndexes]) => ({ sessionId, turnIndexes })),
+        excerptTurns: groupTurns(excerptRows),
       };
     } catch (err) {
       try {
@@ -1217,33 +1233,55 @@ export class KvStore {
     }
   }
 
-  /** Clear diagnosis excerpts whose own or baseline body is no longer stored. Returns the rows changed. */
-  private clearOrphanedExcerpts(): number {
-    const res = this.db
+  /**
+   * Clear the excerpts cut from the bodies of `ids`: those turns' own excerpts and the excerpts of
+   * turns diagnosed against one of them. Returns the turns changed.
+   */
+  private clearExcerptsFrom(ids: number[]): Array<{ session_id: string; turn_index: number }> {
+    return this.db
       .prepare(`
-        UPDATE turns
-        SET diagnosis_json = json_set(
-          diagnosis_json,
-          '$.prevSnippet', '',
-          '$.currSnippet', '',
-          '$.prevHighlightOffset', json('null'),
-          '$.currHighlightOffset', json('null'),
-          '$.excerptRedacted', COALESCE(json_extract(diagnosis_json, '$.excerptRedacted'), 'pruned')
-        )
-        WHERE (COALESCE(json_extract(diagnosis_json, '$.prevSnippet'), '') != ''
-               OR COALESCE(json_extract(diagnosis_json, '$.currSnippet'), '') != '')
+        WITH cleared(id) AS (SELECT value FROM json_each(?))
+        UPDATE turns SET diagnosis_json = ${EXCERPTS_PRUNED}
+        WHERE ${HAS_EXCERPT}
           AND (
-            (length(raw_request_body) = 0 AND COALESCE(length(raw_request_body_gz), 0) = 0)
+            id IN (SELECT id FROM cleared)
             OR EXISTS (
-              SELECT 1 FROM turns b
+              SELECT 1 FROM turns b JOIN cleared c ON c.id = b.id
               WHERE b.session_id = turns.session_id
                 AND b.turn_index = json_extract(turns.diagnosis_json, '$.prevTurnIndex')
-                AND length(b.raw_request_body) = 0 AND COALESCE(length(b.raw_request_body_gz), 0) = 0
             )
           )
+        RETURNING session_id, turn_index
       `)
-      .run();
-    return Number(res.changes ?? 0);
+      .all(JSON.stringify(ids)) as Array<{ session_id: string; turn_index: number }>;
+  }
+
+  /**
+   * Scrub excerpts older builds kept after their source body was gone, in rows written by an older
+   * build (fp_version NULL: every row on the first open after an upgrade, and rows an older build
+   * wrote into a migrated database since): the turn's own body, its baseline's body, or, for
+   * diagnoses that never recorded their baseline, any body-less turn in the same session (the
+   * source cannot be ruled out). Runs before the fingerprint pass marks those rows.
+   */
+  private scrubOlderRowsExcerpts(): void {
+    const NO_BODY = (t: string) => `(length(${t}.raw_request_body) = 0 AND COALESCE(length(${t}.raw_request_body_gz), 0) = 0)`;
+    this.db.exec(`
+      UPDATE turns SET diagnosis_json = ${EXCERPTS_PRUNED}
+      WHERE turns.fp_version IS NULL AND ${HAS_EXCERPT}
+        AND (
+          ${NO_BODY("turns")}
+          OR EXISTS (
+            SELECT 1 FROM turns b
+            WHERE b.session_id = turns.session_id
+              AND b.turn_index = json_extract(turns.diagnosis_json, '$.prevTurnIndex')
+              AND ${NO_BODY("b")}
+          )
+          OR (
+            json_type(turns.diagnosis_json, '$.prevTurnIndex') IS NULL
+            AND EXISTS (SELECT 1 FROM turns b WHERE b.session_id = turns.session_id AND ${NO_BODY("b")})
+          )
+        );
+    `);
   }
 
   /** Back-compat wrapper: keep the newest `keepPerSession` stored bodies per session, no age filter. */
@@ -1278,6 +1316,19 @@ export function redactDiagnosisExcerpts(d: CacheDiagnosis, reason: "privacy" | "
     currHighlightOffset: null,
     excerptRedacted: d.excerptRedacted ?? reason,
   };
+}
+
+/** Turns grouped by session, in session and turn order. */
+function groupTurns(rows: Array<{ session_id: string; turn_index: number }>): Array<{ sessionId: string; turnIndexes: number[] }> {
+  const bySession = new Map<string, number[]>();
+  for (const r of rows) {
+    const list = bySession.get(r.session_id) ?? [];
+    list.push(Number(r.turn_index));
+    bySession.set(r.session_id, list);
+  }
+  return [...bySession]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([sessionId, turnIndexes]) => ({ sessionId, turnIndexes: turnIndexes.sort((x, y) => x - y) }));
 }
 
 function nullableNumber(v: number | null | undefined): number | null {
@@ -1355,6 +1406,8 @@ function normalizeDiagnosis(d: CacheDiagnosis, status: CostStatus): CacheDiagnos
 
 function hydrateTurnSummary(row: RawTurnSummaryRow): TurnSummary {
   const costStatus = (row.cost_status && COST_STATUSES.has(row.cost_status) ? row.cost_status : "legacy") as CostStatus;
+  const bodyStatus = bodyStatusOf(row);
+  const diagnosis = normalizeDiagnosis(JSON.parse(row.diagnosis_json) as CacheDiagnosis, costStatus);
   return {
     id: Number(row.id),
     sessionId: row.session_id,
@@ -1371,12 +1424,16 @@ function hydrateTurnSummary(row: RawTurnSummaryRow): TurnSummary {
     costUsd: isCostAvailable(costStatus) ? Number(row.cost_usd) : null,
     costStatus,
     ...costUncertaintyOf(row, costStatus),
-    diagnosis: normalizeDiagnosis(JSON.parse(row.diagnosis_json) as CacheDiagnosis, costStatus),
+    // Excerpts are cut from the turn's own body: once it is not stored, neither are they.
+    diagnosis:
+      bodyStatus === "stored" || bodyStatus === "decode_failed" || (!diagnosis.prevSnippet && !diagnosis.currSnippet)
+        ? diagnosis
+        : redactDiagnosisExcerpts(diagnosis, bodyStatus === "not_stored" ? "privacy" : "pruned"),
     ...(row.request_started_ms !== null && row.request_started_ms !== undefined
       ? { requestStartedMs: Number(row.request_started_ms) }
       : {}),
     responseId: row.response_id ?? null,
-    bodyStatus: bodyStatusOf(row),
+    bodyStatus,
     ...(row.cache_ttl_min_ms !== null && row.cache_ttl_min_ms !== undefined &&
     row.cache_ttl_max_ms !== null && row.cache_ttl_max_ms !== undefined
       ? { cacheTtl: { minMs: Number(row.cache_ttl_min_ms), maxMs: Number(row.cache_ttl_max_ms) } }

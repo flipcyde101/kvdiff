@@ -245,19 +245,20 @@ describe("H5: privacy mode and pruning never keep prompt excerpts", () => {
     again.close();
   });
 
-  it("pruning scrubs excerpts left in body-less rows by older versions (legacy privacy mode)", () => {
+  it("opening scrubs excerpts left in body-less rows by older versions (legacy privacy mode)", () => {
     const dbPath = tempDb();
     const store = new KvStore(dbPath);
     store.recordTurn(turnFixture("s-legacy", 1, "b", `curr ${MARK_A}`, ""));
     store.close();
-    // Simulate a pre-fix privacy-mode row: body empty, excerpt kept.
+    // Simulate a pre-fix privacy-mode row written by an older build: body empty, excerpt kept, no
+    // fingerprint version. (Pruning no longer touches rows it does not clear: N15.)
     const raw = new DatabaseSync(dbPath);
-    raw.exec("UPDATE turns SET raw_request_body = '', raw_request_body_gz = NULL");
+    raw.exec("UPDATE turns SET raw_request_body = '', raw_request_body_gz = NULL, fp_version = NULL");
     raw.close();
     expect(dumpDatabase(dbPath)).toContain(MARK_A);
 
     const again = new KvStore(dbPath);
-    expect(again.pruneBodies({ keepPerSession: 2 }).excerptsCleared).toBe(1);
+    expect(again.pruneBodies({ keepPerSession: 2 }).excerptsCleared).toBe(0);
     again.vacuum();
     again.close();
     expectNoMarkers("legacy SQLite", dumpDatabase(dbPath));
