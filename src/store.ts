@@ -54,6 +54,13 @@ const NO_BASELINE = `COALESCE(json_type(turns.diagnosis_json, '$.prevTurnIndex')
 
 /** Rows per transaction in open-time migrations, so memory stays bounded on large databases. */
 const MIGRATION_BATCH = 256;
+/** How long a write waits for another connection's lock (PRAGMA busy_timeout). */
+const BUSY_TIMEOUT_MS = 5_000;
+/**
+ * The same wait while the database is opened: another process may be migrating it, and its schema
+ * step is one transaction over every row of a 0.1.x database (N13).
+ */
+const OPEN_BUSY_TIMEOUT_MS = 60_000;
 /** Candidates sharing an opener read per page when looking for an ancestor (newest first). */
 const ANCESTRY_CANDIDATES = 64;
 /** Pages read before the search is reported as truncated (no reliable comparison). */
@@ -401,15 +408,18 @@ const LEGACY_COMPACTION_SUMMARY = "Recorded by an earlier kvdiff build as a cont
 
 export interface KvStoreOptions {
   /**
-   * Test hook: called inside each open-time migration write transaction, after its page is selected
-   * and before it is written ("reprice-page").
+   * Test hook: called inside the open-time migration's write transactions: once in the schema step,
+   * after the columns and the version are read and before anything is changed ("schema"), and in
+   * each cost page after it is selected and before it is written ("reprice-page").
    */
-  migrationHook?: (stage: "reprice-page") => void;
+  migrationHook?: (stage: MigrationStage) => void;
 }
+
+export type MigrationStage = "schema" | "reprice-page";
 
 export class KvStore {
   private readonly db: DatabaseSync;
-  private readonly migrationHook?: (stage: "reprice-page") => void;
+  private readonly migrationHook?: (stage: MigrationStage) => void;
   private readonly liveAggregates = new Map<string, LiveAggregate>();
   /** PRAGMA data_version when the live aggregates were last known current (see getLiveSessionSummary). */
   private dataVersion = -1;
@@ -420,10 +430,21 @@ export class KvStore {
       mkdirSync(dirname(dbPath), { recursive: true });
     }
     this.db = new DatabaseSync(dbPath);
+    try {
+      this.open(dbPath);
+    } catch (err) {
+      // A failed open must not keep the file locked (on Windows it could not even be deleted).
+      this.db.close();
+      throw err;
+    }
+  }
+
+  private open(dbPath: string): void {
+    // Set before anything takes a lock: another process may be creating or migrating this database.
+    this.db.exec(`PRAGMA busy_timeout = ${OPEN_BUSY_TIMEOUT_MS};`);
     if (dbPath !== ":memory:") {
       this.db.exec("PRAGMA journal_mode = WAL;");
     }
-    this.db.exec("PRAGMA busy_timeout = 5000;");
     this.db.exec("PRAGMA synchronous = NORMAL;");
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS sessions (
@@ -480,6 +501,7 @@ export class KvStore {
     `);
 
     this.migrateTurnsTable();
+    this.db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS};`);
 
     if (dbPath !== ":memory:" && process.platform !== "win32") {
       try {
@@ -490,9 +512,54 @@ export class KvStore {
     }
   }
 
+  /**
+   * Brings the database to this build's schema and settles the rows older builds wrote.
+   *
+   * The schema step is one write transaction (N13): the columns and the version are read under the
+   * write lock, so a second process opening the same database at the same moment waits and then
+   * finds the finished schema (no "duplicate column name"), and the once-per-database steps (the
+   * reset of the versions, the injected-key cleanup, the excerpt provenance) are committed together
+   * with the version that says they are done. A process that arrives later therefore resets
+   * nothing, and an interrupted open leaves either the old database untouched or one whose
+   * remaining rows are simply still marked pending.
+   *
+   * The passes after it run on every open and only pick up pending rows (fp_version or
+   * cost_version NULL), a bounded batch per transaction: resumable, and safe to run from several
+   * processes at once.
+   */
   private migrateTurnsTable(): void {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.migrateSchema();
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+    // Every open, not once: an older build can keep writing rows with its own algorithm into a
+    // migrated database, and those rows must be comparable with the ones this build writes.
+    this.recomputeFingerprints();
+    this.repriceOlderRows();
+    this.db.exec(`
+      DROP INDEX IF EXISTS idx_turns_session_first_user;
+      DROP INDEX IF EXISTS idx_turns_session_system_hash;
+      CREATE INDEX IF NOT EXISTS idx_turns_session_first_user_started
+        ON turns (session_id, first_user_hash, ${STARTED} DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_turns_session_system_hash_started
+        ON turns (session_id, provider, system_hash, ${STARTED} DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_turns_session_explicit_key
+        ON turns (session_id, explicit_key, turn_index DESC);
+      CREATE INDEX IF NOT EXISTS idx_turns_session_response_id
+        ON turns (session_id, response_id);
+    `);
+  }
+
+  /** The schema step of migrateTurnsTable(): runs inside its write transaction. */
+  private migrateSchema(): void {
     const cols = this.db.prepare("PRAGMA table_info(turns)").all() as Array<{ name: string }>;
     const existing = new Set(cols.map((c) => c.name));
+    const version = Number((this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version);
+    this.migrationHook?.("schema");
     if (!existing.has("raw_request_body_gz")) {
       this.db.exec("ALTER TABLE turns ADD COLUMN raw_request_body_gz BLOB;");
     }
@@ -581,7 +648,6 @@ export class KvStore {
       CREATE INDEX IF NOT EXISTS idx_turns_no_body ON turns (session_id)
         WHERE length(raw_request_body) = 0 AND COALESCE(length(raw_request_body_gz), 0) = 0;
     `);
-    const version = Number((this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version);
     if (version < SCHEMA_VERSION) {
       // Older builds stored the key --heal-cache-key injected (kvdiff-<session>) as the conversation's
       // explicit key, which made every turn of the session one "conversation". Only client-supplied
@@ -596,22 +662,7 @@ export class KvStore {
     // lose excerpts whose possible source body is already gone.
     if (version < SCHEMA_VERSION) this.backfillExcerptProvenance();
     this.scrubOlderRowsExcerpts();
-    // Every open, not once: an older build can keep writing rows with its own algorithm into a
-    // migrated database, and those rows must be comparable with the ones this build writes.
-    this.recomputeFingerprints();
-    this.repriceOlderRows();
-    this.db.exec(`
-      DROP INDEX IF EXISTS idx_turns_session_first_user;
-      DROP INDEX IF EXISTS idx_turns_session_system_hash;
-      CREATE INDEX IF NOT EXISTS idx_turns_session_first_user_started
-        ON turns (session_id, first_user_hash, ${STARTED} DESC, id DESC);
-      CREATE INDEX IF NOT EXISTS idx_turns_session_system_hash_started
-        ON turns (session_id, provider, system_hash, ${STARTED} DESC, id DESC);
-      CREATE INDEX IF NOT EXISTS idx_turns_session_explicit_key
-        ON turns (session_id, explicit_key, turn_index DESC);
-      CREATE INDEX IF NOT EXISTS idx_turns_session_response_id
-        ON turns (session_id, response_id);
-    `);
+    // Committed with the steps above: from here on only pending rows are left to settle.
     if (version < SCHEMA_VERSION) this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
   }
 
