@@ -156,6 +156,31 @@ function signInLine(proxy: { url: string; uiUrl: string }, tokenFile: string, in
   return `${base} (sign in: append ?token=<token> from ${tokenFile}; link not printed because output is not a terminal)`;
 }
 
+/** Signals that ask kvdiff to stop; Ctrl+Break (SIGBREAK) exists on Windows only. */
+const SHUTDOWN_SIGNALS: readonly NodeJS.Signals[] =
+  process.platform === "win32" ? ["SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"] : ["SIGINT", "SIGTERM", "SIGHUP"];
+
+/**
+ * Listen for a shutdown signal instead of letting it end the process: `received` resolves with the
+ * first one, and the caller finishes its cleanup (token file, proxy) in its own order (N19).
+ * Later signals are ignored until `disarm()` removes the listeners.
+ */
+function armShutdownSignals(): { received: Promise<NodeJS.Signals>; disarm: () => void } {
+  let resolveReceived!: (signal: NodeJS.Signals) => void;
+  const received = new Promise<NodeJS.Signals>((r) => (resolveReceived = r));
+  const listeners = SHUTDOWN_SIGNALS.map((signal) => {
+    const listener = () => resolveReceived(signal);
+    process.on(signal, listener);
+    return { signal, listener };
+  });
+  return {
+    received,
+    disarm: () => {
+      for (const { signal, listener } of listeners) process.off(signal, listener);
+    },
+  };
+}
+
 function waitForSignal(): Promise<void> {
   return new Promise<void>((resolve) => {
     process.once("SIGINT", resolve);
@@ -1150,6 +1175,8 @@ export async function main(
     });
 
     let tokenFile: string | null = null;
+    // Armed once the wrapped command has exited (while it runs, the launcher handles signals).
+    let shutdown: ReturnType<typeof armShutdownSignals> | null = null;
     try {
       tokenFile = publishAccessToken(env, args.host, proxy.port, proxy.accessToken);
       store.createSession({
@@ -1179,12 +1206,27 @@ export async function main(
         hasCommandErr = true;
         commandErr = err;
       } finally {
+        // N19: the launcher's signal listeners are gone with the command. A signal from here on
+        // must not end the process before the token file is withdrawn and the proxy closed; it
+        // only cuts the wait for recordings short.
+        shutdown = armShutdownSignals();
         // Turns from the command's last responses can still be in flight; read results only after.
         // The same scope as the summary and gates: this run's session only (A07).
-        recordingDrain = await proxy.drainRecordings(RECORDING_DRAIN_TIMEOUT_MS, { sessionId });
+        const interruptedBy = await Promise.race([
+          proxy.drainRecordings(RECORDING_DRAIN_TIMEOUT_MS, { sessionId }).then((drain) => {
+            recordingDrain = drain;
+            return null;
+          }),
+          shutdown.received,
+        ]);
+        if (interruptedBy !== null) {
+          recordingDrain = await proxy.drainRecordings(0, { sessionId });
+          process.stderr.write(`[kvdiff] ${interruptedBy} received: no longer waiting for turn recordings.\n`);
+        }
         if (!recordingDrain.drained) {
           process.stderr.write(
-            `[kvdiff] warning: ${recordingDrain.pending} turn recording(s) still in progress after ${RECORDING_DRAIN_TIMEOUT_MS} ms; ` +
+            `[kvdiff] warning: ${recordingDrain.pending} turn recording(s) still in progress ` +
+              `${interruptedBy !== null ? "when kvdiff was interrupted" : `after ${RECORDING_DRAIN_TIMEOUT_MS} ms`}; ` +
               `the summary and CI gates leave them out.\n`
           );
         }
@@ -1234,9 +1276,13 @@ export async function main(
       process.exitCode = exitCode;
     } finally {
       if (tokenFile) withdrawAccessToken(env, args.host, proxy.port, proxy.accessToken);
-      // This run's recordings were drained above, before the summary and the gates were read;
-      // waiting again cannot change what was reported (N06).
-      await proxy.close({ drainTimeoutMs: 0 });
+      try {
+        // This run's recordings were drained above, before the summary and the gates were read;
+        // waiting again cannot change what was reported (N06).
+        await proxy.close({ drainTimeoutMs: 0 });
+      } finally {
+        shutdown?.disarm();
+      }
     }
   } finally {
     store.close();

@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
+import { constants as osConstants } from "node:os";
 import { dirname, extname, join, resolve } from "node:path";
 
 export interface RunWrappedOptions {
@@ -177,6 +178,33 @@ function commandProcessor(env: NodeJS.ProcessEnv): string {
   return env.ComSpec || env.COMSPEC || join(env.SystemRoot || env.SYSTEMROOT || env.windir || "C:\\Windows", "System32", "cmd.exe");
 }
 
+/** Exit status of a command a signal ended: 128 + the signal's number, as a shell reports it (N19). */
+export function signalExitCode(signal: NodeJS.Signals): number {
+  return 128 + (osConstants.signals[signal] ?? osConstants.signals.SIGINT);
+}
+
+/**
+ * Signals kvdiff passes on to the wrapped command. On Windows the console signals (Ctrl+C,
+ * Ctrl+Break, a closed console window) are not passed on: the console delivers them to the command
+ * and to everything it started, because they share kvdiff's console. Killing the command here as
+ * well would end it at once (Windows has no signal to send, only termination), and for a batch
+ * file that is cmd.exe, whose program would be left running without it (N19). kvdiff only
+ * listens, so that it outlives the command and still records its last turns and cleans up.
+ */
+const FORWARDED_SIGNALS: ReadonlyArray<{ signal: NodeJS.Signals; pass: boolean }> =
+  process.platform === "win32"
+    ? [
+        { signal: "SIGINT", pass: false },
+        { signal: "SIGBREAK", pass: false },
+        { signal: "SIGHUP", pass: false },
+        { signal: "SIGTERM", pass: true },
+      ]
+    : [
+        { signal: "SIGINT", pass: true },
+        { signal: "SIGHUP", pass: true },
+        { signal: "SIGTERM", pass: true },
+      ];
+
 export async function runWrappedCommand(opts: RunWrappedOptions): Promise<number> {
   if (opts.command.length === 0) {
     return 1;
@@ -216,14 +244,14 @@ export async function runWrappedCommand(opts: RunWrappedOptions): Promise<number
       windowsVerbatimArguments,
     });
 
-    const forwardSigInt = () => child.kill("SIGINT");
-    const forwardSigTerm = () => child.kill("SIGTERM");
-    process.on("SIGINT", forwardSigInt);
-    process.on("SIGTERM", forwardSigTerm);
+    const listeners = FORWARDED_SIGNALS.map(({ signal, pass }) => {
+      const listener = pass ? () => void child.kill(signal) : () => {};
+      process.on(signal, listener);
+      return { signal, listener };
+    });
 
     const cleanup = () => {
-      process.off("SIGINT", forwardSigInt);
-      process.off("SIGTERM", forwardSigTerm);
+      for (const { signal, listener } of listeners) process.off(signal, listener);
     };
 
     child.on("error", (err) => {
@@ -236,7 +264,7 @@ export async function runWrappedCommand(opts: RunWrappedOptions): Promise<number
       if (typeof code === "number") {
         resolveExit(code);
       } else if (signal) {
-        resolveExit(130);
+        resolveExit(signalExitCode(signal));
       } else {
         resolveExit(0);
       }
