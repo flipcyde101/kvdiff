@@ -328,6 +328,18 @@ function foldTurn(agg: LiveAggregate, t: FoldedTurn): void {
   if (breakTurn) r.break_count = Number(r.break_count ?? 0) + 1;
 }
 
+/** The diagnosis stored in place of one an older build saved as unreadable JSON. */
+const UNREADABLE_DIAGNOSIS = {
+  kind: "UNKNOWN",
+  byteOffset: null,
+  jsonPath: null,
+  prevSnippet: "",
+  currSnippet: "",
+  summary: "The diagnosis an earlier kvdiff build stored for this turn could not be read, so the turn has no diagnosis and its loss is unknown.",
+  wastedUsd: null,
+  cacheHitRate: null,
+};
+
 /** A row the open-time cost pass re-evaluates (no bodies). */
 interface RepriceRow {
   id: number;
@@ -527,6 +539,7 @@ export class KvStore {
       // keys identify a conversation.
       this.db.exec("UPDATE turns SET explicit_key = NULL WHERE healed = 1 AND explicit_key = 'kvdiff-' || session_id;");
     }
+    this.quarantineUnreadableRows();
     this.scrubOlderRowsExcerpts();
     // Every open, not once: an older build can keep writing rows with its own algorithm into a
     // migrated database, and those rows must be comparable with the ones this build writes.
@@ -669,7 +682,8 @@ export class KvStore {
     let ttl1h = false;
     const atMs = Number(r.request_started_ms ?? r.timestamp_ms);
     if (!usage || model.length === 0) {
-      status = r.cost_status === "local" || provider === "local-openai" ? "local" : "legacy";
+      const unavailable = parseObject(r.usage_json)?.usageAvailable === false;
+      status = r.cost_status === "local" || provider === "local-openai" ? "local" : unavailable ? "unmeasured" : "legacy";
     } else {
       const measured = costStatusFor(model, provider, usage);
       status = !complete && measured !== "local" ? "unmeasured" : measured;
@@ -1456,6 +1470,26 @@ export class KvStore {
         RETURNING session_id, turn_index
       `)
       .all(JSON.stringify(ids)) as Array<{ session_id: string; turn_index: number }>;
+  }
+
+  /**
+   * Rows an older build wrote (cost_version NULL) whose diagnosis or usage is not a JSON object
+   * (malformed text, null, an array) would make every json_extract over the table fail, so one bad
+   * row could keep the whole database from opening (R07). Their diagnosis is replaced by an UNKNOWN
+   * one with no loss figure and no excerpts; unreadable usage makes the turn unmeasured. Runs first.
+   */
+  private quarantineUnreadableRows(): void {
+    const notObject = (col: string) => `(CASE WHEN json_valid(${col}) THEN json_type(${col}) ELSE 'invalid' END) != 'object'`;
+    this.db
+      .prepare(`
+        UPDATE turns SET diagnosis_json = ?, break_kind = 'UNKNOWN', wasted_usd = 0
+        WHERE cost_version IS NULL AND ${notObject("diagnosis_json")}
+      `)
+      .run(JSON.stringify(UNREADABLE_DIAGNOSIS));
+    this.db.exec(`
+      UPDATE turns SET usage_json = '{"usageAvailable":false}', cost_status = 'unmeasured', cost_usd = 0
+      WHERE cost_version IS NULL AND ${notObject("usage_json")};
+    `);
   }
 
   /**

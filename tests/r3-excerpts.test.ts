@@ -144,3 +144,30 @@ describe("R01: repricing never restores excerpts a prune removed", () => {
     expect(excerpts(path)).toEqual([]);
   });
 });
+
+describe("R07: unreadable stored JSON does not stop the database from opening", () => {
+  for (const [label, bad] of [["malformed JSON", "{not json"], ["JSON null", "null"], ["a JSON array", "[1,2]"]] as const) {
+    it(`a body-less 0.1.2 row whose diagnosis is ${label}`, () => {
+      const path = db012("absent");
+      const db = new DatabaseSync(path);
+      db.prepare("INSERT INTO sessions VALUES ('other', 'other', NULL, 0, 2)").run();
+      db.prepare("UPDATE turns SET diagnosis_json = ?, raw_request_body = '' WHERE turn_index = 2").run(bad);
+      db.prepare("UPDATE turns SET usage_json = ? WHERE turn_index = 3").run(bad);
+      db.close();
+      for (let open = 0; open < 2; open++) {
+        const store = new KvStore(path);
+        cleanups.push(() => { try { store.close(); } catch { /* closed */ } });
+        const turns = store.getSessionTurnSummaries("s");
+        expect(turns).toHaveLength(3);
+        expect(turns[1].diagnosis.kind).toBe("UNKNOWN");
+        expect(turns[1].diagnosis.wastedUsd).toBeNull();
+        expect(turns[2].costStatus).toBe("unmeasured");
+        const s = store.getSessionSummary("s")!;
+        expect(s.turnCount).toBe(3);
+        expect(s.totalWastedUsd).toBeNull();
+        expect(store.getSessionSummary("other")).not.toBeNull();
+        store.close();
+      }
+    });
+  }
+});
