@@ -3,8 +3,10 @@ import {
   KIND_LABEL,
   costBreakdownLabel,
   costLabel,
+  generationLabel,
   hitLabel,
   isBreakTurn,
+  isIncompleteTurn,
   promptCountersLabel,
   sessionSpendLabel,
   sessionWastedLabel,
@@ -228,5 +230,30 @@ describe("H3/M4: unavailable measurements never read as zero", () => {
       "9,000 tok · price unknown"
     );
     expect(turnLossLabel(turn(1, "priced", { kind: "HISTORY_MUTATED", wastedUsd: 0.5, wastedTokens: 9_000 }))).toBe("$0.5000");
+  });
+});
+
+// N5: incomplete generations are shown apart from the cache diagnosis and healing.
+describe("N5: incomplete generations", () => {
+  const failed = (status: "provider_error" | "unterminated" | "complete" | undefined) => {
+    const t = turn(0.02, "priced", { kind: "HISTORY_MUTATED", wastedUsd: 0.01, wastedTokens: 4_000, cacheHitRate: 0.4 });
+    t.generationStatus = status;
+    return t;
+  };
+
+  it("names the status in plain words; complete or missing has no tag", () => {
+    expect(generationLabel(failed("provider_error"))?.text).toBe("Provider error");
+    expect(generationLabel(failed("unterminated"))?.text).toBe("Stream cut off");
+    expect(generationLabel(failed("complete"))).toBeNull();
+    expect(generationLabel(failed(undefined))).toBeNull();
+    expect(isIncompleteTurn(failed("unterminated"))).toBe(true);
+    expect(isIncompleteTurn(failed(undefined))).toBe(false);
+  });
+
+  it("hit rate and cost of an incomplete turn are marked partial, not shown as normal", () => {
+    expect(hitLabel(failed("provider_error"))).toEqual({ text: "~40%", tone: "muted" });
+    expect(costLabel(failed("provider_error"))).toBe("~$0.0100 lost");
+    expect(turnCostLabel(failed("unterminated"))).toEqual({ text: "$0.0200", note: "partial usage, generation incomplete" });
+    expect(hitLabel(failed("complete"))).toEqual({ text: "40%", tone: "hot" });
   });
 });

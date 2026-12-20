@@ -22,6 +22,7 @@ import {
   costBreakdownLabel,
   costLabel,
   formatSeconds,
+  generationLabel,
   formatTokens,
   formatUsd,
   hitLabel,
@@ -486,13 +487,14 @@ export function App() {
                 const bar = usageBar(t.usage);
                 const scale = (Math.max(1, t.usage.totalPromptTokens) / maxPrompt) * 100;
                 const hit = hitLabel(t);
+                const gen = generationLabel(t);
                 return (
                   <li key={t.id}>
                     <button
                       type="button"
-                      class={`turn ${isBreak ? "break" : ""}`}
+                      class={`turn ${isBreak ? "break" : ""} ${gen ? "incomplete" : ""}`}
                       aria-current={t.id === selectedTurnId}
-                      aria-label={`Turn ${t.turnIndex}: ${KIND_LABEL[t.diagnosis.kind]}, ${hit.tone === "muted" ? "no hit rate" : `${hit.text} cache hit`}, ${costLabel(t)}`}
+                      aria-label={`Turn ${t.turnIndex}: ${gen ? `${gen.text}, partial usage, ` : ""}${t.healed ? "healed, " : ""}${KIND_LABEL[t.diagnosis.kind]}, ${hit.text === "n/a" || hit.text === "–" ? "no hit rate" : `${hit.text.replace("~", "about ")} cache hit`}, ${costLabel(t).replace("~", "about ")}`}
                       onClick={() => selectTurn(t.id)}
                     >
                       <span class="t-index">{t.turnIndex}</span>
@@ -507,9 +509,14 @@ export function App() {
                         <span class="bar bar-unknown" aria-hidden="true" title="Usage counters not reported" />
                       )}
                       <span class={`t-hit ${hit.tone}`}>{hit.text}</span>
-                      {t.healed || t.diagnosis.kind !== "NONE" ? (
-                        <span class={`tag ${t.healed ? "healed" : isBreak ? "hot" : isCompactedTurn(t) ? "expected" : ""}`}>
-                          {t.healed ? "Healed" : KIND_LABEL[t.diagnosis.kind]}
+                      {gen || t.healed || t.diagnosis.kind !== "NONE" ? (
+                        <span class="tags">
+                          {gen && <span class="tag incomplete">{gen.text}</span>}
+                          {(t.healed || t.diagnosis.kind !== "NONE") && (
+                            <span class={`tag ${t.healed ? "healed" : isBreak ? "hot" : isCompactedTurn(t) ? "expected" : ""}`}>
+                              {t.healed ? "Healed" : KIND_LABEL[t.diagnosis.kind]}
+                            </span>
+                          )}
                         </span>
                       ) : (
                         <span class="tag-none" aria-hidden="true" />

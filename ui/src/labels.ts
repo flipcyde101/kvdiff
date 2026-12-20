@@ -31,6 +31,34 @@ export function isCompactedTurn(t: TurnSummary): boolean {
   return t.diagnosis.kind === "COMPACTED";
 }
 
+/**
+ * How the generation ended, judged apart from the cache diagnosis and healing. Null for a complete
+ * generation (and rows recorded before the status existed). The counters of an incomplete one can
+ * be partial, so its hit rate and cost are not a full measurement.
+ */
+export function generationLabel(t: TurnSummary): { text: string; detail: string } | null {
+  switch (t.generationStatus) {
+    case "provider_error":
+      return {
+        text: "Provider error",
+        detail:
+          "The provider reported an error during this generation. Its usage counters can be partial, so the hit rate and cost below are not a complete measurement, and kvdiff never compares later turns against it.",
+      };
+    case "unterminated":
+      return {
+        text: "Stream cut off",
+        detail:
+          "The stream ended before the provider's final event. Its usage counters can be partial, so the hit rate and cost below are not a complete measurement, and kvdiff never compares later turns against it.",
+      };
+    default:
+      return null;
+  }
+}
+
+export function isIncompleteTurn(t: TurnSummary): boolean {
+  return generationLabel(t) !== null;
+}
+
 export function formatUsd(n: number): string {
   return `$${n.toFixed(n >= 1 ? 2 : 4)}`;
 }
@@ -48,11 +76,21 @@ export function hitLabel(t: TurnSummary): { text: string; tone: "muted" | "hot" 
   const k = t.diagnosis.kind;
   if (k === "FIRST_TURN") return { text: "–", tone: "muted" };
   if (k === "USAGE_UNAVAILABLE" || t.diagnosis.cacheHitRate === null) return { text: "n/a", tone: "muted" };
+  // An incomplete generation's rate comes from partial counters: approximate and never hot.
+  if (isIncompleteTurn(t)) return { text: `~${Math.round(t.diagnosis.cacheHitRate * 100)}%`, tone: "muted" };
   return { text: `${Math.round(t.diagnosis.cacheHitRate * 100)}%`, tone: isBreakTurn(t) ? "hot" : "plain" };
 }
 
-/** Cost cell: wasted dollars when the price is known, else re-read tokens and time, else latency. */
+/**
+ * Cost cell: wasted dollars when the price is known, else re-read tokens and time, else latency.
+ * Figures from an incomplete generation are marked approximate with "~".
+ */
 export function costLabel(t: TurnSummary): string {
+  const figure = costFigure(t);
+  return figure !== null && isIncompleteTurn(t) ? `~${figure}` : figure ?? `${t.latencyMs} ms`;
+}
+
+function costFigure(t: TurnSummary): string | null {
   const d = t.diagnosis;
   if (d.kind === "COMPACTED") {
     if (d.wastedUsd !== null && d.wastedUsd > 0) return `${formatUsd(d.wastedUsd)} re-cache`;
@@ -65,7 +103,7 @@ export function costLabel(t: TurnSummary): string {
     const time = typeof d.wastedMs === "number" && d.wastedMs > 0 ? ` · ${formatSeconds(d.wastedMs)}` : "";
     return `${formatTokens(tokens)} tok${time}`;
   }
-  return `${t.latencyMs} ms`;
+  return null;
 }
 
 function plural(n: number, one: string, many = `${one}s`): string {
@@ -84,7 +122,7 @@ export function turnCostLabel(t: TurnSummary): { text: string; note: string | nu
     return { text: "Price unknown", note: UNPRICED_REASON[t.costStatus ?? "legacy"] ?? null };
   }
   if (t.costStatus === "local") return { text: "$0 · local", note: null };
-  return { text: `$${t.costUsd.toFixed(4)}`, note: null };
+  return { text: `$${t.costUsd.toFixed(4)}`, note: isIncompleteTurn(t) ? "partial usage, generation incomplete" : null };
 }
 
 /**

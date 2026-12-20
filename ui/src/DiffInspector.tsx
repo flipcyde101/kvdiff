@@ -1,7 +1,16 @@
 import { useState } from "preact/hooks";
 import type { TurnSummary } from "./api.js";
 import { highlightSnippetAt } from "../../src/diff/highlight.js";
-import { KIND_LABEL, formatTokens, isBreakTurn, promptCountersLabel, turnCostLabel, turnLossLabel } from "./labels.js";
+import {
+  KIND_LABEL,
+  formatTokens,
+  generationLabel,
+  hitLabel,
+  isBreakTurn,
+  promptCountersLabel,
+  turnCostLabel,
+  turnLossLabel,
+} from "./labels.js";
 
 export { highlightSnippetAt };
 
@@ -25,12 +34,16 @@ export function DiffInspector({ turn }: Props) {
   const prevDiff = highlightSnippetAt(d.prevSnippet, d.currSnippet, d.prevHighlightOffset);
   const currDiff = highlightSnippetAt(d.currSnippet, d.prevSnippet, d.currHighlightOffset);
   const prevTurnLabel = typeof d.prevTurnIndex === "number" ? `Turn ${d.prevTurnIndex}` : `Turn ${turn.turnIndex - 1}`;
+  const gen = generationLabel(turn);
+  const hitCell = hitLabel(turn);
   const hit =
-    d.kind === "USAGE_UNAVAILABLE" || d.cacheHitRate === null
-      ? "n/a"
-      : d.kind === "FIRST_TURN"
-        ? "warm-up"
-        : `${Math.round(d.cacheHitRate * 100)}%`;
+    d.kind === "FIRST_TURN"
+      ? d.cacheHitRate === null
+        ? "n/a"
+        : "warm-up"
+      : gen && hitCell.text !== "n/a"
+        ? `${hitCell.text} · partial`
+        : hitCell.text;
   const cost = turnCostLabel(turn);
   const compaction = d.kind === "COMPACTED" ? d.compaction : undefined;
   const loss = turnLossLabel(turn);
@@ -53,6 +66,7 @@ export function DiffInspector({ turn }: Props) {
       <div class="insp-top">
         <h2 class="insp-title">
           Turn {turn.turnIndex} · {turn.healed ? "Healed" : KIND_LABEL[d.kind]}
+          {gen && <span class="tag incomplete insp-tag">{gen.text}</span>}
           <small>
             {turn.provider} · {turn.model}
             {d.kind !== "NONE" && d.kind !== "FIRST_TURN" ? ` · ${d.kind}` : ""}
@@ -65,12 +79,18 @@ export function DiffInspector({ turn }: Props) {
         </div>
       </div>
 
+      {gen && (
+        <p class="gen-note" role="note">
+          <strong>{gen.text}:</strong> {gen.detail}
+        </p>
+      )}
+
       <p class="summary">{d.summary}</p>
 
       <dl class="figures">
         <div class="figure">
           <dt>Cache hit</dt>
-          <dd class={hit === "n/a" ? "muted" : isBreak ? "hot" : ""}>{hit}</dd>
+          <dd class={hitCell.tone === "muted" ? "muted" : isBreak ? "hot" : ""}>{hit}</dd>
         </div>
         <div class="figure">
           <dt>Turn cost</dt>

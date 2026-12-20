@@ -173,6 +173,12 @@ h1, h2, h3, p { margin: 0; }
 }
 .tag.hot { border-color: #ff4b3099; color: #ffb3a6; background: #ff4b3014; }
 .tag.healed { border-color: #93d9b699; color: var(--ok); }
+/* Incomplete generation: a warning about the measurement itself, dashed so it never reads as a break. */
+.tag.incomplete { border-style: dashed; border-color: #ff765fb3; color: #ffc9bf; background: transparent; }
+.tags { display: flex; flex-wrap: wrap; gap: 4px; justify-self: start; min-width: 0; }
+.turn.incomplete .t-cost { color: var(--muted); }
+.insp-tag { display: inline-block; margin-left: 10px; vertical-align: middle; }
+.gen-note { margin-top: 14px; padding: 10px 12px; border-left: 2px dashed var(--focus); background: #ff4b300d; font-size: 14px; line-height: 1.5; max-width: 68ch; }
 /* Context compaction: an expected one-time re-cache, so neutral instead of the hot break colour. */
 .tag.expected { border-style: dashed; border-color: #ffffff59; color: var(--ink); background: #ffffff08; }
 .empty { padding: 28px 0; color: var(--muted); border-bottom: 1px solid var(--line); }
@@ -230,7 +236,8 @@ h1, h2, h3, p { margin: 0; }
   .bar { grid-area: b; }
   .t-hit { grid-area: h; }
   .t-cost { grid-area: c; }
-  .tag { grid-area: t; margin-top: 7px; }
+  .tag, .tags { grid-area: t; margin-top: 7px; }
+  .tags .tag { margin-top: 0; }
   .tag-none { display: none; }
 }
 @media (max-width: 760px) {
