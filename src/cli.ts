@@ -262,11 +262,14 @@ Share reports (report --format md|html):
   (date to the day), weighted hit rate, breaks (turn, kind, byte, path, tokens re-read, cost or
   "price unknown"), heal notes, pricing date and kvdiff version, with a "Made with kvdiff" footer.
   Never overwrites a file without --force. Errors exit 1 with a code (session_not_found,
-  output_exists, excerpts_unavailable, write_failed); under --json as {"error":{"code":...}}, and
-  success prints {"schemaVersion":2,"format","sessionId","path","bytes","redacted","excerpts",
-  "excerptsIncluded","excerptCount"}: "redacted":false and "excerpts":"raw" with --include-excerpts.
-  A file is written to a temporary file first and then moved into place, so a failed write leaves
-  any earlier report untouched.
+  output_exists, excerpts_unavailable, write_failed, publish_unsupported); under --json as
+  {"error":{"code":...}}, and success prints {"schemaVersion":2,"format","sessionId","path",
+  "bytes","redacted","excerpts","excerptsIncluded","excerptCount"}: "redacted":false and
+  "excerpts":"raw" with --include-excerpts. A file is written to a temporary file first and then
+  moved into place, so a failed write leaves any earlier report untouched. A new report file is
+  created with mode 0600; --force keeps the permissions of the file it replaces. Without --force
+  the file is published with a hard link; on a file system without hard links nothing is written
+  (publish_unsupported).
 
 Prune rules:
   kvdiff prune [--older-than <dur>]

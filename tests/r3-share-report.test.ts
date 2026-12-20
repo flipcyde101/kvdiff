@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildShareModel, publicModelLabel, renderHtml, renderMarkdown } from "../src/report/share.js";
-import { exportShareReport } from "../src/report/export.js";
+import { defaultShareExportIo, exportShareReport } from "../src/report/export.js";
 import type { CacheDiagnosis, SessionSummary, TurnSummary } from "../src/types.js";
 
 function session(over: Partial<SessionSummary> = {}): SessionSummary {
@@ -298,8 +298,9 @@ describe("A10: a failed write never destroys the previous report", () => {
     const out = join(dir, "r.md");
     writeFileSync(out, "previous good report");
     const failing = {
-      writeFile: (path: string, data: string) => {
-        writeFileSync(path, data.slice(0, 5));
+      ...defaultShareExportIo,
+      write: (fd: number, data: string) => {
+        writeSync(fd, data.slice(0, 5));
         throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
       },
     };
@@ -316,7 +317,8 @@ describe("A10: a failed write never destroys the previous report", () => {
     const dir = tempDir();
     const out = join(dir, "new.md");
     const failing = {
-      writeFile: () => {
+      ...defaultShareExportIo,
+      createExclusive: () => {
         throw Object.assign(new Error("EIO"), { code: "EIO" });
       },
     };

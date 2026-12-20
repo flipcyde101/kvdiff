@@ -36,7 +36,7 @@ export const BACKLINK_TEXT = "github.com/flipcyde101/kvdiff";
 export type ShareFormat = "md" | "html";
 
 /** Stable error codes for share exports. */
-export type ShareErrorCode = "session_not_found" | "excerpts_unavailable" | "output_exists" | "write_failed";
+export type ShareErrorCode = "session_not_found" | "excerpts_unavailable" | "output_exists" | "write_failed" | "publish_unsupported";
 
 export class ShareReportError extends Error {
   constructor(

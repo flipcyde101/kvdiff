@@ -1,13 +1,31 @@
 /**
  * `kvdiff report --format md|html`: render a share report and write it to stdout or a file.
- * The file is written whole to a temporary file next to the target first and only then published
- * (renamed over the target with --force, linked in exclusively without), so a failed write never
- * truncates an earlier report or leaves a partial file behind. Never overwrites unless forced.
+ * The file is written whole (and synced) to a temporary file next to the target first and only
+ * then published: renamed over the target with --force, hard-linked in without it (a link fails
+ * when the target exists, so nothing is ever overwritten unless forced). A failed write never
+ * truncates an earlier report or leaves a partial file behind.
+ * - Permissions (B01): a forced replacement keeps the replaced file's permission bits; a new
+ *   report is created 0600 (owner read/write only), since it can hold raw prompt excerpts. On
+ *   Windows the file inherits the directory's ACLs and no mode is applied.
+ * - No hard links (A10): publication fails with `publish_unsupported` and nothing is written;
+ *   kvdiff never copies into the destination, which a reader could see half-written.
+ * - Temporary files (B06, B07): a short random name (`.kvdiff-<hex>.tmp`) in the target
+ *   directory; a name collision is retried, and only a file this call created is ever removed.
  * Errors are ShareReportError with a stable code.
  */
-import { copyFileSync, constants as fsConstants, linkSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  fchmodSync,
+  fsyncSync,
+  linkSync,
+  openSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeSync,
+} from "node:fs";
 import { randomBytes } from "node:crypto";
-import { basename, dirname, join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type { SessionSummary, TurnSummary } from "../types.js";
 import {
   buildShareModel,
@@ -19,14 +37,32 @@ import {
   type ShareFormat,
 } from "./share.js";
 
-/** File operations the exporter uses; replaceable in tests to simulate a failed write. */
+/** File operations the exporter uses; replaceable in tests to simulate failures. */
 export interface ShareExportIo {
-  writeFile(path: string, data: string): void;
+  /** Create `path` exclusively (EEXIST when anything is there) and return its descriptor. */
+  createExclusive(path: string, mode: number): number;
+  /** Write all of `data` to the descriptor. */
+  write(fd: number, data: string): void;
+  /** Hard-link `existing` to `path`; EEXIST when `path` exists. */
+  link(existing: string, path: string): void;
+  /** A fresh temporary basename (in the target directory). */
+  tempName(): string;
 }
 
-const defaultIo: ShareExportIo = {
-  writeFile: (path, data) => writeFileSync(path, data, { encoding: "utf8", flag: "wx", mode: 0o644 }),
+export const defaultShareExportIo: ShareExportIo = {
+  createExclusive: (path, mode) => openSync(path, "wx", mode),
+  write: (fd, data) => {
+    const buf = Buffer.from(data, "utf8");
+    for (let off = 0; off < buf.length; ) off += writeSync(fd, buf, off, buf.length - off);
+  },
+  link: (existing, path) => linkSync(existing, path),
+  tempName: () => `.kvdiff-${randomBytes(8).toString("hex")}.tmp`,
 };
+
+/** Mode of a new report: owner read/write only. */
+const NEW_REPORT_MODE = 0o600;
+const TEMP_NAME_ATTEMPTS = 5;
+const isWindows = process.platform === "win32";
 
 export interface ShareExportOptions {
   format: ShareFormat;
@@ -66,20 +102,78 @@ function removeQuietly(path: string): void {
   }
 }
 
+/** B01: the permission bits to give the report: those of the file it replaces, else 0600. */
+function reportMode(target: string, force: boolean): number {
+  if (!force) return NEW_REPORT_MODE;
+  try {
+    const st = statSync(target);
+    return st.isFile() ? st.mode & 0o7777 : NEW_REPORT_MODE;
+  } catch {
+    return NEW_REPORT_MODE;
+  }
+}
+
+/**
+ * Create and fill a temporary file next to `target`. Returns its path; on failure removes only a
+ * file this call created (B07) and rethrows. A name that is already taken is retried.
+ */
+function writeTemp(io: ShareExportIo, target: string, content: string, mode: number): string {
+  let lastCollision: NodeJS.ErrnoException | null = null;
+  for (let attempt = 0; attempt < TEMP_NAME_ATTEMPTS; attempt++) {
+    const tmp = join(dirname(target), io.tempName());
+    let fd: number;
+    try {
+      fd = io.createExclusive(tmp, mode);
+    } catch (err) {
+      // Someone else's file: never ours to remove. Try another name.
+      if ((err as NodeJS.ErrnoException).code === "EEXIST") {
+        lastCollision = err as NodeJS.ErrnoException;
+        continue;
+      }
+      throw err;
+    }
+    try {
+      try {
+        // The creation mode is narrowed by the umask; set the exact bits (POSIX only).
+        if (!isWindows) fchmodSync(fd, mode);
+        io.write(fd, content);
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+    } catch (err) {
+      removeQuietly(tmp);
+      throw err;
+    }
+    return tmp;
+  }
+  // Every name collided: a temporary-file problem, not an existing report.
+  throw Object.assign(new Error(`no free temporary file name next to the target (${lastCollision?.message ?? "EEXIST"})`), {
+    code: "ETEMPNAME",
+  });
+}
+
 /** Put the finished temporary file at `target`: replace it when forced, else only if absent. */
-function publish(tmp: string, target: string, force: boolean): void {
+function publish(io: ShareExportIo, tmp: string, target: string, force: boolean): void {
   if (force) {
     renameSync(tmp, target);
     return;
   }
   try {
     // A hard link fails with EEXIST when the target exists, so no check-then-write race can overwrite it.
-    linkSync(tmp, target);
+    io.link(tmp, target);
   } catch (err) {
+    removeQuietly(tmp);
     const code = (err as NodeJS.ErrnoException).code;
     if (code === "EEXIST") throw err;
-    // File systems without hard links: an exclusive copy keeps the same no-overwrite guarantee.
-    copyFileSync(tmp, target, fsConstants.COPYFILE_EXCL);
+    // A10: no atomic no-replace publication on this file system. Copying into the destination
+    // would expose a partial file and block a retry, so nothing is published.
+    throw new ShareReportError(
+      "publish_unsupported",
+      `Could not create ${target} without risking an overwrite: this file system does not support hard links (${code ?? "unknown"}). ` +
+        `Nothing was written. Choose an --out on another file system, or pass --force to move the report into place (that replaces any file at this path).`,
+      { path: target, errno: code ?? null }
+    );
   }
   removeQuietly(tmp);
 }
@@ -111,13 +205,18 @@ export function exportShareReport(
         : null;
   if (target === null) return { ...base, path: null };
 
-  const io = opts.io ?? defaultIo;
-  const tmp = join(dirname(target), `.${basename(target)}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
+  const io = opts.io ?? defaultShareExportIo;
   try {
-    io.writeFile(tmp, content);
-    publish(tmp, target, opts.force);
+    const tmp = writeTemp(io, target, content, reportMode(target, opts.force));
+    try {
+      publish(io, tmp, target, opts.force);
+    } catch (err) {
+      // Ours, and not published (a successful rename or link leaves nothing at tmp to remove).
+      removeQuietly(tmp);
+      throw err;
+    }
   } catch (err) {
-    removeQuietly(tmp);
+    if (err instanceof ShareReportError) throw err;
     const code = (err as NodeJS.ErrnoException).code;
     if (code === "EEXIST") {
       throw new ShareReportError("output_exists", `${target} already exists. Pass --force to overwrite it, or choose another --out.`, {
