@@ -125,6 +125,43 @@ describe("H1: session API requires the per-launch access token", () => {
     expect((JSON.parse(sessions.body) as Array<{ id: string }>)[0].id).toBe("s-auth");
   });
 
+  /** RFC 6265 section 5.1.4: whether a browser attaches a cookie with `cookiePath` to `requestPath`. */
+  function pathMatches(cookiePath: string, requestPath: string): boolean {
+    if (requestPath === cookiePath) return true;
+    if (!requestPath.startsWith(cookiePath)) return false;
+    return cookiePath.endsWith("/") || requestPath[cookiePath.length] === "/";
+  }
+
+  it("N02: the cookie is scoped to the session API path, so a browser sends it nowhere else on this host", async () => {
+    const proxy = await startProxy();
+    const host = { Host: `127.0.0.1:${proxy.port}` };
+    const res = await send(proxy.port, `/?token=${proxy.accessToken}`, host);
+    const setCookie = res.headers["set-cookie"] ?? [];
+    expect(setCookie).toHaveLength(1);
+    const [pair, ...attributes] = setCookie[0].split(";").map((part) => part.trim());
+    expect(pair).toBe(`kvdiff_token_${proxy.port}=${proxy.accessToken}`);
+    // Cookies ignore the port: with Path=/ every other server on this host name (a dev server on
+    // 127.0.0.1:3000, and whatever it proxies to) would be sent the token with every request.
+    expect(attributes.sort()).toEqual(["HttpOnly", "Path=/__kvdiff/api", "SameSite=Strict"]);
+    const cookiePath = attributes.find((a) => a.startsWith("Path="))!.slice("Path=".length);
+
+    for (const elsewhere of ["/", "/index.html", "/assets/index.js", "/v1/messages", "/api/sessions", "/__kvdiff", "/__kvdiff/", "/__kvdiff/apix", "/__kvdiff/api-v2/sessions"]) {
+      expect(pathMatches(cookiePath, elsewhere), elsewhere).toBe(false);
+    }
+    // The page still works after the redirect and after a reload: every request the UI makes with
+    // credentials is under the cookie's path, and the server accepts the cookie there.
+    for (const path of API_PATHS) {
+      expect(pathMatches(cookiePath, path), path).toBe(true);
+      expect((await send(proxy.port, path, { ...host, Cookie: pair })).status, path).toBe(200);
+    }
+    const page = await send(proxy.port, "/", host);
+    expect(page.status).toBe(200);
+    const uiClient = readFileSync(join(import.meta.dirname, "..", "ui", "src", "api.ts"), "utf8");
+    const requested = [...uiClient.matchAll(/["'`](\/[A-Za-z_][^"'`\s]*)/g)].map((m) => m[1]);
+    expect(requested.length).toBeGreaterThanOrEqual(3);
+    for (const url of requested) expect(pathMatches(cookiePath, url.replace(/\$\{.*$/, "x")), url).toBe(true);
+  });
+
   it("a wrong token on the link redirects without setting a cookie", async () => {
     const proxy = await startProxy();
     const res = await send(proxy.port, "/?token=nope", { Host: `127.0.0.1:${proxy.port}` });

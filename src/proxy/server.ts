@@ -28,6 +28,7 @@ import { createUsageAccumulator, StreamingUsageSseParser } from "./sse.js";
 import { extractResponseId } from "../providers/response-id.js";
 import {
   buildAccessCookie,
+  SESSION_API_PATH,
   generateAccessToken,
   isAuthorizedRequest,
   TOKEN_QUERY_PARAM,
@@ -1539,7 +1540,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
         return;
       }
 
-      const isApiRoute = pathname === "/__kvdiff/api" || pathname.startsWith("/__kvdiff/api/");
+      const isApiRoute = pathname === SESSION_API_PATH || pathname.startsWith(`${SESSION_API_PATH}/`);
       if (isApiRoute && !isAuthorizedRequest(req, accessToken, listenerPort)) {
         res.writeHead(401, {
           "content-type": "application/json; charset=utf-8",

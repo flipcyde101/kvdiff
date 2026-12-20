@@ -34,8 +34,16 @@ export function accessCookieName(port: number): string {
   return `kvdiff_token_${port}`;
 }
 
+/** Root of the session API: the only routes that need the token, so the only ones the cookie is for. */
+export const SESSION_API_PATH = "/__kvdiff/api";
+
+/**
+ * The cookie is limited to the session API's path (N02). Browsers key cookies by host name and
+ * ignore the port, so with `Path=/` the token would go to every other server on this host name
+ * (a dev server on another port, and whatever it logs or proxies to) with every request.
+ */
 export function buildAccessCookie(port: number, token: string): string {
-  return `${accessCookieName(port)}=${token}; HttpOnly; SameSite=Strict; Path=/`;
+  return `${accessCookieName(port)}=${token}; HttpOnly; SameSite=Strict; Path=${SESSION_API_PATH}`;
 }
 
 function readCookie(header: string | string[] | undefined, name: string): string | null {
