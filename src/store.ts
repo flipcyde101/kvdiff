@@ -983,13 +983,14 @@ export class KvStore {
     const persistBody = options?.storeBody !== false;
     const cacheTtl = turn.cacheTtl !== undefined ? turn.cacheTtl : cacheTtlPolicy(turn.provider, parseObject(turn.rawRequestBody));
     // The per-turn hit rate is the same share of the billed prompt the weighted rate uses, taken
-    // from the normalized usage, never the caller's figure (D05). An unmeasured turn has none.
+    // from the normalized usage, never the caller's figure (D05). A turn that is not a complete
+    // measurement (unavailable counters, a failed generation) has none, whatever the caller sent.
     const billedPrompt = effectivePromptTokens(storedUsage);
     const measuredRate =
-      cacheMeasured(storedUsage) && billedPrompt > 0
+      measurementEligible(storedUsage, generationStatus === "complete", turn.diagnosis.kind) && billedPrompt > 0
         ? Math.min(1, Math.max(0, (storedUsage.cacheReadTokens || 0) / billedPrompt))
         : null;
-    const rated = measuredRate !== null ? { ...turn.diagnosis, cacheHitRate: measuredRate } : turn.diagnosis;
+    const rated = { ...turn.diagnosis, cacheHitRate: measuredRate };
     const normalized = normalizeDiagnosis(rated, costStatus);
     // Privacy mode: excerpts are cut from request text, so they are never written or returned.
     const diagnosis = persistBody ? normalized : redactDiagnosisExcerpts(normalized, "privacy");
@@ -1909,6 +1910,15 @@ export function resolveBaseline(
 ): TurnRecord | null {
   if (sel.compactionCandidate && keepsCompactionComparison(diagnose(sel.compactionCandidate))) return sel.compactionCandidate;
   return sel.turn;
+}
+
+/**
+ * A turn's counters are a measurement: present cache counters, a complete generation and a
+ * diagnosis that did not find them unavailable. One rule for live rates, migrated rates and loss
+ * figures (D05, S04).
+ */
+function measurementEligible(usage: TokenUsage | null, complete: boolean, kind: string | undefined): usage is TokenUsage {
+  return usage !== null && complete && cacheMeasured(usage) && kind !== "USAGE_UNAVAILABLE";
 }
 
 /** Null out a dollar loss the turn's cost status cannot back (unknown price, unmeasured, legacy). */
