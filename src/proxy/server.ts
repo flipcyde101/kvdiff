@@ -518,6 +518,20 @@ function explainListenError(err: NodeJS.ErrnoException, host: string, port: numb
   return err;
 }
 
+/**
+ * Stop listening and cut every connection, so the returned promise always settles (N06).
+ * http.Server.close() alone waits for each connection to finish, and a request still in flight
+ * (an abandoned stream, an upstream that never answers, another client) does not finish by itself.
+ * Callers drain what they want kept first; cutting a client's connection also ends its upstream
+ * request.
+ */
+function closeListener(server: http.Server): Promise<void> {
+  return new Promise<void>((resolveClose) => {
+    server.close(() => resolveClose());
+    server.closeAllConnections();
+  });
+}
+
 async function listenAndVerifyProxyServer(
   server: http.Server,
   host: string,
@@ -538,8 +552,7 @@ async function listenAndVerifyProxyServer(
 
   const addr = server.address();
   if (!addr || typeof addr === "string") {
-    server.closeIdleConnections?.();
-    await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    await closeListener(server);
     throw new Error("Failed to resolve listening port");
   }
 
@@ -548,8 +561,7 @@ async function listenAndVerifyProxyServer(
     const unresolved = await assertNoSelfTargetUpstream(upstreams, listenerHosts, addr.port, probe);
     return { port: addr.port, listenerHosts, unresolved };
   } catch (err) {
-    server.closeIdleConnections?.();
-    await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    await closeListener(server);
     throw err;
   }
 }
@@ -2130,8 +2142,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
         client.end();
       }
       sseClients.clear();
-      server.closeIdleConnections?.();
-      await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+      await closeListener(server);
     },
   };
 }

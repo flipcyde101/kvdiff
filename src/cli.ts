@@ -1203,7 +1203,9 @@ export async function main(
       process.exitCode = exitCode;
     } finally {
       if (tokenFile) withdrawAccessToken(env, args.host, proxy.port, proxy.accessToken);
-      await proxy.close();
+      // This run's recordings were drained above, before the summary and the gates were read;
+      // waiting again cannot change what was reported (N06).
+      await proxy.close({ drainTimeoutMs: 0 });
     }
   } finally {
     store.close();
