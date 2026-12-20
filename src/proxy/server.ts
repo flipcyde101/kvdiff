@@ -14,6 +14,8 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { hostname as osHostname, networkInterfaces } from "node:os";
+import { lookup as dnsLookup } from "node:dns/promises";
+import { isIP } from "node:net";
 import type { KvStore } from "../store.js";
 import type { GenerationStatus, LocationUnavailableReason, ProviderKind, TokenUsage, TurnRecord } from "../types.js";
 import { detectProvider } from "../providers/detect.js";
@@ -268,17 +270,101 @@ function hostsCanShareListener(targetHost: string, listenerHosts: readonly strin
   });
 }
 
-function isSelfTargetUrl(url: string, listenerHosts: readonly string[], listenerPort: number): boolean {
-  let parsed: URL;
+/** How the self-target check sees this machine. Defaults use DNS and the OS; tests can inject. */
+export interface SelfTargetProbe {
+  /** Resolve a host name to addresses; [] when it cannot be resolved (default: DNS, 2 s budget). */
+  lookup?: (hostname: string) => Promise<string[]>;
+  /** This machine's interface addresses (default: os.networkInterfaces()). */
+  interfaceAddresses?: () => Array<{ address: string; family: "IPv4" | "IPv6" }>;
+  /** This machine's host name (default: os.hostname()). */
+  hostname?: () => string;
+}
+
+const SELF_TARGET_LOOKUP_TIMEOUT_MS = 2_000;
+
+async function defaultLookup(hostname: string): Promise<string[]> {
+  let timer: NodeJS.Timeout | undefined;
   try {
-    parsed = new URL(url);
+    const found = await Promise.race([
+      dnsLookup(hostname, { all: true, verbatim: true }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("lookup timed out")), SELF_TARGET_LOOKUP_TIMEOUT_MS);
+      }),
+    ]);
+    return found.map((a) => a.address);
   } catch {
-    return false;
+    // An upstream that does not resolve cannot be this listener; the request fails on its own.
+    return [];
+  } finally {
+    clearTimeout(timer);
   }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
-  const defaultPort = parsed.protocol === "https:" ? 443 : 80;
-  const targetPort = parsed.port ? Number(parsed.port) : defaultPort;
-  return targetPort === listenerPort && hostsCanShareListener(parsed.hostname, listenerHosts);
+}
+
+function defaultInterfaceAddresses(): Array<{ address: string; family: "IPv4" | "IPv6" }> {
+  const out: Array<{ address: string; family: "IPv4" | "IPv6" }> = [];
+  for (const list of Object.values(networkInterfaces())) {
+    for (const iface of list ?? []) {
+      out.push({ address: iface.address, family: iface.family === "IPv6" ? "IPv6" : "IPv4" });
+    }
+  }
+  return out;
+}
+
+/**
+ * First configured upstream that would send requests back into this listener, or null. An upstream
+ * loops when its port is the listener port and its host is the listener address, a loopback name
+ * the listener answers, or, for a wildcard listener (0.0.0.0, ::), any of this machine's interface
+ * addresses or its host name. Host names are resolved (DNS) before comparing, so an alias that
+ * points at this machine is caught too.
+ */
+export async function findSelfTargetUpstream(
+  upstreams: ReadonlyArray<{ label: string; url: string | undefined }>,
+  listenerHosts: readonly string[],
+  listenerPort: number,
+  probe: SelfTargetProbe = {}
+): Promise<{ label: string; url: string } | null> {
+  if (listenerPort <= 0) return null;
+  const lookup = probe.lookup ?? defaultLookup;
+  const listeners = listenerHosts.map(normalizeHostLiteral).filter(Boolean);
+  const anyV6 = listeners.includes("::");
+  const anyV4 = anyV6 || listeners.includes("0.0.0.0");
+  const localAddresses = new Set<string>();
+  let localHostname = "";
+  if (anyV4) {
+    for (const iface of (probe.interfaceAddresses ?? defaultInterfaceAddresses)()) {
+      // 0.0.0.0 accepts IPv4 only; :: is dual-stack.
+      if (iface.family === "IPv4" || anyV6) {
+        const n = normalizeHostLiteral(iface.address);
+        if (n) localAddresses.add(n);
+      }
+    }
+    localHostname = normalizeHostLiteral((probe.hostname ?? osHostname)());
+  }
+  const reaches = (candidate: string) =>
+    localAddresses.has(candidate) || hostsCanShareListener(candidate, listeners);
+
+  for (const { label, url } of upstreams) {
+    if (!url) continue;
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      continue;
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
+    const targetPort = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
+    if (targetPort !== listenerPort) continue;
+    const target = normalizeHostLiteral(parsed.hostname);
+    if (!target) continue;
+    if (reaches(target) || (localHostname && target === localHostname)) return { label, url };
+    if (isIP(target) === 0 && target !== "localhost") {
+      for (const address of await lookup(target)) {
+        const n = normalizeHostLiteral(address);
+        if (n && reaches(n)) return { label, url };
+      }
+    }
+  }
+  return null;
 }
 
 /**
@@ -294,18 +380,18 @@ export function describeUpstreamForLog(label: string, url: string): string {
   }
 }
 
-function assertNoSelfTargetUpstream(
+async function assertNoSelfTargetUpstream(
   upstreams: ReadonlyArray<{ label: string; url: string | undefined }>,
   listenerHosts: readonly string[],
   listenerPort: number
-): void {
-  if (listenerPort <= 0) return;
-  for (const { label, url } of upstreams) {
-    if (url && isSelfTargetUrl(url, listenerHosts, listenerPort)) {
-      throw new Error(
-        `Refusing self-target ${describeUpstreamForLog(label, url)}: matches local kvdiff listener (${listenerHosts[0]}:${listenerPort})`
-      );
-    }
+): Promise<void> {
+  const loop = await findSelfTargetUpstream(upstreams, listenerHosts, listenerPort);
+  if (loop) {
+    throw new Error(
+      `Refusing self-target ${describeUpstreamForLog(loop.label, loop.url)}: it reaches this kvdiff listener ` +
+        `(${listenerHosts[0]}:${listenerPort}), so requests would loop. Point --upstream-${loop.label} ` +
+        `(or the inherited base URL) at the real provider, or run kvdiff on another --port.`
+    );
   }
 }
 
@@ -401,10 +487,8 @@ async function listenAndVerifyProxyServer(
   port: number,
   upstreams: ReadonlyArray<{ label: string; url: string | undefined }>
 ): Promise<number> {
-  if (port > 0) {
-    assertNoSelfTargetUpstream(upstreams, [host], port);
-  }
-
+  // Bind first: an occupied port is reported as such (not as a loop to whatever owns it). The
+  // self-target check below then sees the exact bound address and port.
   await new Promise<void>((resolveListen, reject) => {
     const onError = (err: NodeJS.ErrnoException) => reject(explainListenError(err, host, port));
     server.once("error", onError);
@@ -422,7 +506,7 @@ async function listenAndVerifyProxyServer(
   }
 
   try {
-    assertNoSelfTargetUpstream(upstreams, [host, addr.address], addr.port);
+    await assertNoSelfTargetUpstream(upstreams, [host, addr.address], addr.port);
   } catch (err) {
     server.closeIdleConnections?.();
     await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
@@ -786,6 +870,12 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
     });
     // Set for generation requests: marks this request's recording as finished (idempotent).
     let settleRecording: () => void = () => {};
+    if (listenerPort === 0) {
+      // Bound but the self-target check has not finished: forwarding now could loop.
+      res.writeHead(503, { "content-type": "application/json; charset=utf-8", "retry-after": "1" });
+      res.end(JSON.stringify({ error: "kvdiff_starting" }));
+      return;
+    }
 
     try {
       const { pathname, search, normalized } = normalizeIncomingUrl(req.url ?? "/");

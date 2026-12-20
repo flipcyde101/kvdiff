@@ -231,17 +231,22 @@ describe("Phase 1: Correctness, Privacy, Routing, and --heal", () => {
     await r.text();
     expect(seenUrl).toBe("/openai/deployments/d1/chat/completions?api-version=2024-10-21&tier=override&extra=1");
 
-    // Self-target checks: direct loopback, localhost, wildcard 0.0.0.0, IPv4-mapped IPv6
+    // Self-target checks on a free port: direct loopback, localhost, wildcard 0.0.0.0, IPv4-mapped
+    // IPv6. (An occupied port is reported as in use instead; see routing-loops.test.ts.)
+    const probe = http.createServer();
+    await new Promise<void>((r) => probe.listen(0, "127.0.0.1", r));
+    const freePort = (probe.address() as { port: number }).port;
+    await closeServer(probe);
     for (const badUrl of [
-      `http://127.0.0.1:${proxy.port}`,
-      `http://localhost:${proxy.port}/v1`,
-      `http://0.0.0.0:${proxy.port}`,
-      `http://[::ffff:127.0.0.1]:${proxy.port}`,
+      `http://127.0.0.1:${freePort}`,
+      `http://localhost:${freePort}/v1`,
+      `http://0.0.0.0:${freePort}`,
+      `http://[::ffff:127.0.0.1]:${freePort}`,
     ]) {
       await expect(
         createProxyServer({
           store,
-          port: proxy.port,
+          port: freePort,
           host: "127.0.0.1",
           heal: false,
           defaultSessionId: "s-loop",

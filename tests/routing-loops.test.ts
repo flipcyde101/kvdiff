@@ -1,0 +1,148 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import http from "node:http";
+import { mkdtempSync, rmSync } from "node:fs";
+import { hostname, networkInterfaces, tmpdir } from "node:os";
+import { join } from "node:path";
+import { findSelfTargetUpstream, type SelfTargetProbe } from "../src/proxy/server.js";
+import { main } from "../src/cli.js";
+
+const PORT = 4318;
+const fakeProbe = (over: Partial<SelfTargetProbe> = {}): SelfTargetProbe => ({
+  lookup: async () => [],
+  interfaceAddresses: () => [
+    { address: "127.0.0.1", family: "IPv4" },
+    { address: "::1", family: "IPv6" },
+    { address: "10.1.2.3", family: "IPv4" },
+    { address: "fd00::7", family: "IPv6" },
+  ],
+  hostname: () => "BuildBox",
+  ...over,
+});
+const up = (url: string) => [{ label: "openai", url }];
+
+// M1: a listener must refuse an upstream that leads back to itself, including through a wildcard
+// bind, this machine's own interface addresses or host name, and host aliases.
+describe("M1: self-target detection", () => {
+  it("wildcard 0.0.0.0 refuses this machine's IPv4 interface addresses and host name on the listener port", async () => {
+    const probe = fakeProbe();
+    expect(await findSelfTargetUpstream(up(`http://10.1.2.3:${PORT}/v1`), ["0.0.0.0"], PORT, probe)).not.toBeNull();
+    expect(await findSelfTargetUpstream(up(`http://buildbox:${PORT}`), ["0.0.0.0"], PORT, probe)).not.toBeNull();
+    expect(await findSelfTargetUpstream(up(`http://127.0.0.5:${PORT}`), ["0.0.0.0"], PORT, probe)).not.toBeNull();
+    // Another port, or an address that is not this machine's, is a real upstream.
+    expect(await findSelfTargetUpstream(up(`http://10.1.2.3:${PORT + 1}`), ["0.0.0.0"], PORT, probe)).toBeNull();
+    expect(await findSelfTargetUpstream(up(`http://10.9.9.9:${PORT}`), ["0.0.0.0"], PORT, probe)).toBeNull();
+    // 0.0.0.0 does not accept IPv6; :: is dual-stack.
+    expect(await findSelfTargetUpstream(up(`http://[fd00::7]:${PORT}`), ["0.0.0.0"], PORT, probe)).toBeNull();
+    expect(await findSelfTargetUpstream(up(`http://[fd00::7]:${PORT}`), ["::"], PORT, probe)).not.toBeNull();
+    expect(await findSelfTargetUpstream(up(`http://10.1.2.3:${PORT}`), ["::"], PORT, probe)).not.toBeNull();
+  });
+
+  it("a specific-address listener does not claim the machine's other addresses", async () => {
+    const probe = fakeProbe();
+    expect(await findSelfTargetUpstream(up(`http://10.1.2.3:${PORT}`), ["127.0.0.1"], PORT, probe)).toBeNull();
+    expect(await findSelfTargetUpstream(up(`http://10.1.2.3:${PORT}`), ["10.1.2.3"], PORT, probe)).not.toBeNull();
+  });
+
+  it("resolves host aliases before comparing", async () => {
+    const lookup = vi.fn(async (name: string) => (name === "gw.internal" ? ["10.1.2.3"] : name === "loop.test" ? ["127.0.0.1"] : ["93.184.216.34"]));
+    const probe = fakeProbe({ lookup });
+    expect(await findSelfTargetUpstream(up(`http://gw.internal:${PORT}`), ["0.0.0.0"], PORT, probe)).not.toBeNull();
+    expect(await findSelfTargetUpstream(up(`http://loop.test:${PORT}`), ["127.0.0.1"], PORT, probe)).not.toBeNull();
+    expect(await findSelfTargetUpstream(up(`http://example.test:${PORT}`), ["0.0.0.0"], PORT, probe)).toBeNull();
+    // No DNS for an upstream on another port: it cannot be this listener.
+    lookup.mockClear();
+    expect(await findSelfTargetUpstream(up("https://api.openai.com/v1"), ["0.0.0.0"], PORT, probe)).toBeNull();
+    expect(lookup).not.toHaveBeenCalled();
+  });
+});
+
+function lanIpv4(): string | undefined {
+  for (const list of Object.values(networkInterfaces())) {
+    for (const iface of list ?? []) if (iface.family === "IPv4" && !iface.internal) return iface.address;
+  }
+  return undefined;
+}
+
+async function freePort(): Promise<number> {
+  const s = http.createServer();
+  await new Promise<void>((r) => s.listen(0, "127.0.0.1", r));
+  const port = (s.address() as { port: number }).port;
+  await new Promise<void>((r) => s.close(() => r()));
+  return port;
+}
+
+describe("M1: self-target and occupied ports through the real serve and wrap configuration", () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+  afterEach(async () => {
+    while (cleanups.length > 0) await cleanups.pop()!();
+  });
+
+  function home() {
+    const dir = mkdtempSync(join(tmpdir(), "kvdiff-loop-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    return dir;
+  }
+  const run = (argv: string[], env: NodeJS.ProcessEnv, dir: string) =>
+    main([...argv, "--db", join(dir, "kv.db")], { ...process.env, KVDIFF_HOME: dir, ANTHROPIC_BASE_URL: "", OPENAI_BASE_URL: "", OPENAI_API_BASE: "", ...env }, {
+      log: () => {},
+      untilShutdown: async () => {},
+    });
+
+  const lan = lanIpv4();
+
+  it.skipIf(!lan)("serve on 0.0.0.0 refuses an upstream at this machine's LAN address, naming only label and origin", async () => {
+    const dir = home();
+    const port = await freePort();
+    const err = await run(
+      ["serve", "--host", "0.0.0.0", "--port", String(port), "--upstream-openai", `http://${lan}:${port}/v1?api-key=sk-secret`],
+      {},
+      dir
+    ).then(
+      () => null,
+      (e: Error) => e
+    );
+    expect(err?.message).toMatch(/^Refusing self-target openai upstream http:\/\//);
+    expect(err!.message).toContain(`http://${lan}:${port}`);
+    expect(err!.message).not.toContain("sk-secret");
+    expect(err!.message).not.toContain("/v1");
+  });
+
+  it("serve on 0.0.0.0 refuses an upstream named by this machine's host name", async () => {
+    const dir = home();
+    const port = await freePort();
+    await expect(
+      run(["serve", "--host", "0.0.0.0", "--port", String(port), "--upstream-anthropic", `http://${hostname()}:${port}`], {}, dir)
+    ).rejects.toThrow(/Refusing self-target anthropic upstream/);
+  });
+
+  it.skipIf(!lan)("wrap mode refuses an inherited OPENAI_BASE_URL that points back at the wildcard listener", async () => {
+    const dir = home();
+    const port = await freePort();
+    await expect(
+      run(["--host", "0.0.0.0", "--port", String(port), "--", process.execPath, "-e", ""], { OPENAI_BASE_URL: `http://${lan}:${port}/v1` }, dir)
+    ).rejects.toThrow(/Refusing self-target openai upstream/);
+  });
+
+  it("wrap mode refuses an inherited ANTHROPIC_BASE_URL alias of the loopback listener", async () => {
+    const dir = home();
+    const port = await freePort();
+    await expect(
+      run(["--port", String(port), "--", process.execPath, "-e", ""], { ANTHROPIC_BASE_URL: `http://localhost:${port}` }, dir)
+    ).rejects.toThrow(/Refusing self-target anthropic upstream http:\/\/localhost:/);
+  });
+
+  it("an occupied port is reported as in use, also when the upstream is the app holding that port", async () => {
+    const blocker = http.createServer((_req, res) => res.end());
+    await new Promise<void>((r) => blocker.listen(0, "127.0.0.1", r));
+    cleanups.push(() => new Promise<void>((r) => blocker.close(() => r())));
+    const port = (blocker.address() as { port: number }).port;
+    const dir = home();
+    await expect(run(["serve", "--port", String(port)], {}, dir)).rejects.toThrow(`Port ${port} is already in use`);
+    await expect(
+      run(["serve", "--port", String(port), "--upstream-openai", `http://127.0.0.1:${port}`], {}, dir)
+    ).rejects.toThrow(`Port ${port} is already in use`);
+    await expect(run(["--port", String(port), "--", process.execPath, "-e", ""], {}, dir)).rejects.toThrow(
+      `Port ${port} is already in use`
+    );
+  });
+});
