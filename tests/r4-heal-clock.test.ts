@@ -51,10 +51,10 @@ describe("M8 (round 4): a wrapped conditional instruction is never reversed", ()
   });
 });
 
-describe("B02: clock-field matching is linear in a long single-line prompt", () => {
-  it("many fields on one line are matched without rescanning the rest of the line", () => {
+describe("B02: clock-line matching is linear in a long prompt", () => {
+  it("many clock lines are matched without rescanning the rest of the text", () => {
     const n = 60_000;
-    const line = (last: string) => [...Array.from({ length: n - 1 }, () => "Current time: 09:00"), `Current time: ${last}`].join("; ");
+    const line = (last: string) => [...Array.from({ length: n - 1 }, () => "Current time: 09:00"), `Current time: ${last}`].join("\n");
     const started = Date.now();
     const { res, system } = pin(line("09:00"), line("09:05"));
     const elapsed = Date.now() - started;

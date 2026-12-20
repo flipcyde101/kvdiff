@@ -7,7 +7,7 @@ It depends on what the server changes.
 - **Order only.** If the server registers the same tools in a different order after a reconnect, kvdiff reports `TOOL_REORDER` and `--heal` fixes it: before the request leaves your machine it sorts the whole tool definitions in `tools[]` (and Gemini `functionDeclarations[]`) by name, so the cached prefix stays byte-identical across reconnects.
 - **Content.** If the server rewrites a tool's content (its description, its input schema, or even the key order inside the schema), `--heal` does not touch it. `--heal` is lossless on purpose: it only moves whole tool definitions and never re-serializes or edits them. kvdiff then reports `TOOL_MUTATED` with the exact byte offset and JSON path (for example `$.tools[3].description`), and shows the bytes before and after.
 
-The fix for a content change is on the server side: make the MCP server emit a stable description and schema (no counters, timestamps, connection IDs or nondeterministic key order), or pin the tool definitions in your client config. `--heal-timestamps` only covers labelled clock fields in the system prompt, not tool definitions.
+The fix for a content change is on the server side: make the MCP server emit a stable description and schema (no counters, timestamps, connection IDs or nondeterministic key order), or pin the tool definitions in your client config. `--heal-timestamps` only covers whole labelled clock lines in the system prompt (a line that is just `Current time: ...`), not tool definitions.
 
 ## Why does my cache miss after compaction?
 

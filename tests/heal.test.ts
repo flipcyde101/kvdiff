@@ -199,8 +199,8 @@ describe("M8: timestamp pinning only touches recognized clock fields", () => {
     );
     expect(system).toBe("Reply with the literal 2026-12-18T10:00:00Z token. Current time: 2026-12-17T09:05:00Z");
 
-    const kept = pinSystem("Use <TS> as the marker. Current time: 09:00:00", "Use <TS> as the marker. Current time: 09:05:00");
-    expect(kept.system).toBe("Use <TS> as the marker. Current time: 09:00:00");
+    const kept = pinSystem("Use <TS> as the marker.\nCurrent time: 09:00:00", "Use <TS> as the marker.\nCurrent time: 09:05:00");
+    expect(kept.system).toBe("Use <TS> as the marker.\nCurrent time: 09:00:00");
   });
 
   it("does not pin unlabeled clock times", () => {
@@ -222,11 +222,11 @@ describe("M8: timestamp pinning only touches recognized clock fields", () => {
   });
 
   it("replaces only the timestamp span, keeping the current request's own escape spellings", () => {
-    const base = '{"model":"claude-sonnet-4-5","system":"Caf\\u00e9 bot. Current time: 09:00:00","messages":[]}';
-    const curr = Buffer.from('{"model":"claude-sonnet-4-5","system":"Café bot. Current time: 09:05:00","messages":[{"role":"user","content":"x"}]}', "utf8");
+    const base = '{"model":"claude-sonnet-4-5","system":"Caf\\u00e9 bot.\\nCurrent time: 09:00:00","messages":[]}';
+    const curr = Buffer.from('{"model":"claude-sonnet-4-5","system":"Café bot.\\nCurrent time: 09:05:00","messages":[{"role":"user","content":"x"}]}', "utf8");
     const res = healRequestPayload("anthropic", curr, { sortTools: false, healTimestamps: true, baselineBody: base });
     expect(res.body.toString("utf8")).toBe(
-      '{"model":"claude-sonnet-4-5","system":"Café bot. Current time: 09:00:00","messages":[{"role":"user","content":"x"}]}'
+      '{"model":"claude-sonnet-4-5","system":"Café bot.\\nCurrent time: 09:00:00","messages":[{"role":"user","content":"x"}]}'
     );
     // an escaped multi-byte prefix and a surrogate pair before the field shift nothing
     const base2 = '{"system":"\\ud83d\\ude00 \\"q\\"\\nCurrent date: 2026-12-17","messages":[]}';
@@ -260,8 +260,9 @@ describe("M8: timestamp pinning only touches recognized clock fields", () => {
     expect(pinSystem("<env>\n  - Current date: 2026-12-17\n</env>", "<env>\n  - Current date: 2026-12-18\n</env>").system).toBe(
       "<env>\n  - Current date: 2026-12-17\n</env>"
     );
+    // Round 5 (M8 / C01): a field that shares its line with other text is left as sent
     expect(pinSystem("Be terse. Current time: 2026-12-17T09:00:00Z. Cite files.", "Be terse. Current time: 2026-12-17T09:05:00Z. Cite files.").system).toBe(
-      "Be terse. Current time: 2026-12-17T09:00:00Z. Cite files."
+      "Be terse. Current time: 2026-12-17T09:05:00Z. Cite files."
     );
   });
 });

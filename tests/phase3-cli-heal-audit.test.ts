@@ -132,13 +132,13 @@ describe("Phase 3: Agentic CLI, CI Gates, Expanded --heal, and Offline Log Audit
     // 2. Conservative timestamp pinning: pins timestamp-only drift, leaves real edits untouched
     const baseBody = JSON.stringify({
       model: "claude-sonnet-4-5",
-      system: "You are a coding assistant. Current UTC: 2026-12-17T10:00:00Z",
+      system: "You are a coding assistant.\nCurrent UTC: 2026-12-17T10:00:00Z",
       messages: [{ role: "user", content: "hi" }],
     });
     const tsChanged = Buffer.from(
       JSON.stringify({
         model: "claude-sonnet-4-5",
-        system: "You are a coding assistant. Current UTC: 2026-12-17T10:05:30Z",
+        system: "You are a coding assistant.\nCurrent UTC: 2026-12-17T10:05:30Z",
         messages: [{ role: "user", content: "hi" }, { role: "user", content: "next" }],
       }),
       "utf8"
@@ -149,14 +149,14 @@ describe("Phase 3: Agentic CLI, CI Gates, Expanded --heal, and Offline Log Audit
       baselineBody: baseBody,
     });
     expect(JSON.parse(pinned.body.toString("utf8")).system).toBe(
-      "You are a coding assistant. Current UTC: 2026-12-17T10:00:00Z"
+      "You are a coding assistant.\nCurrent UTC: 2026-12-17T10:00:00Z"
     );
     expect(pinned.changes).toContain("pinned volatile system timestamp to baseline");
 
     const realEdit = Buffer.from(
       JSON.stringify({
         model: "claude-sonnet-4-5",
-        system: "You are a security auditor. Current UTC: 2026-12-17T10:05:30Z",
+        system: "You are a security auditor.\nCurrent UTC: 2026-12-17T10:05:30Z",
         messages: [{ role: "user", content: "hi" }],
       }),
       "utf8"
@@ -211,8 +211,8 @@ describe("Phase 3: Agentic CLI, CI Gates, Expanded --heal, and Offline Log Audit
     });
     await new Promise((r) => setTimeout(r, 30));
     expect(seenSystems).toEqual([
-      "You are a coding assistant. Current UTC: 2026-12-17T10:00:00Z",
-      "You are a coding assistant. Current UTC: 2026-12-17T10:00:00Z",
+      "You are a coding assistant.\nCurrent UTC: 2026-12-17T10:00:00Z",
+      "You are a coding assistant.\nCurrent UTC: 2026-12-17T10:00:00Z",
     ]);
   });
 

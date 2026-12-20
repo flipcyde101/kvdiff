@@ -701,13 +701,14 @@ export interface HealOptions {
    */
   cacheKey?: string;
   /**
-   * Pin standalone harness clock fields in system prompts to the baseline turn: a dedicated
-   * field (`Current time: ...`, `Current date and time: ...`) at a line or sentence start whose
-   * whole value is the clock, or a whole line stating the clock (`Today's date is ...`). Never
-   * prose such as "only when the date is ..." or a rule that follows the value ("Current time:
-   * 17:00 or later requires approval"), including one that wraps onto the next line (M8). Only the
-   * value's bytes are replaced, and only when every other character of the text is identical. See
-   * `CLOCK_FIELD_RE`, `clockFieldEnds`, `continuesOnNextLine` and `CLOCK_LINE_RE`.
+   * Pin harness clock lines in system prompts to the baseline turn. Round 5 (M8 / C01) made the
+   * rule deliberately simple and strict: a value is pinned only when its WHOLE LINE is a single
+   * clock statement and nothing else, namely optional indentation, `>` quotes, a list bullet and
+   * Markdown emphasis, a recognized clock label (`Current time:`, `Current UTC:`, `Current date
+   * and time:`, `Today's date is`, `Today is`, ...), the value and at most a closing `.`. A value
+   * that shares its line with anything else (another field, a rule, a sentence) is never pinned,
+   * and neither is one whose next line could continue it (see `nextLineIsIndependent`). Only the
+   * value's bytes are replaced, and only when every other character of the text is identical.
    */
   healTimestamps?: boolean;
   /** Baseline raw JSON body from the previous turn in this conversation thread. */
@@ -720,119 +721,76 @@ const CLOCK_VALUE = String.raw`(?:\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?
 /** Field labels harnesses write for the CURRENT clock, followed by `:` or `=` (`Current time: ...`). */
 const FIELD_LABEL = String.raw`(?:current\s+(?:utc\s+|local\s+|system\s+)?(?:date\s*(?:and|&|/)\s*time|date\s*time|datetime|timestamp|date|time|utc)|today(?:'s|’s)?\s+date)`;
 
-/** Sentence-style clock statements, accepted only as a whole line of their own (`Today is ...`). */
+/** Sentence-style clock statements (`Today is ...`, `The current date is ...`). */
 const LINE_LABEL = String.raw`(?:today(?:'s|’s)?\s+date\s+is|today\s+is|(?:the\s+)?current\s+(?:date|time|date\s+and\s+time)\s+is)`;
 
-/** Start of a line, optionally a list bullet (`- `, `* `, `• `). */
-const LINE_START = String.raw`^[ \t]*(?:[-*•][ \t]+)?`;
+/** Markdown emphasis or code marks around a label or a value (`**`, `_`, `` ` ``), at most three. */
+const MD = String.raw`[*_\x60~]{0,3}`;
+
+/** Start of a clock line: indentation, up to three `>` quotes, an optional bullet or list number. */
+const CLOCK_LINE_START = String.raw`^[ \t]*(?:>[ \t]*){0,3}(?:(?:[-*+•]|\d{1,3}[.)])[ \t]+)?`;
 
 /**
- * A dedicated clock field: `<label>: <value>` (or `=`) that starts a line or follows a sentence
- * or field boundary (`. `, `! `, `? `, `; `, `| `). `Escalate when Current time: ...` is prose,
- * not a field. Its value must also END the field; see `clockFieldEnds`.
+ * A whole line that is ONE clock statement and nothing else: `Current time: 17:00`, `- **Current
+ * date:** 2026-12-17`, `Today is 2026-12-17.`. Matched against a single line, anchored at both
+ * ends, so nothing on the line is ever skipped or truncated. Group 1 is the value.
  */
-const CLOCK_FIELD_RE = new RegExp(
-  String.raw`(?:${LINE_START}|(?<=[.!?;|][ \t]+))(${FIELD_LABEL}[ \t]*[:=][ \t]*)(${CLOCK_VALUE})`,
-  "gim"
+const CLOCK_LINE_RE = new RegExp(
+  String.raw`${CLOCK_LINE_START}${MD}(?:${FIELD_LABEL}${MD}[ \t]*[:=]|${LINE_LABEL}[ \t]+)${MD}[ \t]*${MD}(${CLOCK_VALUE})${MD}[ \t]*\.?[ \t]*$`,
+  "di"
 );
 
-/** Another clock field right after a `;` or `|` separator (`Current date: X; Current time: Y`). */
-const NEXT_FIELD_RE = new RegExp(String.raw`^[ \t]*[;|][ \t]*${FIELD_LABEL}[ \t]*[:=]`, "i");
+/** Words that continue a condition on the next line (`17:00` / `or later requires approval`). */
+const CONTINUATION_RE = /^(?:or|and|but|nor|unless|until|after|before|then|otherwise|onwards|later|earlier|only|except|if|when|while|through|to)\b/i;
 
-/** Words that continue a condition into the next sentence (`17:00. Or later, ...`). */
-const CONTINUATION_RE = /^(?:or|and|but|nor|unless|until|after|before|then|otherwise|onwards|later|earlier|only|except)\b/i;
+/** A one-word field line (`cwd: /repo`, `Model=x`): independent even when it starts lowercase. */
+const FIELD_LINE_RE = /^[A-Za-z][\w.-]{0,40}[ \t]*[:=]/;
 
-/** How far past a clock value (or a line break) the field-boundary checks look (B02: bounded). */
-const BOUNDARY_LOOKAHEAD = 160;
+/** Quote marks, bullets, list numbers, headings and Markdown marks at the start of a line. */
+const LINE_MARKUP_RE = /^(?:[ \t>*+•_~#\x60-]|\d{1,3}[.)])*/;
 
-/** Offsets of every line terminator in `text`, found once (B02). */
-function lineBreaks(text: string): number[] {
-  const out: number[] = [];
-  const re = /[\r\n\u2028\u2029]/g;
-  for (let m = re.exec(text); m !== null; m = re.exec(text)) out.push(m.index);
+/**
+ * M8: positive evidence that the line after a clock line starts something new, so the clock line
+ * is a field of its own rather than the first half of a wrapped rule. After its leading markup
+ * (quotes, bullets, emphasis) is set aside, the next line must be empty (a blank line or the end
+ * of the text), a tag (`</env>`), a one-word field (`cwd: /repo`) or a capitalised word that is
+ * not a continuation (`Be brief.`, not `Or later, escalate.`). Anything else (a lowercase word,
+ * `(`, a digit, `**or later**`) keeps the value as sent.
+ */
+function nextLineIsIndependent(line: string | undefined): boolean {
+  if (line === undefined) return true;
+  const next = line.replace(LINE_MARKUP_RE, "");
+  if (next === "" || next.startsWith("<")) return true;
+  if (CONTINUATION_RE.test(next)) return false;
+  return FIELD_LINE_RE.test(next) || /^\p{Lu}/u.test(next);
+}
+
+/** [start, end) of every line of `text`, found in one pass. */
+function lineRanges(text: string): Array<[number, number]> {
+  const out: Array<[number, number]> = [];
+  const re = /\r\n|[\r\n\u2028\u2029]/g;
+  let start = 0;
+  for (let m = re.exec(text); m !== null; m = re.exec(text)) {
+    out.push([start, m.index]);
+    start = m.index + m[0].length;
+  }
+  out.push([start, text.length]);
   return out;
 }
 
-/** End of the line containing `at`: the first line terminator at or after it, else text.length. */
-function lineEndAt(breaks: number[], at: number, textLength: number): number {
-  let lo = 0;
-  let hi = breaks.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (breaks[mid] < at) lo = mid + 1;
-    else hi = mid;
-  }
-  return lo < breaks.length ? breaks[lo] : textLength;
-}
-
-/**
- * A lowercase line that is itself a one-word field (`cwd: /repo`, `model=x`), not a wrapped
- * sentence. A lowercase multi-word line (`requires approval: ask first`) is read as a continuation.
- */
-const FIELD_LINE_RE = /^[a-z][\w.-]{0,40}[ \t]*[:=]/;
-
-/**
- * M8: whether the line ending at `lineEnd` CONTINUES on the next line, as a soft-wrapped sentence
- * does (`Current time: 17:00` / `or later requires approval.`). The next line continues it when it
- * starts with a continuation word, or with a lowercase letter or `(`, `,`, `;`, `&` and is not a
- * one-word field. A blank line (paragraph break), a capitalised sentence, a tag, a bullet or the
- * end of the text ends it. Deliberately narrow: when in doubt the value is not pinned.
- */
-function continuesOnNextLine(text: string, lineEnd: number): boolean {
-  if (lineEnd >= text.length) return false;
-  const nextStart = text.startsWith("\r\n", lineEnd) ? lineEnd + 2 : lineEnd + 1;
-  const ahead = text.slice(nextStart, nextStart + BOUNDARY_LOOKAHEAD);
-  const firstLine = ahead.split(/[\r\n\u2028\u2029]/, 1)[0];
-  const next = firstLine.replace(/^[ \t]+/, "");
-  if (next === "") return false;
-  if (CONTINUATION_RE.test(next)) return true;
-  if (FIELD_LINE_RE.test(next)) return false;
-  return /^[a-z(,;&]/.test(next);
-}
-
-/**
- * Whether the clock value ending at `at` is the WHOLE value of its field: nothing follows it on
- * the line (or only a closing `.`/`;`/`|`) and the sentence does not continue on the next line,
- * or an unambiguous boundary before more content on the same line (a new sentence that is not a
- * continuation, another field, a table cell). Plain whitespace followed by prose (`Current time:
- * 17:00 or later requires approval`) is a rule, not a field, and so is a comma clause or a value
- * whose sentence wraps onto the next line (M8). B02: every check reads a bounded window after
- * `at`; the line end comes from `breaks`, computed once per text.
- */
-function clockFieldEnds(text: string, at: number, breaks: number[]): boolean {
-  const lineEnd = lineEndAt(breaks, at, text.length);
-  const end = Math.min(lineEnd, at + BOUNDARY_LOOKAHEAD);
-  const rest = text.slice(at, end);
-  if (end === lineEnd && /^[ \t]*[.;|]?[ \t]*$/.test(rest)) return !continuesOnNextLine(text, lineEnd);
-  if (NEXT_FIELD_RE.test(rest)) return true;
-  // A table cell: `| Current time: 09:00 | Model: x |`.
-  if (/^[ \t]+\|[ \t]/.test(rest)) return true;
-  const sentence = /^[.!?][ \t]+(\S)/.exec(rest);
-  if (sentence === null) return false;
-  const after = rest.slice(sentence[0].length - 1);
-  return /^[A-Z<*•-]/.test(after) && !CONTINUATION_RE.test(after);
-}
-
-/** A whole line that only states the clock: `Today is 2026-12-17.`, `Today's date is ...`. */
-const CLOCK_LINE_RE = new RegExp(String.raw`${LINE_START}(${LINE_LABEL}[ \t]+)(${CLOCK_VALUE})(?=[ \t]*\.?[ \t]*(?:\r?\n|$))`, "gim");
-
-/** Decoded [start, end) of each recognized clock value in `text`, in order and non-overlapping. */
+/** Decoded [start, end) of each pinnable clock value in `text`: one per clock line, in order. */
 function clockValueSpans(text: string): Array<[number, number]> {
   const spans: Array<[number, number]> = [];
-  let breaks: number[] | null = null;
-  for (const re of [CLOCK_FIELD_RE, CLOCK_LINE_RE]) {
-    for (const m of text.matchAll(re)) {
-      const valueStart = (m.index ?? 0) + m[0].length - m[2].length;
-      const valueEnd = valueStart + m[2].length;
-      breaks ??= lineBreaks(text);
-      if (re === CLOCK_FIELD_RE ? !clockFieldEnds(text, valueEnd, breaks) : continuesOnNextLine(text, lineEndAt(breaks, valueEnd, text.length))) {
-        continue;
-      }
-      spans.push([valueStart, valueEnd]);
-    }
+  const lines = lineRanges(text);
+  for (let i = 0; i < lines.length; i++) {
+    const [start, end] = lines[i];
+    const m = CLOCK_LINE_RE.exec(text.slice(start, end));
+    if (m === null || m.indices?.[1] === undefined) continue;
+    const next = i + 1 < lines.length ? text.slice(lines[i + 1][0], lines[i + 1][1]) : undefined;
+    if (!nextLineIsIndependent(next)) continue;
+    spans.push([start + m.indices[1][0], start + m.indices[1][1]]);
   }
-  spans.sort((a, b) => a[0] - b[0]);
-  return spans.filter((s, i) => i === 0 || s[0] >= spans[i - 1][1]);
+  return spans;
 }
 
 /**

@@ -25,6 +25,10 @@ describe("M8: a clock field never consumes a rule that follows its value", () =>
       ["Current time: 17:00. Or later, escalate.", "Current time: 18:00. Or later, escalate."],
       ["Current time: 17:00; later requires approval", "Current time: 18:00; later requires approval"],
       ["Rules. Current time: 17:00 or later requires approval", "Rules. Current time: 18:00 or later requires approval"],
+      // Round 5 (M8 / C01): a value that shares its line with anything else is never pinned
+      ["Be terse. Current time: 2026-12-17T09:00:00Z. Cite files.", "Be terse. Current time: 2026-12-17T09:05:00Z. Cite files."],
+      ["Current date: 2026-12-17; Current time: 09:00", "Current date: 2026-12-18; Current time: 09:05"],
+      ["| Current time: 09:00 | Model: x |", "| Current time: 09:05 | Model: x |"],
     ];
     for (const [prev, curr] of rules) {
       for (const provider of ["anthropic", "openai"] as const) {
@@ -40,9 +44,8 @@ describe("M8: a clock field never consumes a rule that follows its value", () =>
       ["Current time: 17:00", "Current time: 18:00"],
       ["Current time: 17:00 UTC\nBe brief.", "Current time: 18:00 UTC\nBe brief."],
       ["Current date: 2026-12-17.", "Current date: 2026-12-18."],
-      ["Be terse. Current time: 2026-12-17T09:00:00Z. Cite files.", "Be terse. Current time: 2026-12-17T09:05:00Z. Cite files."],
-      ["Current date: 2026-12-17; Current time: 09:00", "Current date: 2026-12-18; Current time: 09:05"],
-      ["| Current time: 09:00 | Model: x |", "| Current time: 09:05 | Model: x |"],
+      ["Be terse.\nCurrent time: 2026-12-17T09:00:00Z\nCite files.", "Be terse.\nCurrent time: 2026-12-17T09:05:00Z\nCite files."],
+      ["Current date: 2026-12-17\nCurrent time: 09:00", "Current date: 2026-12-18\nCurrent time: 09:05"],
     ];
     for (const [prev, curr] of cases) {
       const { res, system } = pin(prev, curr);
