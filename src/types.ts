@@ -276,6 +276,8 @@ export interface CacheDiagnosis {
    * proven ancestor, so no comparison was made (rather than guessing the most recent one).
    */
   baselineUnreliable?: boolean;
+  /** With baselineUnreliable: the bounded ancestor search stopped with earlier candidates unread. */
+  baselineSearchTruncated?: true;
   /**
    * The baseline is not a proven ancestor (see BaselineRelation: edited, predecessor or unproven), so
    * the byte-level cause is inferred: a separate branch of the conversation would look the same.

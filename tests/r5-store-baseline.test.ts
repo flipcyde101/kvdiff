@@ -170,3 +170,44 @@ describe("D01: the public baseline helper agrees with atomic recording", () => {
     expect(store.findBaselineTurn("s", "openai", fp, { diagnose })?.id).toBe(t2.id);
   });
 });
+
+describe("R10: an exhausted ancestor search is distinguishable from a truncated one", () => {
+  const u = (t: string) => ({ role: "user", content: t });
+  const a = (t: string) => ({ role: "assistant", content: t });
+  const usage = { inputTokens: 100, cacheReadTokens: 2_000, cacheWriteTokens: 100, outputTokens: 50, totalPromptTokens: 2_200 };
+  function put(store: KvStore, messages: unknown[], startedAt: number): void {
+    store.recordTurn({
+      sessionId: "s", turnIndex: store.getNextTurnIndex("s"), timestampMs: startedAt + 100, requestStartedMs: startedAt,
+      provider: "anthropic", endpoint: "/v1/messages", model: claude, statusCode: 200, latencyMs: 100, healed: false, healChanges: [], usage,
+      diagnosis: { kind: "NONE", byteOffset: null, jsonPath: null, prevSnippet: "", currSnippet: "", summary: "", wastedUsd: 0, wastedTokens: 0, cacheHitRate: 0.9 },
+      rawRequestBody: JSON.stringify({ model: claude, system: "sys", messages }),
+    });
+  }
+  const fpOf = (messages: unknown[]) =>
+    extractConversationFingerprint("anthropic", Buffer.from(JSON.stringify({ model: claude, system: "sys", messages }), "utf8"));
+  const target = [u("U"), a("A"), u("B"), a("C")];
+
+  it("exactly 2,048 candidates: the search is complete and the oldest stronger ancestor wins", () => {
+    const store = newStore();
+    // The strong ancestor is the 2,048th (oldest) candidate; the newest is a helper, so every page is read.
+    put(store, [u("U"), a("A"), u("B")], 1_000);
+    put(store, [u("U")], 2_000);
+    for (let i = 0; i < 2_046; i++) put(store, [u("U"), a(`helper ${i}`)], 3_000 + i);
+    const sel = store.selectBaseline("s", "anthropic", fpOf(target), { startedAtMs: 1e9 });
+    expect(sel.searchTruncated).toBe(false);
+    expect(sel.turn?.baselineRelation).toBe("ancestor");
+    expect(sel.turn?.turnIndex).toBe(1);
+  });
+
+  it("an unseen stronger ancestor behind the bound: no actionable inferred edit, and the truncation is reported", () => {
+    const store = newStore();
+    put(store, [u("U"), a("A"), u("B")], 1_000);
+    for (let i = 0; i < 2_048; i++) put(store, [u("U"), a(`helper ${i}`)], 3_000 + i);
+    put(store, [u("U")], 10_000);
+    put(store, [u("U"), a("A"), u("X")], 10_001);
+    const sel = store.selectBaseline("s", "anthropic", fpOf(target), { startedAtMs: 1e9 });
+    expect(sel.searchTruncated).toBe(true);
+    expect(sel.turn?.baselineRelation === "edited").toBe(false);
+    expect(sel.turn?.baselineRelation === "ancestor").toBe(false);
+  });
+});

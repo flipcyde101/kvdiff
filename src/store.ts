@@ -1136,9 +1136,12 @@ export class KvStore {
           diagnosis: {
             ...built.diagnosis,
             baselineUnreliable: true,
-            summary:
-              `No reliable comparison: ${unreliableCandidates} earlier requests in this session start the same ` +
-              "conversation, and none of their histories is a prefix of this request, so none is a proven parent.",
+            ...(selection.searchTruncated ? { baselineSearchTruncated: true as const } : {}),
+            summary: selection.searchTruncated
+              ? `No reliable comparison: more than ${unreliableCandidates} earlier requests in this session start the same ` +
+                "conversation, the search stopped at its bound, and none of those read is a proven parent of this request."
+              : `No reliable comparison: ${unreliableCandidates} earlier requests in this session start the same ` +
+                "conversation, and none of their histories is a prefix of this request, so none is a proven parent.",
           },
         };
       }
@@ -1202,15 +1205,22 @@ export class KvStore {
 
   /**
    * The ordinary baseline with the reason one was withheld (`unreliableCandidates`: the number of
-   * earlier turns sharing the opener when none could be proven an ancestor of this request), and the
-   * provisional compaction comparison of rule 5 (`compactionCandidate`, relation "predecessor").
+   * earlier turns sharing the opener when none could be proven an ancestor of this request, or the
+   * bounded search was truncated, `searchTruncated`), and the provisional compaction comparison of
+   * rule 5 (`compactionCandidate`, relation "predecessor").
    */
   selectBaseline(
     sessionId: string,
     provider: ProviderKind,
     fp: ConversationFingerprint,
     opts: { startedAtMs?: number } = {}
-  ): { turn: TurnRecord | null; unreliableCandidates: number | null; compactionCandidate: TurnRecord | null } {
+  ): {
+    turn: TurnRecord | null;
+    unreliableCandidates: number | null;
+    compactionCandidate: TurnRecord | null;
+    /** The opener search stopped at its bound with candidates left unread (R10). */
+    searchTruncated: boolean;
+  } {
     const startedBefore = opts.startedAtMs !== undefined ? `AND ${STARTED} < ?` : "";
     const startParams: number[] = opts.startedAtMs !== undefined ? [opts.startedAtMs] : [];
     const eligible = `
@@ -1227,10 +1237,12 @@ export class KvStore {
       return row ? hydrateTurn(row) : null;
     };
     let compactionCandidate: TurnRecord | null = null;
+    let truncated = false;
     const found = (turn: TurnRecord | null, relation: BaselineRelation) => ({
       turn: turn ? { ...turn, baselineRelation: relation } : null,
       unreliableCandidates: null,
       compactionCandidate,
+      searchTruncated: truncated,
     });
     const first = (where: string, ...params: Array<string | number | null>): TurnRecord | null => {
       const row = this.db
@@ -1263,13 +1275,8 @@ export class KvStore {
         `);
       const candidates: AncestryCandidate[] = [];
       let cursor: { started: number; id: number } | null = null;
-      let truncated = false;
-      for (let pages = 0; ; pages++) {
-        if (pages === ANCESTRY_MAX_PAGES) {
-          truncated = true;
-          break;
-        }
-        const rows: AncestryCandidate[] = (page.all(
+      const readPage = (): AncestryCandidate[] =>
+        (page.all(
           sessionId, fp.firstUserHash, fp.explicitKey, fp.messageCount, provider, ...startParams,
           cursor?.started ?? null, cursor?.started ?? null, cursor?.started ?? null, cursor?.id ?? null
         ) as Array<{ id: number; history_hashes: string | null; started: number }>).map((r) => ({
@@ -1277,6 +1284,13 @@ export class KvStore {
           history_hashes: r.history_hashes,
           started: Number(r.started),
         }));
+      for (let pages = 0; ; pages++) {
+        if (pages === ANCESTRY_MAX_PAGES) {
+          // At the bound, one more read tells an exhausted search from a truncated one (R10).
+          truncated = readPage().length > 0;
+          break;
+        }
+        const rows = readPage();
         candidates.push(...rows);
         if (rows.length < ANCESTRY_CANDIDATES) break;
         if (newestDecides(candidates, fp)) break;
@@ -1297,7 +1311,9 @@ export class KvStore {
         return found(byId(chosen.id), truncated && !newestDecides(candidates, fp) ? "unproven" : "ancestor");
       }
       if (candidates.length > 0) {
-        if (chosen === null) return { turn: null, unreliableCandidates: candidates.length, compactionCandidate };
+        // An inferred edit is only the closest of the turns read: behind a truncated search an unseen
+        // stronger ancestor may exist, so there is no reliable comparison (R10).
+        if (chosen === null || truncated) return { turn: null, unreliableCandidates: candidates.length, compactionCandidate, searchTruncated: truncated };
         return found(byId(chosen.id), chosen.relation);
       }
     }
@@ -1314,7 +1330,7 @@ export class KvStore {
       return found(first("AND provider = ? AND system_hash = ? AND explicit_key IS ?", provider, fp.systemHash, fp.explicitKey), "unproven");
     }
 
-    return { turn: null, unreliableCandidates: null, compactionCandidate };
+    return { turn: null, unreliableCandidates: null, compactionCandidate, searchTruncated: false };
   }
 
   /**
