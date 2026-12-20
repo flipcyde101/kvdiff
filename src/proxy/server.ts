@@ -1846,12 +1846,15 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
               if (upstreamErrored || !upstreamRes.complete) {
                 return;
               }
-              // Nothing to inspect (e.g. a request body that could not be decoded)
-              if (recordedReqBuf.length === 0) {
-                return;
-              }
               // Skip failed upstream responses so 429/500 errors don't pollute turn baselines
               if (statusCode < 200 || statusCode >= 300) {
+                return;
+              }
+              // N18: a generation that succeeded but whose request kvdiff could not read (an
+              // undecodable or empty body) is not recorded. Count it, so a gate reports
+              // insufficient data instead of judging the session as if it never happened.
+              if (recordedReqBuf.length === 0) {
+                countOutcome(sessionId, "unreadable");
                 return;
               }
 
