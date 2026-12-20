@@ -131,7 +131,8 @@ describe("Migration matrix: every older database opens, migrates, keeps its data
       expect(linked?.turnIndex).toBe(1);
       store.close();
       const { rows, version, indexes } = fingerprintRows(dbPath);
-      expect(version).toBe(3);
+      expect(version).toBe(4);
+      expect(indexes).toContain("idx_turns_cost_version_pending");
       expect(rows.every((r) => r.fp_version === FINGERPRINT_VERSION)).toBe(true);
       expect(rows[0].first_user_hash).toBe(oldHash({ role: "user", content: "fix the bug" }));
       expect(rows[0].history_hashes).toMatch(/^m1:[0-9a-f]{16}$/);

@@ -42,8 +42,15 @@ const MIGRATION_BATCH = 256;
 const ANCESTRY_CANDIDATES = 64;
 /** Pages read before the search is reported as truncated (no reliable comparison). */
 const ANCESTRY_MAX_PAGES = 32;
-/** Schema version this build writes (PRAGMA user_version). */
-const SCHEMA_VERSION = 3;
+/** Schema version this build writes (PRAGMA user_version). 4: per-row cost version (cost_version). */
+const SCHEMA_VERSION = 4;
+/**
+ * Cost and measurement semantics a row was written with (cost_version), versioned apart from the
+ * fingerprint: the current dated rate table, failed generations unmeasured, losses only with token
+ * evidence, compactions only under the strict rule. NULL: written by an older build (any 0.1.x or
+ * earlier 0.2 build, also into a migrated database), so re-evaluated once on the next open.
+ */
+const COST_VERSION = 1;
 /** A turn's request start; older rows only have their completion time. Matches the expression indexes. */
 const STARTED = "COALESCE(request_started_ms, timestamp_ms)";
 const GENERATION_STATUSES: ReadonlySet<string> = new Set<GenerationStatus>(["complete", "provider_error", "unterminated"]);
@@ -111,8 +118,14 @@ const HIT_RATE_TURN = `(t.break_kind NOT IN ('FIRST_TURN', 'USAGE_UNAVAILABLE') 
  */
 const BREAK_TURN = `(t.break_kind NOT IN ('NONE', 'FIRST_TURN', 'USAGE_UNAVAILABLE', 'COMPACTED') AND ${GENERATION_COMPLETE})`;
 
-/** A turn's cost status; rows from before cost status existed are legacy. NULL for the empty LEFT JOIN row. */
-const COST_STATUS = "(CASE WHEN t.id IS NULL THEN NULL ELSE COALESCE(t.cost_status, 'legacy') END)";
+/**
+ * A turn's cost status; rows from before cost status existed are legacy, and a generation the provider
+ * did not complete is unmeasured whatever an older build stored (local inference stays a real $0).
+ * NULL for the empty LEFT JOIN row. Must match costStatusOf().
+ */
+const COST_STATUS = `(CASE WHEN t.id IS NULL THEN NULL
+  WHEN COALESCE(t.generation_status, 'complete') != 'complete' AND COALESCE(t.cost_status, 'legacy') != 'local' THEN 'unmeasured'
+  ELSE COALESCE(t.cost_status, 'legacy') END)`;
 const COST_KNOWN = `${COST_STATUS} IN ('priced', 'local')`;
 const WASTED_TOKENS = "COALESCE(json_extract(t.diagnosis_json, '$.wastedTokens'), 0)";
 /**
@@ -306,13 +319,40 @@ function foldTurn(agg: LiveAggregate, t: FoldedTurn): void {
   if (breakTurn) r.break_count = Number(r.break_count ?? 0) + 1;
 }
 
+/** A row the open-time cost pass re-evaluates (no bodies). */
+interface RepriceRow {
+  id: number;
+  provider: string;
+  model: string;
+  usage_json: string;
+  diagnosis_json: string;
+  timestamp_ms: number;
+  request_started_ms: number | null;
+  generation_status: string | null;
+  cost_status: string | null;
+  cache_ttl_max_ms: number | null;
+}
+
+/** Kinds that record no loss: a stored $0 on them is an explicit zero. */
+const NO_LOSS_KINDS: ReadonlySet<string> = new Set(["NONE", "FIRST_TURN", "USAGE_UNAVAILABLE", "PREFIX_TOO_SHORT"]);
+
+export interface KvStoreOptions {
+  /**
+   * Test hook: called inside each open-time migration write transaction, after its page is selected
+   * and before it is written ("reprice-page").
+   */
+  migrationHook?: (stage: "reprice-page") => void;
+}
+
 export class KvStore {
   private readonly db: DatabaseSync;
+  private readonly migrationHook?: (stage: "reprice-page") => void;
   private readonly liveAggregates = new Map<string, LiveAggregate>();
   /** PRAGMA data_version when the live aggregates were last known current (see getLiveSessionSummary). */
   private dataVersion = -1;
 
-  constructor(dbPath: string) {
+  constructor(dbPath: string, options: KvStoreOptions = {}) {
+    this.migrationHook = options.migrationHook;
     if (dbPath !== ":memory:") {
       mkdirSync(dirname(dbPath), { recursive: true });
     }
@@ -461,10 +501,15 @@ export class KvStore {
       // Versioned per-message prefix hashes (see encodeHistory) that prove ancestry between turns.
       this.db.exec("ALTER TABLE turns ADD COLUMN history_hashes TEXT;");
     }
+    if (!existing.has("cost_version")) {
+      // Cost and measurement semantics (COST_VERSION). NULL: written by an older build, re-evaluated once.
+      this.db.exec("ALTER TABLE turns ADD COLUMN cost_version INTEGER;");
+    }
     // Partial indexes keep the every-open passes below to the rows they still have to fix.
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_turns_fp_pending ON turns (id) WHERE fp_version IS NULL;
-      CREATE INDEX IF NOT EXISTS idx_turns_cost_pending ON turns (id) WHERE cost_status IS NULL OR cost_status = 'legacy';
+      DROP INDEX IF EXISTS idx_turns_cost_pending;
+      CREATE INDEX IF NOT EXISTS idx_turns_cost_version_pending ON turns (id) WHERE cost_version IS NULL;
     `);
     const version = Number((this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version);
     if (version < 1) {
@@ -477,7 +522,7 @@ export class KvStore {
     // Every open, not once: an older build can keep writing rows with its own algorithm into a
     // migrated database, and those rows must be comparable with the ones this build writes.
     this.recomputeFingerprints();
-    this.repriceLegacyTurns();
+    this.repriceOlderRows();
     this.db.exec(`
       DROP INDEX IF EXISTS idx_turns_session_first_user;
       DROP INDEX IF EXISTS idx_turns_session_system_hash;
@@ -565,107 +610,140 @@ export class KvStore {
   }
 
   /**
-   * Rows saved before kvdiff 0.2 (cost status legacy, or NULL when an older build wrote into a
-   * migrated database) carry usage and a model but were priced by an older, unverified rate table.
-   * Reprice them with the current dated table, at the time each turn was recorded: priced, local,
-   * unpriced (no verified rate) or unmeasured (counters missing). A row stays legacy only when its
-   * usage JSON lacks the counters or its model is empty. A miss's dollar loss is rebuilt from its
-   * stored re-read token count; a break recorded without one gets an unknown (null) loss. Runs on
-   * every open; repriced rows are never legacy again, so it only touches rows still unresolved.
+   * Rows written by an older build (cost_version NULL: every 0.1.x row, rows an earlier 0.2 build
+   * already marked priced, and rows an older build wrote into a migrated database) are re-evaluated
+   * once with this build's cost and measurement semantics:
+   * - priced with the current dated table at the request start (unsupported aliases and other
+   *   provider families become unpriced), failed generations unmeasured (local stays $0), and a
+   *   prompt total rebuilt from the four counters persisted with the usage;
+   * - a dollar loss only from a recorded token loss; a no-loss kind keeps $0 only when it recorded $0
+   *   (then wastedTokens 0 is written as the explicit zero); anything else is an unknown loss;
+   * - a COMPACTED diagnosis from before the strict rule is an ordinary miss (HISTORY_MUTATED) with
+   *   its compaction facts kept as "possible".
+   * A row without usage counters or a model is settled as legacy. Each page is selected and written
+   * inside one write transaction, and only the price fields of the diagnosis are set (json_set), so
+   * a concurrent prune's excerpt cleanup is never overwritten (R01). Bodies are read only for an
+   * Anthropic row with cache writes and no stored TTL policy (R13).
    */
-  private repriceLegacyTurns(): void {
-    // Paged by rowid (a bounded batch per transaction); rows that stay legacy are stepped over.
+  private repriceOlderRows(): void {
     const select = this.db.prepare(`
-      SELECT id, provider, model, usage_json, diagnosis_json, timestamp_ms, raw_request_body, raw_request_body_gz
-      FROM turns WHERE (cost_status IS NULL OR cost_status = 'legacy') AND id > ? ORDER BY id LIMIT ${MIGRATION_BATCH}
+      SELECT id, provider, model, usage_json, diagnosis_json, timestamp_ms, request_started_ms, generation_status,
+        cost_status, cache_ttl_max_ms
+      FROM turns WHERE cost_version IS NULL AND id > ? ORDER BY id LIMIT ${MIGRATION_BATCH}
     `);
     let after = 0;
     for (;;) {
-      const rows = select.all(after) as unknown as Array<{
-      id: number;
-      provider: string;
-      model: string;
-      usage_json: string;
-      diagnosis_json: string;
-      timestamp_ms: number;
-      raw_request_body: string;
-      raw_request_body_gz: Uint8Array | null;
-    }>;
+      let rows: RepriceRow[] = [];
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        rows = select.all(after) as unknown as RepriceRow[];
+        this.migrationHook?.("reprice-page");
+        for (const r of rows) this.repriceRow(r);
+        this.db.exec("COMMIT");
+      } catch (err) {
+        this.db.exec("ROLLBACK");
+        throw err;
+      }
       if (rows.length === 0) return;
-      this.repriceBatch(rows);
-      after = rows[rows.length - 1].id;
+      after = Number(rows[rows.length - 1].id);
     }
   }
 
-  private repriceBatch(
-    rows: Array<{
-      id: number;
-      provider: string;
-      model: string;
-      usage_json: string;
-      diagnosis_json: string;
-      timestamp_ms: number;
-      raw_request_body: string;
-      raw_request_body_gz: Uint8Array | null;
-    }>
-  ): void {
-    const update = this.db.prepare(`
-      UPDATE turns SET cost_status = ?, cost_usd = ?, cache_read_cost_usd = ?, cache_write_cost_usd = ?,
-        uncached_input_cost_usd = ?, wasted_usd = ?, diagnosis_json = ?, cost_uncertain = ?
-      WHERE id = ?
-    `);
-    const NO_LOSS_KINDS = new Set(["NONE", "FIRST_TURN", "USAGE_UNAVAILABLE", "PREFIX_TOO_SHORT"]);
-    this.db.exec("BEGIN");
-    try {
-      for (const r of rows) {
-        const usage = parseLegacyUsage(r.usage_json);
-        const model = typeof r.model === "string" ? r.model.trim() : "";
-        if (!usage || model.length === 0) continue;
-        const provider = r.provider as ProviderKind;
-        const status = costStatusFor(model, provider, usage);
-        let diagnosis: CacheDiagnosis;
-        try {
-          diagnosis = JSON.parse(r.diagnosis_json) as CacheDiagnosis;
-        } catch {
-          continue;
-        }
-        let ttl1h = false;
-        if (provider === "anthropic" && usage.cacheWriteTokens > 0) {
-          const body = decodeStoredBody(r.raw_request_body, r.raw_request_body_gz);
+  private repriceRow(r: RepriceRow): void {
+    const provider = r.provider as ProviderKind;
+    const model = typeof r.model === "string" ? r.model.trim() : "";
+    const usage = parseLegacyUsage(r.usage_json);
+    const diagnosis = (parseObject(r.diagnosis_json) ?? {}) as Partial<CacheDiagnosis>;
+    const complete = !r.generation_status || r.generation_status === "complete";
+    let status: CostStatus;
+    let est: ReturnType<typeof estimateCost> | null = null;
+    let ttl1h = false;
+    const atMs = Number(r.request_started_ms ?? r.timestamp_ms);
+    if (!usage || model.length === 0) {
+      status = r.cost_status === "local" || provider === "local-openai" ? "local" : "legacy";
+    } else {
+      const measured = costStatusFor(model, provider, usage);
+      status = !complete && measured !== "local" ? "unmeasured" : measured;
+      if (provider === "anthropic" && usage.cacheWriteTokens > 0) {
+        if (r.cache_ttl_max_ms !== null && r.cache_ttl_max_ms !== undefined) {
+          ttl1h = Number(r.cache_ttl_max_ms) === 60 * 60_000;
+        } else {
           // Same rule as a live turn: a request asking for a 1h breakpoint bills unsplit writes at the 1h rate.
+          const b = this.db
+            .prepare("SELECT raw_request_body, raw_request_body_gz FROM turns WHERE id = ?")
+            .get(r.id) as { raw_request_body: string; raw_request_body_gz: Uint8Array | null } | undefined;
+          const body = b ? decodeStoredBody(b.raw_request_body, b.raw_request_body_gz) : null;
           ttl1h = body ? cacheTtlMs(provider, parseObject(body)) === 60 * 60_000 : false;
         }
-        const atMs = Number(r.timestamp_ms);
-        const known = isCostAvailable(status);
-        const est = estimateCost(model, usage, 0, { provider, ttl1h, atMs });
-        if (known) {
-          const lost = diagnosis.wastedTokens;
-          if (typeof lost === "number" && Number.isFinite(lost)) {
-            diagnosis.wastedUsd =
-              lost > 0
-                ? estimateCost(model, usage, usage.cacheReadTokens + lost, { provider, ttl1h, atMs }).wastedUsd
-                : 0;
-          } else if (!NO_LOSS_KINDS.has(diagnosis.kind)) {
-            diagnosis.wastedUsd = null;
-          }
-        }
-        update.run(
-          status,
-          known ? est.costUsd : 0,
-          known ? est.cacheReadCostUsd : 0,
-          known ? est.cacheWriteCostUsd : 0,
-          known ? est.inputCostUsd : 0,
-          known ? (diagnosis.wastedUsd ?? 0) : 0,
-          JSON.stringify(diagnosis),
-          known && est.uncertainReasons.length > 0 ? JSON.stringify(est.uncertainReasons) : null,
-          r.id
-        );
       }
-      this.db.exec("COMMIT");
-    } catch (err) {
-      this.db.exec("ROLLBACK");
-      throw err;
+      est = estimateCost(model, usage, 0, { provider, ttl1h, atMs });
     }
+    const known = isCostAvailable(status);
+
+    // A compaction recorded under the earlier rule (no confidence) is an ordinary miss now.
+    const downgrade = diagnosis.kind === "COMPACTED" && diagnosis.compaction?.confidence === undefined;
+    const kind = downgrade ? "HISTORY_MUTATED" : (diagnosis.kind ?? "UNKNOWN");
+    const lost = diagnosis.wastedTokens;
+    let wastedUsd: number | null;
+    let explicitZero = false;
+    if (typeof lost === "number" && Number.isFinite(lost)) {
+      if (lost > 0) {
+        wastedUsd =
+          known && usage && est
+            ? estimateCost(model, usage, usage.cacheReadTokens + lost, { provider, ttl1h, atMs }).wastedUsd
+            : null;
+      } else {
+        wastedUsd = diagnosis.wastedUsd === null || diagnosis.wastedUsd === undefined ? null : 0;
+      }
+    } else if (NO_LOSS_KINDS.has(kind) && diagnosis.wastedUsd === 0) {
+      wastedUsd = 0;
+      explicitZero = true;
+    } else {
+      wastedUsd = null;
+    }
+
+    const totalSynthesized = usage !== null && !hasCount(r.usage_json, "totalPromptTokens");
+    const sets: string[] = ["'$.wastedUsd', ?"];
+    const params: Array<string | number | null> = [wastedUsd];
+    if (explicitZero) sets.push("'$.wastedTokens', 0");
+    if (downgrade) {
+      sets.push(
+        "'$.kind', 'HISTORY_MUTATED'",
+        "'$.summary', ?",
+        "'$.compaction.confidence', 'possible'",
+        "'$.compaction.expected', json('false')",
+        `'$.compaction.evidenceGaps', json('["baseline_not_proven"]')`,
+        "'$.compaction.recacheUsd', json('null')"
+      );
+      params.push(
+        "Recorded by an earlier kvdiff build as a context compaction under a rule that also matched ordinary edits, " +
+          "so it is counted as an ordinary miss. " +
+          (typeof diagnosis.summary === "string" ? diagnosis.summary : "")
+      );
+    }
+    this.db
+      .prepare(`
+        UPDATE turns SET cost_status = ?, cost_usd = ?, cache_read_cost_usd = ?, cache_write_cost_usd = ?,
+          uncached_input_cost_usd = ?, wasted_usd = ?, cost_uncertain = ?, cost_version = ${COST_VERSION},
+          break_kind = CASE WHEN ? = 1 THEN 'HISTORY_MUTATED' ELSE break_kind END,
+          usage_json = CASE WHEN ? IS NULL THEN usage_json ELSE json_set(usage_json, '$.totalPromptTokens', ?) END,
+          diagnosis_json = json_set(diagnosis_json, ${sets.join(", ")})
+        WHERE id = ? AND cost_version IS NULL
+      `)
+      .run(
+        status,
+        known && est ? est.costUsd : 0,
+        known && est ? est.cacheReadCostUsd : 0,
+        known && est ? est.cacheWriteCostUsd : 0,
+        known && est ? est.inputCostUsd : 0,
+        known ? (wastedUsd ?? 0) : 0,
+        known && est && est.uncertainReasons.length > 0 ? JSON.stringify(est.uncertainReasons) : null,
+        downgrade ? 1 : 0,
+        totalSynthesized ? usage!.totalPromptTokens : null,
+        totalSynthesized ? usage!.totalPromptTokens : null,
+        ...params,
+        r.id
+      );
   }
 
   createSession(meta: { id?: string; label: string; command?: string; healed: boolean; createdAtMs?: number }): SessionSummary {
@@ -757,8 +835,8 @@ export class KvStore {
         explicit_key, first_user_hash, system_hash, message_count,
         cache_read_cost_usd, cache_write_cost_usd, uncached_input_cost_usd, cost_status,
         response_id, previous_response_id, request_started_ms, body_status,
-        cache_ttl_min_ms, cache_ttl_max_ms, generation_status, cost_uncertain, fp_version, history_hashes
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        cache_ttl_min_ms, cache_ttl_max_ms, generation_status, cost_uncertain, fp_version, history_hashes, cost_version
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const res = stmt.run(
       turn.sessionId,
@@ -798,7 +876,8 @@ export class KvStore {
       generationStatus,
       costUncertainReasons ? JSON.stringify(costUncertainReasons) : null,
       FINGERPRINT_VERSION,
-      encodeHistory(fp.history)
+      encodeHistory(fp.history),
+      COST_VERSION
     );
 
     const id = Number(res.lastInsertRowid);
@@ -1509,8 +1588,15 @@ function normalizeDiagnosis(d: CacheDiagnosis, status: CostStatus): CacheDiagnos
   return d.compaction ? { ...d, wastedUsd: null, compaction: { ...d.compaction, recacheUsd: null } } : { ...d, wastedUsd: null };
 }
 
+/** The row's cost status, by the same rule as COST_STATUS (failed generations are unmeasured). */
+function costStatusOf(row: RawTurnSummaryRow): CostStatus {
+  const stored = (row.cost_status && COST_STATUSES.has(row.cost_status) ? row.cost_status : "legacy") as CostStatus;
+  const complete = !row.generation_status || row.generation_status === "complete";
+  return !complete && stored !== "local" ? "unmeasured" : stored;
+}
+
 function hydrateTurnSummary(row: RawTurnSummaryRow): TurnSummary {
-  const costStatus = (row.cost_status && COST_STATUSES.has(row.cost_status) ? row.cost_status : "legacy") as CostStatus;
+  const costStatus = costStatusOf(row);
   const bodyStatus = bodyStatusOf(row);
   const diagnosis = normalizeDiagnosis(JSON.parse(row.diagnosis_json) as CacheDiagnosis, costStatus);
   return {
@@ -1614,6 +1700,12 @@ function costUncertaintyOf(row: RawTurnSummaryRow, status: CostStatus): { costUn
   } catch {
     return {};
   }
+}
+
+/** The stored usage JSON has a non-negative numeric `key`. */
+function hasCount(raw: string, key: string): boolean {
+  const u = parseObject(raw);
+  return u !== null && typeof u[key] === "number" && Number.isFinite(u[key]) && (u[key] as number) >= 0;
 }
 
 /** Usage stored by kvdiff 0.1.x, or null when it lacks a counter a price needs. */
