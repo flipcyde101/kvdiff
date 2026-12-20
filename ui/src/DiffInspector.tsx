@@ -9,6 +9,7 @@ import {
   inspectorHitText,
   inspectorLocation,
   isBreakTurn,
+  lossIsHot,
   possibleCompactionFacts,
   possibleCompactionNote,
   promptCountersLabel,
@@ -57,7 +58,7 @@ export function DiffInspector({ turn }: Props) {
   const location = where.note;
   const knownLoss = d.wastedUsd !== null && d.wastedUsd > 0;
   const lossLabel = compaction ? "One-time re-cache" : knownLoss ? "Lost to this miss" : "Re-read";
-  const lossHot = !compaction && (knownLoss || (d.wastedTokens ?? 0) > 0);
+  const lossHot = lossIsHot(turn);
 
   const copyJsonReport = async () => {
     try {

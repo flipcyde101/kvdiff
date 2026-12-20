@@ -643,7 +643,10 @@ export function buildSessionReport(store: KvStore, sessionId?: string): SessionR
   const breaksByKind: Record<string, BreakKindSummary> = {};
   for (const t of turns) {
     const k = t.diagnosis.kind;
-    if (k === "NONE" || k === "FIRST_TURN" || k === "USAGE_UNAVAILABLE") continue;
+    // N12: the turns the session's breakCount counts, so the list adds up to it. A compaction is an
+    // expected re-cache (compactionCount) and an incomplete generation's counters can be partial.
+    if (k === "NONE" || k === "FIRST_TURN" || k === "USAGE_UNAVAILABLE" || k === "COMPACTED") continue;
+    if (isIncompleteGeneration(t)) continue;
     const entry = breaksByKind[k] ?? { count: 0, wastedUsd: null, unpricedTurns: 0, wastedTokens: 0 };
     entry.count += 1;
     if (t.diagnosis.wastedUsd === null) entry.unpricedTurns += 1;
@@ -658,6 +661,33 @@ export function buildSessionReport(store: KvStore, sessionId?: string): SessionR
     breaksByKind,
     turns,
   };
+}
+
+/** A generation the provider did not complete: an error status or a stream without its end. */
+function isIncompleteGeneration(t: Pick<TurnSummary, "generationStatus">): boolean {
+  return t.generationStatus !== undefined && t.generationStatus !== "complete";
+}
+
+/**
+ * Text-report lines for the turns the break list leaves out (N12): compactions, with their one-time
+ * re-cache, and incomplete generations.
+ */
+export function formatNotBreakLines(report: SessionReportPayload): string[] {
+  const s = report.session;
+  const lines: string[] = [];
+  if (s.compactionCount > 0) {
+    const usd = s.compactionRecacheUsd === null ? "price unknown" : `$${s.compactionRecacheUsd.toFixed(4)}`;
+    lines.push(
+      `  ${s.compactionCount} context ${s.compactionCount === 1 ? "compaction" : "compactions"} (expected, not a break; one-time re-cache ${usd}, ${s.compactionRecacheTokens.toLocaleString("en-US")} tok)`
+    );
+  }
+  const incomplete = report.turns.filter(isIncompleteGeneration).length;
+  if (incomplete > 0) {
+    lines.push(
+      `  ${incomplete} incomplete ${incomplete === 1 ? "generation" : "generations"} (provider error or unfinished stream; usage can be partial, not counted as breaks)`
+    );
+  }
+  return lines;
 }
 
 /**
@@ -1050,6 +1080,7 @@ export async function main(
               : `-$${info.wastedUsd.toFixed(4)}${info.unpricedTurns > 0 ? ` known + ${info.unpricedTurns} unpriced` : ""}`;
           console.log(`  - ${kind}: ${info.count}x (${usd}, ${info.wastedTokens.toLocaleString("en-US")} tok)`);
         }
+        for (const line of formatNotBreakLines(report)) console.log(line);
       }
       return;
     }

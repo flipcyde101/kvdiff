@@ -91,10 +91,12 @@ describe("A12: healing is tagged apart from the diagnosis", () => {
   it("a healed hit shows only Healed; a plain hit shows nothing; an incomplete break shows all it has", () => {
     expect(turnTags(turn({ healed: true }, { kind: "NONE" }))).toEqual([{ text: "Healed", tone: "healed" }]);
     expect(turnTags(turn({}, { kind: "NONE" }))).toEqual([]);
+    // N12: an incomplete generation is not counted as a break, so its diagnosis is not drawn hot.
     expect(turnTags(turn({ generationStatus: "unterminated" }, { kind: "TOOL_REORDER" }))).toEqual([
       { text: "Generation unfinished", tone: "incomplete" },
-      { text: "Tool order changed", tone: "hot" },
+      { text: "Tool order changed", tone: "plain" },
     ]);
+    expect(turnTags(turn({}, { kind: "TOOL_REORDER" }))).toEqual([{ text: "Tool order changed", tone: "hot" }]);
   });
 });
 

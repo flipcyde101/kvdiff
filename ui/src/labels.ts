@@ -228,10 +228,22 @@ export function locationUnavailableNote(reason: LocationUnavailableReason): { ti
   };
 }
 
-/** A miss with something to fix. A context compaction is an expected one-time re-cache, not a break. */
+/**
+ * A miss with something to fix: what the session's breakCount counts (N12). A context compaction
+ * is an expected one-time re-cache, and an incomplete generation's counters can be partial, so
+ * neither is a break.
+ */
 export function isBreakTurn(t: TurnSummary): boolean {
   const k = t.diagnosis.kind;
+  if (isIncompleteTurn(t)) return false;
   return k !== "NONE" && k !== "FIRST_TURN" && k !== "USAGE_UNAVAILABLE" && k !== "COMPACTED";
+}
+
+/** Whether the inspector highlights the loss figure: a measured loss of a complete, uncompacted turn. */
+export function lossIsHot(t: TurnSummary): boolean {
+  const d = t.diagnosis;
+  if (d.kind === "COMPACTED" || isIncompleteTurn(t)) return false;
+  return (d.wastedUsd !== null && d.wastedUsd > 0) || (d.wastedTokens ?? 0) > 0;
 }
 
 export function isCompactedTurn(t: TurnSummary): boolean {
