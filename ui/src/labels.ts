@@ -20,9 +20,14 @@ export const KIND_LABEL: Record<Kind, string> = {
   UNKNOWN: "Unexplained miss",
 };
 
+/** A miss with something to fix. A context compaction is an expected one-time re-cache, not a break. */
 export function isBreakTurn(t: TurnSummary): boolean {
   const k = t.diagnosis.kind;
-  return k !== "NONE" && k !== "FIRST_TURN" && k !== "USAGE_UNAVAILABLE";
+  return k !== "NONE" && k !== "FIRST_TURN" && k !== "USAGE_UNAVAILABLE" && k !== "COMPACTED";
+}
+
+export function isCompactedTurn(t: TurnSummary): boolean {
+  return t.diagnosis.kind === "COMPACTED";
 }
 
 export function formatUsd(n: number): string {
@@ -48,6 +53,11 @@ export function hitLabel(t: TurnSummary): { text: string; tone: "muted" | "hot" 
 /** Cost cell: wasted dollars when the price is known, else re-read tokens and time, else latency. */
 export function costLabel(t: TurnSummary): string {
   const d = t.diagnosis;
+  if (d.kind === "COMPACTED") {
+    if (d.wastedUsd !== null && d.wastedUsd > 0) return `${formatUsd(d.wastedUsd)} re-cache`;
+    const rewritten = d.compaction?.rewrittenTokens ?? d.wastedTokens ?? 0;
+    if (rewritten > 0) return `${formatTokens(rewritten)} tok re-cache`;
+  }
   if (d.wastedUsd !== null && d.wastedUsd > 0) return `${formatUsd(d.wastedUsd)} lost`;
   const tokens = d.wastedTokens ?? 0;
   if (tokens > 0) {

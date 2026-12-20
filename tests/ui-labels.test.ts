@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { costLabel, sessionSpendLabel, sessionWastedLabel, turnCostLabel } from "../ui/src/labels.js";
+import { KIND_LABEL, costLabel, hitLabel, isBreakTurn, sessionSpendLabel, sessionWastedLabel, turnCostLabel } from "../ui/src/labels.js";
 import type { CostStatus, SessionSummary, TurnSummary } from "../src/types.js";
 
 function turn(costUsd: number | null, costStatus: CostStatus, d: Partial<TurnSummary["diagnosis"]> = {}): TurnSummary {
@@ -105,5 +105,39 @@ describe("H3: UI cost labels", () => {
       unpricedNote: "price unknown for 2 misses",
     });
     expect(sessionWastedLabel(session({ knownWastedUsd: 0, totalWastedUsd: 0 }))).toEqual({ value: "$0", unpricedNote: null });
+  });
+});
+
+describe("COMPACTED in the UI labels", () => {
+  const compacted = (costUsd: number | null, recacheUsd: number | null) =>
+    turn(costUsd, costUsd === null ? "unpriced" : "priced", {
+      kind: "COMPACTED",
+      wastedUsd: recacheUsd,
+      wastedTokens: 6_500,
+      cacheHitRate: 0.73,
+      compaction: {
+        messagesBefore: 20,
+        messagesAfter: 2,
+        keptMessages: 0,
+        replacedMessages: 20,
+        keptPrefixTokens: 18_000,
+        rewrittenTokens: 6_500,
+        recacheUsd,
+        expected: true,
+      },
+    });
+
+  it("is not a break turn and its hit rate is not shown hot", () => {
+    expect(isBreakTurn(compacted(0.1, 0.02))).toBe(false);
+    expect(hitLabel(compacted(0.1, 0.02))).toEqual({ text: "73%", tone: "plain" });
+  });
+
+  it("labels the cost as a one-time re-cache, not a loss", () => {
+    expect(costLabel(compacted(0.1, 0.0222))).toBe("$0.0222 re-cache");
+    expect(costLabel(compacted(null, null))).toBe("6,500 tok re-cache");
+  });
+
+  it("names the kind in plain words", () => {
+    expect(KIND_LABEL.COMPACTED).toBe("Context compacted");
   });
 });

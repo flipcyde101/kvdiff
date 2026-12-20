@@ -24,6 +24,7 @@ import {
   formatUsd,
   hitLabel,
   isBreakTurn,
+  isCompactedTurn,
   sessionSpendLabel,
   sessionWastedLabel,
 } from "./labels.js";
@@ -492,7 +493,7 @@ export function App() {
                       </span>
                       <span class={`t-hit ${hit.tone}`}>{hit.text}</span>
                       {t.healed || t.diagnosis.kind !== "NONE" ? (
-                        <span class={`tag ${t.healed ? "healed" : isBreak ? "hot" : ""}`}>
+                        <span class={`tag ${t.healed ? "healed" : isBreak ? "hot" : isCompactedTurn(t) ? "expected" : ""}`}>
                           {t.healed ? "Healed" : KIND_LABEL[t.diagnosis.kind]}
                         </span>
                       ) : (

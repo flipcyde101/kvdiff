@@ -33,6 +33,9 @@ export function DiffInspector({ turn }: Props) {
         : `${Math.round(d.cacheHitRate * 100)}%`;
   const wastedUsd = d.wastedUsd ?? 0;
   const cost = turnCostLabel(turn);
+  const compaction = d.kind === "COMPACTED" ? d.compaction : undefined;
+  const lossLabel = compaction ? "One-time re-cache" : wastedUsd > 0 ? "Lost to this miss" : "Re-read";
+  const lossHot = !compaction && (wastedUsd > 0 || (d.wastedTokens ?? 0) > 0);
 
   const copyJsonReport = async () => {
     try {
@@ -76,12 +79,12 @@ export function DiffInspector({ turn }: Props) {
           </dd>
         </div>
         <div class="figure">
-          <dt>{wastedUsd > 0 ? "Lost to this miss" : "Re-read"}</dt>
-          <dd class={wastedUsd > 0 || (d.wastedTokens ?? 0) > 0 ? "hot" : ""}>
+          <dt>{lossLabel}</dt>
+          <dd class={lossHot ? "hot" : ""}>
             {wastedUsd > 0
               ? `$${wastedUsd.toFixed(4)}`
               : (d.wastedTokens ?? 0) > 0
-                ? `${formatTokens(d.wastedTokens ?? 0)} tok${typeof d.wastedMs === "number" && d.wastedMs > 0 ? ` · ${formatSeconds(d.wastedMs)}` : ""}`
+                ? `${formatTokens(d.wastedTokens ?? 0)} tok${compaction && compaction.recacheUsd === null ? " · price unknown" : ""}${typeof d.wastedMs === "number" && d.wastedMs > 0 ? ` · ${formatSeconds(d.wastedMs)}` : ""}`
                 : "none"}
           </dd>
         </div>
@@ -104,6 +107,42 @@ export function DiffInspector({ turn }: Props) {
           </dd>
         </div>
       </dl>
+
+      {compaction && (
+        <section class="compaction" aria-label="Context compaction">
+          <p class="compaction-note">
+            <strong>Expected:</strong> the agent compacted its context, so the rewritten history is cached once more.
+            One miss per compaction is normal; only repeated misses on the turns after it are a problem.
+          </p>
+          <dl class="figures compaction-figures">
+            <div class="figure">
+              <dt>Messages</dt>
+              <dd>
+                {formatTokens(compaction.messagesBefore)} → {formatTokens(compaction.messagesAfter)}
+              </dd>
+            </div>
+            <div class="figure">
+              <dt>Replaced</dt>
+              <dd>
+                {formatTokens(compaction.replacedMessages)}
+                {compaction.keptMessages > 0 ? ` · ${formatTokens(compaction.keptMessages)} kept` : ""}
+              </dd>
+            </div>
+            <div class="figure">
+              <dt>Still cached</dt>
+              <dd>{formatTokens(compaction.keptPrefixTokens)} tok</dd>
+            </div>
+            <div class="figure">
+              <dt>Rewritten</dt>
+              <dd>{formatTokens(compaction.rewrittenTokens)} tok</dd>
+            </div>
+            <div class="figure">
+              <dt>One-time cost</dt>
+              <dd>{compaction.recacheUsd === null ? "Price unknown" : `$${compaction.recacheUsd.toFixed(4)}`}</dd>
+            </div>
+          </dl>
+        </section>
+      )}
 
       {turn.healChanges.length > 0 && (
         <p class="heal">

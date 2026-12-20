@@ -170,6 +170,8 @@ h1, h2, h3, p { margin: 0; }
 }
 .tag.hot { border-color: #ff4b3099; color: #ffb3a6; background: #ff4b3014; }
 .tag.healed { border-color: #93d9b699; color: var(--ok); }
+/* Context compaction: an expected one-time re-cache, so neutral instead of the hot break colour. */
+.tag.expected { border-style: dashed; border-color: #ffffff59; color: var(--ink); background: #ffffff08; }
 .empty { padding: 28px 0; color: var(--muted); border-bottom: 1px solid var(--line); }
 .empty code { color: var(--ink); }
 
@@ -189,6 +191,9 @@ h1, h2, h3, p { margin: 0; }
 .figure dt { font: 500 10.5px/1.3 var(--mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
 .figure dd { margin: 6px 0 0; font: 500 15px/1.35 var(--mono); letter-spacing: 0; overflow-wrap: anywhere; }
 .figure dd.hot { color: var(--hot); }
+.compaction { margin-top: 18px; }
+.compaction-note { margin: 0; padding: 10px 12px; border-left: 2px solid var(--line-strong); background: #ffffff08; font-size: 14px; line-height: 1.5; max-width: 68ch; }
+.compaction-figures { margin-top: 0; border-top: 0; }
 .heal { margin-top: 14px; padding: 10px 12px; border-left: 2px solid var(--ok); background: #93d9b60f; font-size: 14px; }
 .snips { display: grid; gap: 14px; margin-top: 18px; }
 .snip-label { display: flex; justify-content: space-between; gap: 10px; font: 500 10.5px/1.3 var(--mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); margin-bottom: 6px; }
