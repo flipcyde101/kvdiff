@@ -159,7 +159,7 @@ describe("Claude Code /compact through recordTurnAtomic", () => {
     expect(s.compactionCount).toBe(0);
   });
 
-  it("two interleaved conversations with the same system prompt: the compaction is only possible", () => {
+  it("two interleaved conversations with the same system prompt: no confirmed compaction and no charged miss", () => {
     const store = newStore();
     chain(store);
     // Another conversation with the same system prompt (a second agent window) records after it.
@@ -171,6 +171,9 @@ describe("Claude Code /compact through recordTurnAtomic", () => {
       inputTokens: 100, cacheReadTokens: 8_000, cacheWriteTokens: 900, outputTokens: 200, totalPromptTokens: 9_000,
     }, "/v1/messages");
     expect(t4.diagnosis.kind).not.toBe("COMPACTED");
-    expect(t4.diagnosis.compaction?.evidenceGaps).toContain("baseline_not_proven");
+    // Continuity is not proven, so the comparison is not used at all (D01, fourth review): the
+    // single-message request is a fresh conversation, never a miss against the other conversation.
+    expect(t4.diagnosis.kind).toBe("FIRST_TURN");
+    expect(t4.diagnosis.wastedTokens).toBe(0);
   });
 });

@@ -971,11 +971,19 @@ export class KvStore {
   ): TurnRecord {
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const { turn: prevTurn, unreliableCandidates } = this.selectBaseline(sessionId, provider, fingerprint, {
+      const { turn: prevTurn, unreliableCandidates, compactionCandidate } = this.selectBaseline(sessionId, provider, fingerprint, {
         startedAtMs: options?.requestStartedMs,
       });
       const turnIndex = this.getNextTurnIndex(sessionId);
-      let built = buildTurn(prevTurn, turnIndex);
+      // A compaction comparison is provisional (D01, R03): it is kept only when the diagnosis confirms
+      // the compaction; otherwise the ordinary selection decides, so an unrelated conversation that
+      // shares the system prompt is never charged a miss against it.
+      let built: NewTurn | null = null;
+      if (compactionCandidate) {
+        const provisional = buildTurn(compactionCandidate, turnIndex);
+        if (provisional.diagnosis.kind === "COMPACTED") built = provisional;
+      }
+      built ??= buildTurn(prevTurn, turnIndex);
       if (unreliableCandidates !== null && prevTurn === null && built.diagnosis.kind === "FIRST_TURN") {
         built = {
           ...built,
@@ -1020,15 +1028,19 @@ export class KvStore {
    *    chooseAncestor(): a proven ancestor, or no reliable comparison at all, never the newest guess.
    * 4. Empty-history requests (e.g. `messages: []`) match by system prompt, else the latest
    *    empty-history turn.
-   * 5. Without a proven ancestor, a request whose history is shaped like a compaction of the newest
-   *    turn with the same system prompt and key (fewer messages, most of that turn's history gone) is
-   *    compared with that turn: see compactionPredecessor(). That turn is the "predecessor" only when
-   *    the recent turns with this system prompt form one chain; otherwise "unproven".
+   * 5. A request whose history is shaped like a compaction of the newest turn with the same system
+   *    prompt and key (fewer messages, most of that turn's history gone) also gets that turn as a
+   *    provisional compaction comparison, when the recent turns with this system prompt form one
+   *    chain ("predecessor"; see compactionPredecessor()), even when a shorter proven ancestor was
+   *    found (R03). recordTurnAtomic() keeps it only when the diagnosis confirms the compaction;
+   *    otherwise the ordinary result of rules 3, 4 and 6 stands (D01).
    * 6. A multi-message request whose first message was rewritten matches by system prompt
    *    ("unproven"). A single-message request with a new first message is a fresh conversation.
    *
    * The returned turn carries `baselineRelation` (see BaselineRelation), so the diagnosis knows how
    * much the comparison is worth: only a proven predecessor can be an expected compaction.
+   * findBaselineTurn() returns the compaction candidate when no proven ancestor was found, else the
+   * ordinary selection.
    */
   findBaselineTurn(
     sessionId: string,
@@ -1036,19 +1048,21 @@ export class KvStore {
     fp: ConversationFingerprint,
     opts: { startedAtMs?: number } = {}
   ): TurnRecord | null {
-    return this.selectBaseline(sessionId, provider, fp, opts).turn;
+    const sel = this.selectBaseline(sessionId, provider, fp, opts);
+    return sel.compactionCandidate && sel.turn?.baselineRelation !== "ancestor" ? sel.compactionCandidate : sel.turn;
   }
 
   /**
-   * findBaselineTurn() with the reason a baseline was withheld: `unreliableCandidates` is the number
-   * of earlier turns sharing the opener when none could be proven an ancestor of this request.
+   * The ordinary baseline with the reason one was withheld (`unreliableCandidates`: the number of
+   * earlier turns sharing the opener when none could be proven an ancestor of this request), and the
+   * provisional compaction comparison of rule 5 (`compactionCandidate`, relation "predecessor").
    */
   selectBaseline(
     sessionId: string,
     provider: ProviderKind,
     fp: ConversationFingerprint,
     opts: { startedAtMs?: number } = {}
-  ): { turn: TurnRecord | null; unreliableCandidates: number | null } {
+  ): { turn: TurnRecord | null; unreliableCandidates: number | null; compactionCandidate: TurnRecord | null } {
     const startedBefore = opts.startedAtMs !== undefined ? `AND ${STARTED} < ?` : "";
     const startParams: number[] = opts.startedAtMs !== undefined ? [opts.startedAtMs] : [];
     const eligible = `
@@ -1064,9 +1078,11 @@ export class KvStore {
         .get(id) as unknown as RawTurnRow | undefined;
       return row ? hydrateTurn(row) : null;
     };
+    let compactionCandidate: TurnRecord | null = null;
     const found = (turn: TurnRecord | null, relation: BaselineRelation) => ({
       turn: turn ? { ...turn, baselineRelation: relation } : null,
       unreliableCandidates: null,
+      compactionCandidate,
     });
     const first = (where: string, ...params: Array<string | number | null>): TurnRecord | null => {
       const row = this.db
@@ -1084,10 +1100,6 @@ export class KvStore {
       return found(row ? byId(Number(row.id)) : null, "ancestor");
     }
 
-    const compaction = (): { turn: TurnRecord | null; unreliableCandidates: null } | null => {
-      const pick = this.compactionPredecessor(sessionId, provider, fp, filters, startParams);
-      return pick ? found(byId(pick.id), pick.relation) : null;
-    };
 
     if (fp.firstUserHash) {
       // Newest first, a page at a time, until a page holds a proven ancestor: a valid ancestor behind
@@ -1113,13 +1125,17 @@ export class KvStore {
         cursor = { started: Number(last.started), id: Number(last.id) };
       }
       const chosen = candidates.length > 0 ? chooseAncestor(candidates, fp) : null;
-      if (chosen?.relation === "ancestor") return found(byId(chosen.id), "ancestor");
       // A compaction keeps the opener (Codex keeps its context items) but is longer before than after,
-      // so its predecessor is never among the candidates above.
-      const compacted = compaction();
-      if (compacted) return compacted;
+      // so its predecessor is never among the candidates above; a shorter proven ancestor (an earlier
+      // turn of the same conversation) must not hide it (R03).
+      const pick = this.compactionPredecessor(sessionId, provider, fp, filters, startParams);
+      if (pick && pick.relation === "predecessor" && pick.id !== chosen?.id) {
+        const t = byId(pick.id);
+        compactionCandidate = t ? { ...t, baselineRelation: "predecessor" } : null;
+      }
+      if (chosen?.relation === "ancestor") return found(byId(chosen.id), "ancestor");
       if (candidates.length > 0) {
-        if (chosen === null) return { turn: null, unreliableCandidates: candidates.length };
+        if (chosen === null) return { turn: null, unreliableCandidates: candidates.length, compactionCandidate };
         return found(byId(chosen.id), chosen.relation);
       }
     }
@@ -1136,7 +1152,7 @@ export class KvStore {
       return found(first("AND provider = ? AND system_hash = ? AND explicit_key IS ?", provider, fp.systemHash, fp.explicitKey), "unproven");
     }
 
-    return { turn: null, unreliableCandidates: null };
+    return { turn: null, unreliableCandidates: null, compactionCandidate };
   }
 
   /**
