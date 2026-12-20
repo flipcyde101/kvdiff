@@ -72,18 +72,15 @@ describe("C01 (round 5): nothing on a clock line is truncated or skipped", () =>
 });
 
 describe("Round 5: whole clock lines still pin", () => {
-  it("pins plain, bulleted, quoted and Markdown-formatted clock lines", () => {
+  // Round 6 (M8): bulleted, quoted, emphasised and sentence-style lines are no longer clock lines
+  // (see r6-heal-clock.test.ts); exact `<label>: <value>` lines still pin.
+  it("pins exact clock lines", () => {
     expectPinned([
       both((t) => `Current time: ${t}`),
-      both((t) => `Current time: ${t}.`),
-      both((t) => `- **Current time:** ${t}\nBe brief.`),
-      both((t) => `**Current time**: ${t}\n\nRules follow.`),
-      both((t) => `> Current time: \`${t}\``),
-      both((t) => `1. Current time: ${t}\n2. Model: x`),
+      both((t) => `Current time: ${t}\n\nRules follow.`),
       both((t) => `<env>\nWorking directory: /repo\nCurrent time: ${t}\n</env>`),
       both((t) => `Current time: ${t}\ncwd: /repo`),
-      both((t) => `Today is 2026-12-17 ${t}\n# Rules`),
-      ["Today's date is 2026-12-17.\nÉcris en français.", "Today's date is 2026-12-18.\nÉcris en français."],
+      ["Today's date: 2026-12-17\nÉcris en français.", "Today's date: 2026-12-18\nÉcris en français."],
     ]);
   });
 

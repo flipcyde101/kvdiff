@@ -684,14 +684,14 @@ export interface HealOptions {
    */
   cacheKey?: string;
   /**
-   * Pin harness clock lines in system prompts to the baseline turn. Round 5 (M8 / C01) made the
-   * rule deliberately simple and strict: a value is pinned only when its WHOLE LINE is a single
-   * clock statement and nothing else, namely optional indentation, `>` quotes, a list bullet and
-   * Markdown emphasis, a recognized clock label (`Current time:`, `Current UTC:`, `Current date
-   * and time:`, `Today's date is`, `Today is`, ...), the value and at most a closing `.`. A value
-   * that shares its line with anything else (another field, a rule, a sentence) is never pinned,
-   * and neither is one whose next line could continue it (see `nextLineIsIndependent`). Only the
-   * value's bytes are replaced, and only when every other character of the text is identical.
+   * Pin harness clock lines in system prompts to the baseline turn. Round 6 (M8) made the rule as
+   * plain as it can be: a value is pinned only when its WHOLE LINE, trimmed of spaces and tabs, is
+   * exactly `<label>: <value>` with nothing else on it: a recognized clock label (`Current time`,
+   * `Current UTC`, `Current date and time`, `Today's date`, ...), a colon and a date or time.
+   * Bullets, quotes, Markdown emphasis, code marks, a closing `.`, `=` and sentence forms (`Today
+   * is ...`) are not clock lines, and a line whose next line could continue it is never pinned
+   * (see `nextLineIsIndependent`). Only the value's bytes are replaced, and only when every other
+   * character of the text is identical.
    */
   healTimestamps?: boolean;
   /** Baseline raw JSON body from the previous turn in this conversation thread. */
@@ -701,51 +701,54 @@ export interface HealOptions {
 /** A date, date-time or clock time value, e.g. `2026-12-17`, `2026-12-17T10:00:00Z`, `10:00:00 UTC`. */
 const CLOCK_VALUE = String.raw`(?:\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?(?: ?(?:UTC|GMT))?)?|\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?: ?(?:UTC|GMT|Z))?)(?![\d:]|\.\d)`;
 
-/** Field labels harnesses write for the CURRENT clock, followed by `:` or `=` (`Current time: ...`). */
+/** Field labels harnesses write for the CURRENT clock, followed by `:` (`Current time: ...`). */
 const FIELD_LABEL = String.raw`(?:current\s+(?:utc\s+|local\s+|system\s+)?(?:date\s*(?:and|&|/)\s*time|date\s*time|datetime|timestamp|date|time|utc)|today(?:'s|’s)?\s+date)`;
 
-/** Sentence-style clock statements (`Today is ...`, `The current date is ...`). */
-const LINE_LABEL = String.raw`(?:today(?:'s|’s)?\s+date\s+is|today\s+is|(?:the\s+)?current\s+(?:date|time|date\s+and\s+time)\s+is)`;
-
-/** Markdown emphasis or code marks around a label or a value (`**`, `_`, `` ` ``), at most three. */
-const MD = String.raw`[*_\x60~]{0,3}`;
-
-/** Start of a clock line: indentation, up to three `>` quotes, an optional bullet or list number. */
-const CLOCK_LINE_START = String.raw`^[ \t]*(?:>[ \t]*){0,3}(?:(?:[-*+•]|\d{1,3}[.)])[ \t]+)?`;
-
 /**
- * A whole line that is ONE clock statement and nothing else: `Current time: 17:00`, `- **Current
- * date:** 2026-12-17`, `Today is 2026-12-17.`. Matched against a single line, anchored at both
- * ends, so nothing on the line is ever skipped or truncated. Group 1 is the value.
+ * A whole clock line, already trimmed of spaces and tabs: `<label>: <value>` and nothing else
+ * (`Current time: 17:00`, `Today's date: 2026-12-17`). Anchored at both ends, and the only
+ * unbounded runs (`[ \t]*` around the colon) are separated by the colon, so a padded near-miss is
+ * rejected in linear time (6A05). Group 1 is the value.
  */
-const CLOCK_LINE_RE = new RegExp(
-  String.raw`${CLOCK_LINE_START}${MD}(?:${FIELD_LABEL}${MD}[ \t]*[:=]|${LINE_LABEL}[ \t]+)${MD}[ \t]*${MD}(${CLOCK_VALUE})${MD}[ \t]*\.?[ \t]*$`,
-  "di"
-);
+const CLOCK_LINE_RE = new RegExp(String.raw`^${FIELD_LABEL}[ \t]*:[ \t]*(${CLOCK_VALUE})$`, "di");
 
 /** Words that continue a condition on the next line (`17:00` / `or later requires approval`). */
-const CONTINUATION_RE = /^(?:or|and|but|nor|unless|until|after|before|then|otherwise|onwards|later|earlier|only|except|if|when|while|through|to)\b/i;
+const CONTINUATION_WORDS = new Set(
+  "or and but nor unless until after before then otherwise onwards later earlier only except if when while through to".split(" ")
+);
 
 /** A one-word field line (`cwd: /repo`, `Model=x`): independent even when it starts lowercase. */
 const FIELD_LINE_RE = /^[A-Za-z][\w.-]{0,40}[ \t]*[:=]/;
 
-/** Quote marks, bullets, list numbers, headings and Markdown marks at the start of a line. */
-const LINE_MARKUP_RE = /^(?:[ \t>*+•_~#\x60-]|\d{1,3}[.)])*/;
+/** A line that is one opening or closing tag and nothing else (`</env>`, `<rules>`). */
+const TAG_LINE_RE = /^<\/?[A-Za-z][\w.-]{0,40}>$/;
+
+const isBlank = (ch: string): boolean => ch === " " || ch === "\t";
+
+/** [start, end) of `text.slice(start, end)` without its leading and trailing spaces and tabs. */
+function trimRange(text: string, start: number, end: number): [number, number] {
+  while (start < end && isBlank(text[start])) start++;
+  while (end > start && isBlank(text[end - 1])) end--;
+  return [start, end];
+}
 
 /**
  * M8: positive evidence that the line after a clock line starts something new, so the clock line
- * is a field of its own rather than the first half of a wrapped rule. After its leading markup
- * (quotes, bullets, emphasis) is set aside, the next line must be empty (a blank line or the end
- * of the text), a tag (`</env>`), a one-word field (`cwd: /repo`) or a capitalised word that is
- * not a continuation (`Be brief.`, not `Or later, escalate.`). Anything else (a lowercase word,
- * `(`, a digit, `**or later**`) keeps the value as sent.
+ * is a field of its own rather than the first half of a wrapped rule. Round 6: no markup is set
+ * aside. The next line (trimmed of spaces and tabs) must be empty (a blank line or the end of the
+ * text), a whole tag line (`</env>`), a one-word field (`cwd: /repo`) or begin with a capitalised
+ * word that is not a continuation (`Be brief.`, not `Or later, escalate.` or `Or_later`). A line
+ * that begins with anything else (a lowercase word, markup such as `__Or__` or `<em>`, `(`, a
+ * digit) keeps the value as sent.
  */
 function nextLineIsIndependent(line: string | undefined): boolean {
   if (line === undefined) return true;
-  const next = line.replace(LINE_MARKUP_RE, "");
-  if (next === "" || next.startsWith("<")) return true;
-  if (CONTINUATION_RE.test(next)) return false;
-  return FIELD_LINE_RE.test(next) || /^\p{Lu}/u.test(next);
+  const [a, b] = trimRange(line, 0, line.length);
+  const next = line.slice(a, b);
+  if (next === "" || TAG_LINE_RE.test(next)) return true;
+  const word = /^\p{L}+/u.exec(next)?.[0];
+  if (word === undefined || CONTINUATION_WORDS.has(word.toLowerCase())) return false;
+  return FIELD_LINE_RE.test(next) || /^\p{Lu}/u.test(word);
 }
 
 /** [start, end) of every line of `text`, found in one pass. */
@@ -766,7 +769,7 @@ function clockValueSpans(text: string): Array<[number, number]> {
   const spans: Array<[number, number]> = [];
   const lines = lineRanges(text);
   for (let i = 0; i < lines.length; i++) {
-    const [start, end] = lines[i];
+    const [start, end] = trimRange(text, lines[i][0], lines[i][1]);
     const m = CLOCK_LINE_RE.exec(text.slice(start, end));
     if (m === null || m.indices?.[1] === undefined) continue;
     const next = i + 1 < lines.length ? text.slice(lines[i + 1][0], lines[i + 1][1]) : undefined;

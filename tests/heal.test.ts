@@ -208,9 +208,10 @@ describe("M8: timestamp pinning only touches recognized clock fields", () => {
     expect(system).toBe("Nightly build ran at 04:00:00 UTC.");
   });
 
-  it("pins recognized clock fields: Current time, Today's date is, Current date and time", () => {
-    expect(pinSystem("Be brief.\nToday's date is 2026-12-17.", "Be brief.\nToday's date is 2026-12-18.").system).toBe(
-      "Be brief.\nToday's date is 2026-12-17."
+  it("pins recognized clock fields: Current time, Today's date, Current date and time", () => {
+    // Round 6 (M8): only `<label>: <value>` lines; the sentence form `Today's date is ...` is kept as sent.
+    expect(pinSystem("Be brief.\nToday's date: 2026-12-17", "Be brief.\nToday's date: 2026-12-18").system).toBe(
+      "Be brief.\nToday's date: 2026-12-17"
     );
     expect(
       pinSystem(
@@ -254,11 +255,11 @@ describe("M8: timestamp pinning only touches recognized clock fields", () => {
   });
 
   it("pins standalone clock lines and dedicated fields only", () => {
-    expect(pinSystem("You are helpful.\nToday is 2026-12-17\nBe brief.", "You are helpful.\nToday is 2026-12-18\nBe brief.").system).toBe(
-      "You are helpful.\nToday is 2026-12-17\nBe brief."
+    expect(pinSystem("You are helpful.\nCurrent date: 2026-12-17\nBe brief.", "You are helpful.\nCurrent date: 2026-12-18\nBe brief.").system).toBe(
+      "You are helpful.\nCurrent date: 2026-12-17\nBe brief."
     );
-    expect(pinSystem("<env>\n  - Current date: 2026-12-17\n</env>", "<env>\n  - Current date: 2026-12-18\n</env>").system).toBe(
-      "<env>\n  - Current date: 2026-12-17\n</env>"
+    expect(pinSystem("<env>\n  Current date: 2026-12-17\n</env>", "<env>\n  Current date: 2026-12-18\n</env>").system).toBe(
+      "<env>\n  Current date: 2026-12-17\n</env>"
     );
     // Round 5 (M8 / C01): a field that shares its line with other text is left as sent
     expect(pinSystem("Be terse. Current time: 2026-12-17T09:00:00Z. Cite files.", "Be terse. Current time: 2026-12-17T09:05:00Z. Cite files.").system).toBe(

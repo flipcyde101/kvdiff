@@ -36,11 +36,11 @@ describe("M8 (round 4): a wrapped conditional instruction is never reversed", ()
   it("still pins clock lines followed by a new sentence, a field, a tag or a blank line", () => {
     const cases: Array<[string, string]> = [
       ["Current time: 17:00 UTC\nBe brief.", "Current time: 18:00 UTC\nBe brief."],
-      ["<env>\n  - Current date: 2026-12-17\n</env>", "<env>\n  - Current date: 2026-12-18\n</env>"],
+      ["<env>\n  Current date: 2026-12-17\n</env>", "<env>\n  Current date: 2026-12-18\n</env>"],
       ["Current date: 2026-12-17\nWorking directory: /repo", "Current date: 2026-12-18\nWorking directory: /repo"],
       ["Current date: 2026-12-17\ncwd: /repo", "Current date: 2026-12-18\ncwd: /repo"],
       ["Current time: 17:00\n\nor later sections follow.", "Current time: 18:00\n\nor later sections follow."],
-      ["You are helpful.\nToday is 2026-12-17\nBe brief.", "You are helpful.\nToday is 2026-12-18\nBe brief."],
+      ["You are helpful.\nCurrent date: 2026-12-17\nBe brief.", "You are helpful.\nCurrent date: 2026-12-18\nBe brief."],
       ["Current time: 17:00", "Current time: 18:00"],
     ];
     for (const [prev, curr] of cases) {
