@@ -59,11 +59,10 @@ function newStore(): KvStore {
   return store;
 }
 
-describe("Codex Responses compaction through recordTurnAtomic (2 → 32 → 2 items)", () => {
+describe("Codex Responses compaction through recordTurnAtomic (1 → 31 → 1 items)", () => {
   const model = "gpt-5.4";
   const instructions = "You are Codex, a coding agent running in a terminal.";
   const tools = [{ type: "function", name: "shell", parameters: { type: "object", properties: { cmd: { type: "string" } } } }];
-  const env = { type: "message", role: "user", content: [{ type: "input_text", text: "<environment_context>cwd=/repo</environment_context>" }] };
   const task = { type: "message", role: "user", content: [{ type: "input_text", text: "Port the parser to streaming." }] };
   const work: unknown[] = [];
   for (let i = 0; i < 15; i++) {
@@ -84,21 +83,21 @@ describe("Codex Responses compaction through recordTurnAtomic (2 → 32 → 2 it
     ],
   };
 
-  it("compares the compacted request with the 32-item turn and confirms the compaction", () => {
+  it("compares the compacted request with the 31-item turn and confirms the compaction", () => {
     const store = newStore();
-    record(store, "openai", model, { model, instructions, tools, input: [env, task] }, {
+    record(store, "openai", model, { model, instructions, tools, input: [task] }, {
       inputTokens: 3_000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 100, totalPromptTokens: 3_000,
     }, "/v1/responses");
-    const t2 = record(store, "openai", model, { model, instructions, tools, input: [env, task, ...work] }, {
+    const t2 = record(store, "openai", model, { model, instructions, tools, input: [task, ...work] }, {
       inputTokens: 1_000, cacheReadTokens: 60_000, cacheWriteTokens: 0, outputTokens: 300, totalPromptTokens: 61_000,
     }, "/v1/responses");
     // The summary is longer than the original task: neither fewer bytes nor a shorter prompt than turn 1.
-    const t3 = record(store, "openai", model, { model, instructions, tools, input: [env, summary] }, {
+    const t3 = record(store, "openai", model, { model, instructions, tools, input: [summary] }, {
       inputTokens: 2_300, cacheReadTokens: 2_048, cacheWriteTokens: 0, outputTokens: 200, totalPromptTokens: 4_348,
     }, "/v1/responses");
     expect(t3.diagnosis.prevTurnIndex).toBe(t2.turnIndex);
     expect(t3.diagnosis.kind).toBe("COMPACTED");
-    expect(t3.diagnosis.compaction).toMatchObject({ messagesBefore: 32, messagesAfter: 2, keptMessages: 1, confidence: "confirmed" });
+    expect(t3.diagnosis.compaction).toMatchObject({ messagesBefore: 31, messagesAfter: 1, keptMessages: 0, confidence: "confirmed" });
     const s = store.getSessionSummary("s")!;
     expect(s).toMatchObject({ breakCount: 0, compactionCount: 1 });
   });

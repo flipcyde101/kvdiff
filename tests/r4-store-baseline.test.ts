@@ -111,9 +111,9 @@ describe("R03: a shorter proven ancestor does not hide the compaction's predeces
     content: [{ type: "input_text", text: "Another language model started to solve this problem and produced a summary of its thinking process: tokenizer done." }],
   };
 
-  it("Codex [environment] -> long history -> [environment, summary] is compared with the long turn", () => {
+  it("Codex [environment] -> long history -> [environment, summary]: a summary behind a kept item is no compaction (R02, round 6), so the proven ancestor stays", () => {
     const store = newStore();
-    record(store, "openai", model, { model, instructions, tools, input: [env] }, {
+    const t1 = record(store, "openai", model, { model, instructions, tools, input: [env] }, {
       inputTokens: 2_000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 100, totalPromptTokens: 2_000,
     }, "/v1/responses");
     const t2 = record(store, "openai", model, { model, instructions, tools, input: [env, task, ...work] }, {
@@ -122,8 +122,9 @@ describe("R03: a shorter proven ancestor does not hide the compaction's predeces
     const t3 = record(store, "openai", model, { model, instructions, tools, input: [env, summary] }, {
       inputTokens: 300, cacheReadTokens: 2_048, cacheWriteTokens: 0, outputTokens: 200, totalPromptTokens: 2_348,
     }, "/v1/responses");
-    expect(t3.diagnosis.prevTurnIndex).toBe(t2.turnIndex);
-    expect(t3.diagnosis.kind).toBe("COMPACTED");
+    expect(t2.turnIndex).toBeGreaterThan(t1.turnIndex);
+    expect(t3.diagnosis.prevTurnIndex).toBe(t1.turnIndex);
+    expect(t3.diagnosis.kind).not.toBe("COMPACTED");
   });
 
   it("without compaction evidence the proven ancestor stays the comparison", () => {

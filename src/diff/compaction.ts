@@ -18,17 +18,13 @@ import type { CompactionEvidenceGap, ProviderKind } from "../types.js";
  * - the tools and system prompt are byte-identical (context_changed);
  * - the previous request had at least 4 items and at least half of them, and at least 3, were
  *   replaced (small_history, few_replaced);
- * - the first new item is an agent's own continuation structure (R02): a Responses `compaction`
- *   item (by its type), or a text part that opens with an agent's continuation wording (Claude
- *   Code's "This session is being continued from a previous conversation", Codex's "Another
- *   language model started to solve this problem", Gemini CLI's "<state_snapshot>"). The wording
- *   quoted later in a message, and generic headings ("Summary of the conversation", "summary of my
- *   work"), are not one: those stay advisory (no_summary_marker);
- * - the summary opens the conversation: every kept item in front of it is context a known agent
- *   re-sends (Codex's `<environment_context>` and `<user_instructions>`, a `<system-reminder>`,
- *   Gemini CLI's setup message and the short acknowledgement right after it), never earlier
- *   dialogue or an arbitrary XML-style message, so a summary typed as a later turn after a rewind
- *   is not one (no_summary_marker);
+ * - the summary is the first conversation item (R02): a Responses `compaction` item (by its type),
+ *   or a single text part that opens with an agent's continuation wording (Claude Code's "This
+ *   session is being continued from a previous conversation", Codex's "Another language model
+ *   started to solve this problem", Gemini CLI's "<state_snapshot>"). The wording in a multipart
+ *   message, quoted later in a text, or in any later item (behind kept context, earlier dialogue or
+ *   an agent's setup message) is not one, and neither are generic headings ("Summary of the
+ *   conversation"): those stay advisory (no_summary_marker);
  * - at most MAX_NEW_ITEMS new items follow it (too_many_new_items).
  * The caller adds the evidence only it has: the baseline is the proven predecessor and the kept
  * prefix was served from cache (see diagnoseCacheBreak).
@@ -73,13 +69,6 @@ const SUMMARY_ENVELOPE = new RegExp(
     ")",
   "i"
 );
-/** Kept context a known agent re-sends in front of a summary (Codex envelopes, reminders, Gemini CLI's setup). */
-const CONTEXT_ENVELOPE = /^\s*(?:<(?:environment_context|user_instructions|system-reminder)>|This is the Gemini CLI\b)/;
-/** Gemini CLI's setup message, the only kept message an acknowledgement may follow. */
-const GEMINI_SETUP = /^\s*This is the Gemini CLI\b/;
-/** A short acknowledgement after a kept setup message ("Got it. Thanks for the context!"). */
-const MAX_ACK_CHARS = 300;
-
 function isRecord(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === "object" && !Array.isArray(v);
 }
@@ -88,54 +77,30 @@ function isSystemRole(msg: unknown): boolean {
   return isRecord(msg) && (msg.role === "system" || msg.role === "developer");
 }
 
-/** The text parts an item carries (string content, or each text part), for marker checks. */
-function itemTexts(item: unknown): string[] {
-  if (typeof item === "string") return [item];
-  if (!isRecord(item)) return [];
-  const parts = (v: unknown): string[] => {
-    if (typeof v === "string") return [v];
-    if (!Array.isArray(v)) return [];
-    return v
-      .map((p) => (typeof p === "string" ? p : isRecord(p) && typeof p.text === "string" ? p.text : ""))
-      .filter((t) => t.length > 0);
-  };
-  if (item.content !== undefined) return parts(item.content);
-  if (item.parts !== undefined) return parts(item.parts);
-  return typeof item.text === "string" ? [item.text] : [];
-}
-
-function itemText(item: unknown): string {
-  return itemTexts(item).join("\n");
+/**
+ * The item's text when it is exactly one text part: string content, or a content (or Gemini parts)
+ * list holding a single text part. Null for anything else, a multipart message included (R02).
+ */
+function singleText(item: unknown): string | null {
+  if (typeof item === "string") return item;
+  if (!isRecord(item)) return null;
+  const v = item.content !== undefined ? item.content : item.parts !== undefined ? item.parts : item.text;
+  if (typeof v === "string") return v;
+  if (!Array.isArray(v) || v.length !== 1) return null;
+  const p = v[0];
+  return isRecord(p) && typeof p.text === "string" ? p.text : null;
 }
 
 function isReplyRole(item: unknown): boolean {
   return isRecord(item) && (item.role === "assistant" || item.role === "model");
 }
 
-/** The item is an agent's compaction summary: a Responses compaction item, or a text part opening with SUMMARY_ENVELOPE. */
+/** The item is an agent's compaction summary: a Responses compaction item, or one text part opening with SUMMARY_ENVELOPE. */
 function isSummaryItem(item: unknown): boolean {
   if (isReplyRole(item)) return false;
   if (isRecord(item) && typeof item.type === "string" && /^compaction(?:_summary)?$/.test(item.type)) return true;
-  return itemTexts(item).some((t) => SUMMARY_ENVELOPE.test(t));
-}
-
-/**
- * The kept items are only context an agent re-sends in front of its summary: envelopes, each
- * optionally followed by a short acknowledgement. Earlier dialogue (a real task, a reply, a tool
- * call) means the "summary" is a later turn of the same conversation, not its replacement.
- */
-function keptContextOnly(kept: unknown[]): boolean {
-  for (let i = 0; i < kept.length; i++) {
-    const item = kept[i];
-    if (isRecord(item) && item.type !== undefined && item.type !== "message") return false;
-    if (isReplyRole(item)) {
-      const ack = i > 0 && GEMINI_SETUP.test(itemText(kept[i - 1])) && itemText(item).length <= MAX_ACK_CHARS;
-      if (!ack) return false;
-      continue;
-    }
-    if (!CONTEXT_ENVELOPE.test(itemText(item))) return false;
-  }
-  return true;
+  const text = singleText(item);
+  return text !== null && SUMMARY_ENVELOPE.test(text);
 }
 
 /** Conversation items in render order, without leading system messages; null when there is no history list. */
@@ -231,7 +196,8 @@ export function detectCompaction(
   if (contextKey(provider, prevObj, ignore) !== currContext) gaps.push("context_changed");
   if (prev.length < MIN_PREV_ITEMS) gaps.push("small_history");
   if (replaced < Math.max(MIN_REPLACED, Math.ceil(prev.length / 2))) gaps.push("few_replaced");
-  if (!isSummaryItem(curr[b]) || !keptContextOnly(curr.slice(0, b))) gaps.push("no_summary_marker");
+  // The summary replaces the history from its first item on; behind kept items it is a later turn (R02).
+  if (b !== 0 || !isSummaryItem(curr[0])) gaps.push("no_summary_marker");
   if (currTail.length - 1 > MAX_NEW_ITEMS) gaps.push("too_many_new_items");
 
   const bytes = (k: string): number => Buffer.byteLength(k, "utf8");

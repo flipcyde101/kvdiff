@@ -89,7 +89,7 @@ describe("R02: a summary request after a rewind is never a confirmed compaction"
     expect(shape?.gaps).toContain("no_summary_marker");
   });
 
-  it("Codex keeps its <environment_context> item in front of the summary: still confirmed", () => {
+  it("a summary behind a kept <environment_context> item is not the first item: advisory (R02, round 6)", () => {
     const env = { type: "message", role: "user", content: [{ type: "input_text", text: "<environment_context>cwd=/repo</environment_context>" }] };
     const items: unknown[] = [env, { type: "message", role: "user", content: [{ type: "input_text", text: "Port the parser." }] }];
     for (let i = 0; i < 6; i++) items.push({ type: "function_call", name: "shell", call_id: `c${i}`, arguments: `{"cmd":"rg ${i}"}` });
@@ -101,7 +101,7 @@ describe("R02: a summary request after a rewind is never a confirmed compaction"
     const shape = detectCompaction("openai", { model: "gpt-5.4", input: items }, { model: "gpt-5.4", input: [env, summary] });
     expect(shape).not.toBeNull();
     expect(shape!.keptMessages).toBe(1);
-    expect(shape!.gaps).toEqual([]);
+    expect(shape!.gaps).toContain("no_summary_marker");
   });
 });
 

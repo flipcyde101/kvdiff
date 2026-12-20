@@ -189,11 +189,11 @@ describe("real agent shapes stay confirmed", () => {
     expect(d.compaction).toMatchObject({ messagesBefore: 20, messagesAfter: 2, keptMessages: 0, replacedMessages: 20, uncachedTokens: 6_500 });
   });
 
-  it("Codex Responses compaction: environment context kept, 30 tool items replaced by one summary item", () => {
+  it("Codex Responses compaction: 31 items replaced by one summary item (the first item, R02)", () => {
     const instructions = "You are Codex, a coding agent.";
     const rtools = [{ type: "function", name: "shell", parameters: { type: "object", properties: { cmd: { type: "string" } } } }];
     const env = { type: "message", role: "user", content: [{ type: "input_text", text: "<environment_context>cwd=/repo</environment_context>" }] };
-    const items: unknown[] = [env, { type: "message", role: "user", content: [{ type: "input_text", text: "Port the parser to streaming." }] }];
+    const items: unknown[] = [{ type: "message", role: "user", content: [{ type: "input_text", text: "Port the parser to streaming." }] }];
     for (let i = 0; i < 15; i++) {
       items.push({ type: "function_call", name: "shell", call_id: `c${i}`, arguments: `{"cmd":"rg parse ${i}"}` });
       items.push({ type: "function_call_output", call_id: `c${i}`, output: `src/parse.ts:${i}: fn parse()` });
@@ -206,11 +206,11 @@ describe("real agent shapes stay confirmed", () => {
       role: "user",
       content: [{ type: "input_text", text: "Another language model started to solve this problem and produced a summary of its thinking process: the parser was split into a tokenizer and a state machine, with tests for chunk boundaries still to write." }],
     };
-    const d = diagnose("openai", "gpt-5.4", p, { model: "gpt-5.4", instructions, tools: rtools, input: [env, summary] }, {
+    const d = diagnose("openai", "gpt-5.4", p, { model: "gpt-5.4", instructions, tools: rtools, input: [summary] }, {
       inputTokens: 2_300, cacheReadTokens: 4_096, cacheWriteTokens: 0, outputTokens: 200, totalPromptTokens: 6_396,
     });
     expect(d.kind).toBe("COMPACTED");
-    expect(d.compaction).toMatchObject({ messagesBefore: 32, messagesAfter: 2, keptMessages: 1, replacedMessages: 31 });
+    expect(d.compaction).toMatchObject({ messagesBefore: 31, messagesAfter: 1, keptMessages: 0, replacedMessages: 31 });
     // The summary is the only new item, so all of the uncached tokens are its re-cache.
     expect(d.compaction!.rewrittenTokens).toBe(2_300);
   });

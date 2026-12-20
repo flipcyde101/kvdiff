@@ -194,7 +194,7 @@ describe("COMPACTED: OpenAI", () => {
     return items;
   }
 
-  it("detects Codex-style Responses compaction: kept context items, then a summary item", () => {
+  it("Codex-style summary behind a kept context item stays advisory: the summary must be the first item (R02)", () => {
     const prev = prevTurn(
       "openai",
       model,
@@ -227,19 +227,9 @@ describe("COMPACTED: OpenAI", () => {
       outputTokens: 200,
       totalPromptTokens: 6_396,
     });
-    expect(d.kind).toBe("COMPACTED");
-    expect(d.jsonPath).toMatch(/^\$\.input\[1\]/);
-    expect(d.compaction).toMatchObject({
-      messagesBefore: 32,
-      messagesAfter: 2,
-      keptMessages: 1,
-      keptPrefixTokens: 4_096,
-      rewrittenTokens: 2_300,
-      expected: true,
-    });
-    // gpt-5.4: $2.50 input vs $0.25 cached input.
-    expect(d.compaction!.recacheUsd).toBeCloseTo((2_300 * (2.5 - 0.25)) / 1_000_000, 10);
-    expect(d.summary).toMatch(/prompt_cache_key/);
+    expect(d.kind).not.toBe("COMPACTED");
+    expect(d.compaction).toMatchObject({ messagesBefore: 32, messagesAfter: 2, keptMessages: 1, confidence: "possible", expected: false });
+    expect(d.compaction!.evidenceGaps).toContain("no_summary_marker");
   });
 
   it("detects Chat Completions compaction behind leading system messages", () => {

@@ -151,7 +151,6 @@ describe("D01: the public baseline helper agrees with atomic recording", () => {
     const model = "gpt-5.4";
     const instructions = "You are Codex, a coding agent running in a terminal.";
     const tools = [{ type: "function", name: "shell", parameters: { type: "object" } }];
-    const env = { type: "message", role: "user", content: [{ type: "input_text", text: "<environment_context>cwd=/repo</environment_context>" }] };
     const task = { type: "message", role: "user", content: [{ type: "input_text", text: "Port the parser to streaming." }] };
     const work: unknown[] = [];
     for (let i = 0; i < 15; i++) {
@@ -159,9 +158,9 @@ describe("D01: the public baseline helper agrees with atomic recording", () => {
       work.push({ type: "function_call_output", call_id: `c${i}`, output: `src/parse.ts:${i}: fn parse()` });
     }
     const summary = { type: "message", role: "user", content: [{ type: "input_text", text: "Another language model started to solve this problem and produced a summary of its thinking process: tokenizer done." }] };
-    record({ store, provider: "openai", model, body: { model, instructions, tools, input: [env] }, usage: { inputTokens: 2_000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 100, totalPromptTokens: 2_000 } });
-    const t2 = record({ store, provider: "openai", model, body: { model, instructions, tools, input: [env, task, ...work] }, usage: { inputTokens: 1_000, cacheReadTokens: 60_000, cacheWriteTokens: 0, outputTokens: 300, totalPromptTokens: 61_000 } });
-    const body = { model, instructions, tools, input: [env, summary] };
+    record({ store, provider: "openai", model, body: { model, instructions, tools, input: [task] }, usage: { inputTokens: 2_000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 100, totalPromptTokens: 2_000 } });
+    const t2 = record({ store, provider: "openai", model, body: { model, instructions, tools, input: [task, ...work] }, usage: { inputTokens: 1_000, cacheReadTokens: 60_000, cacheWriteTokens: 0, outputTokens: 300, totalPromptTokens: 61_000 } });
+    const body = { model, instructions, tools, input: [summary] };
     const raw = Buffer.from(JSON.stringify(body), "utf8");
     const fp = extractConversationFingerprint("openai", raw);
     const usage = { inputTokens: 300, cacheReadTokens: 2_048, cacheWriteTokens: 0, outputTokens: 200, totalPromptTokens: 2_348 };

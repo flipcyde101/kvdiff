@@ -141,8 +141,9 @@ export type LocationUnavailableReason =
 
 /**
  * Why a compaction-shaped history change was not confirmed as an expected compaction:
- * - no_summary_marker: the first new item does not read like an agent's compaction summary, or it
- *   follows kept dialogue instead of opening the conversation (a later turn, not a replacement).
+ * - no_summary_marker: the first conversation item is not an agent's compaction summary (one text
+ *   part opening with an agent's continuation wording, or a provider compaction item). A summary
+ *   behind kept items or inside a multipart message is a later turn or a quotation, not a replacement.
  * - small_history: the previous request had too few conversation items to be compacted.
  * - few_replaced: less than half of the previous history (or fewer than 3 items) was replaced.
  * - too_many_new_items: more new items follow the replacement than a compaction produces.
