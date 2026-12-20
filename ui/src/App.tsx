@@ -231,7 +231,7 @@ export function App() {
           Prompt cache{providers.length > 0 ? ` / ${providers.join(" + ")}` : ""}
           {models.length === 1 ? ` / ${models[0]}` : models.length > 1 ? ` / ${models.length} models` : ""}
         </div>
-        <h1 class="title">{activeSession ? activeSession.label : loaded ? "No sessions yet" : "Loading sessions"}</h1>
+        <h1 class="title">{activeSession ? activeSession.label : authNeeded ? "Sessions locked" : loaded ? "No sessions yet" : "Loading sessions"}</h1>
         <p class="sub">
           {activeSession ? (
             <>
@@ -245,6 +245,8 @@ export function App() {
               )}
               {activeSession.totalWastedUsd > 0 && <> · {formatUsd(activeSession.totalWastedUsd)} re-paid on misses</>}
             </>
+          ) : authNeeded ? (
+            "This browser has not been signed in to this kvdiff run."
           ) : loaded ? (
             <>
               Point an agent at this proxy to start recording. Run <code>kvdiff -- claude</code> or{" "}
@@ -398,7 +400,9 @@ export function App() {
 
           {visibleTurns.length === 0 ? (
             <p class="empty">
-              {turns.length === 0 ? (
+              {authNeeded && turns.length === 0 ? (
+                <>Session data appears here after you open the link kvdiff printed when it started.</>
+              ) : turns.length === 0 ? (
                 <>
                   Waiting for API traffic. Run <code>kvdiff -- claude</code>, or <code>kvdiff --demo</code> to see a
                   recorded session.
