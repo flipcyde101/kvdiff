@@ -292,14 +292,22 @@ describe("Phase 1: Correctness, Privacy, Routing, and --heal", () => {
     expect(Buffer.from(first.value!).toString("utf8")).toContain('"type":"message_start"');
     firstFrameSeen();
 
-    // After the first frame, the reset surfaces as a stream error, never as a clean end.
+    // After the first frame, the reset surfaces as a stream error, never as a clean end, and it is
+    // the upstream reset, not this test's own 5 s client timeout firing.
+    const resetAt = Date.now();
     const rest = (async () => {
       for (;;) {
         const chunk = await reader.read();
         if (chunk.done) return "ended cleanly";
       }
     })();
-    await expect(rest).rejects.toThrow();
+    const err = await rest.then(
+      () => null,
+      (e: Error) => e
+    );
+    expect(err).toBeInstanceOf(Error);
+    expect(err!.name).not.toMatch(/AbortError|TimeoutError/);
+    expect(Date.now() - resetAt).toBeLessThan(4000);
 
     expect(await proxy.drainRecordings(3000)).toEqual({ drained: true, pending: 0, failed: 0, unreadable: 0 });
     expect(store.getSessionTurns("s-reset")).toHaveLength(0);

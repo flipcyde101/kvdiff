@@ -272,4 +272,43 @@ describe("M3: incomplete generations are recorded but never used as a baseline",
       expect(baseline).toBeNull();
     }
   });
+  it("openai response.incomplete: terminal and classified complete, so it is baseline-eligible (explicit policy)", async () => {
+    // Policy: response.incomplete (e.g. max_output_tokens) cut the OUTPUT short; the provider read
+    // the whole prompt and reported final usage, which is all a cache baseline needs. A stream with
+    // no terminal event at all stays unterminated and is never a baseline.
+    const created = frame({ type: "response.created", response: { id: "resp_inc" } }, "response.created");
+    const incomplete = frame(
+      { type: "response.incomplete", response: { id: "resp_inc", status: "incomplete", usage: { input_tokens: 5000, input_tokens_details: { cached_tokens: 0 }, output_tokens: 16 } } },
+      "response.incomplete"
+    );
+    for (const [session, frames, status] of [
+      ["s-inc", [created, incomplete], "complete"],
+      ["s-inc-cut", [created], "unterminated"],
+    ] as const) {
+      const upstream = await startMockUpstream(async (req, res) => {
+        await readBody(req);
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(frames.join(""));
+      });
+      cleanups.push(() => closeServer(upstream.server));
+      const store = new KvStore(":memory:");
+      cleanups.push(() => store.close());
+      const recorded: TurnRecord[] = [];
+      const proxy = await createProxyServer({
+        store,
+        port: 0,
+        heal: false,
+        defaultSessionId: session,
+        upstreamOpenAi: upstream.url,
+        onTurnRecorded: (t) => recorded.push(t),
+      });
+      cleanups.push(() => proxy.close());
+      const body = { model: "gpt-5", stream: true, input: "hi" };
+      await (await fetch(`${proxy.url}/v1/responses`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })).text();
+      await proxy.drainRecordings(3000);
+      expect(recorded[0].generationStatus).toBe(status);
+      const baseline = store.findBaselineTurn(session, "openai", extractConversationFingerprint("openai", Buffer.from(JSON.stringify(body))));
+      expect(baseline?.id ?? null).toBe(status === "complete" ? recorded[0].id : null);
+    }
+  });
 });
