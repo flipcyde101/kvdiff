@@ -867,62 +867,95 @@ function clockPins(prevText: string | undefined, currText: string | undefined): 
   return pins;
 }
 
-type TextSpans = Map<string, JsonSpan>;
+/** One block of system text: its place (and, in a Chat message, its role), and its string. */
+interface SystemBlock {
+  key: string;
+  /** null when the block is not a string of text: it cannot be compared with a baseline. */
+  text: JsonSpan | null;
+}
 
 /**
- * System-prompt string spans keyed by their position (`system`, `system.3`, `parts.0`,
- * `instructions`, `messages.2`), found in ONE walk: each relevant array and element is read once.
- * Only the operation's own fields are read: Chat Completions has leading system/developer
- * messages, the Responses API has `instructions`. A gateway extension of the other name is not
- * part of the operation and is never rewritten.
+ * The system prompt's blocks in the order the provider reads them, each keyed by its place
+ * (`system`, `system.3`, `parts.0`, `instructions`, `messages.2.system`, `messages.2.system.0`),
+ * found in ONE walk: each relevant array and element is read once. Only the operation's own
+ * fields are read: Chat Completions has leading system/developer messages, the Responses API has
+ * `instructions`. A gateway extension of the other name is not part of the operation and is never
+ * rewritten. N24: a Chat message's key carries its role (a `developer` message is not the
+ * `system` message that stood there before), and content given as a list of text parts is read
+ * part by part, like an Anthropic `system` list.
  */
-function systemTextSpans(provider: ProviderKind, operation: HealOperation, buf: Buffer, root: JsonObjectSpans): TextSpans {
-  const out: TextSpans = new Map();
+function systemBlocks(provider: ProviderKind, operation: HealOperation, buf: Buffer, root: JsonObjectSpans): SystemBlock[] {
+  const out: SystemBlock[] = [];
   const member = (obj: JsonObjectSpans, key: string) => findMember(obj, key)?.value;
-  const elementsOf = (span: JsonSpan | undefined) => (span && isArrayAt(buf, span) ? readArray(buf, span.start).elements : []);
-  const textOf = (el: JsonSpan, key: string) => (isObjectAt(buf, el) ? member(readObject(buf, el.start), key) : undefined);
+  const block = (key: string, span: JsonSpan | undefined) => out.push({ key, text: span && isStringAt(buf, span) ? span : null });
+  /** Each element's `text`, as blocks `<key>.<index>`. */
+  const parts = (key: string, list: JsonSpan) =>
+    readArray(buf, list.start).elements.forEach((el, i) => block(`${key}.${i}`, isObjectAt(buf, el) ? member(readObject(buf, el.start), "text") : undefined));
+  /** A string (block `<key>`) or a list of text parts (blocks `<key>.<index>`). */
+  const content = (key: string, span: JsonSpan | undefined) => {
+    if (span === undefined) return;
+    if (isArrayAt(buf, span)) parts(key, span);
+    else block(key, span);
+  };
   if (provider === "anthropic") {
-    const system = member(root, "system");
-    if (system && !isArrayAt(buf, system)) out.set("system", system);
-    elementsOf(system).forEach((el, i) => {
-      const text = textOf(el, "text");
-      if (text) out.set(`system.${i}`, text);
-    });
+    content("system", member(root, "system"));
     return out;
   }
   if (provider === "gemini") {
     const si = member(root, "systemInstruction") ?? member(root, "system_instruction");
-    const parts = si && isObjectAt(buf, si) ? member(readObject(buf, si.start), "parts") : undefined;
-    elementsOf(parts).forEach((el, i) => {
-      const text = textOf(el, "text");
-      if (text) out.set(`parts.${i}`, text);
-    });
+    const list = si && isObjectAt(buf, si) ? member(readObject(buf, si.start), "parts") : undefined;
+    if (list && isArrayAt(buf, list)) parts("parts", list);
     return out;
   }
   // OpenAI / local-openai: Responses `instructions`, or Chat Completions leading system/developer messages
   if (operation === "openai.responses") {
     const instructions = member(root, "instructions");
-    if (instructions) out.set("instructions", instructions);
+    if (instructions) block("instructions", instructions);
     return out;
   }
   if (operation !== "openai.chat") return out;
-  const messages = elementsOf(member(root, "messages"));
+  const list = member(root, "messages");
+  const messages = list && isArrayAt(buf, list) ? readArray(buf, list.start).elements : [];
   for (let i = 0; i < messages.length; i++) {
     if (!isObjectAt(buf, messages[i])) break;
     const msg = readObject(buf, messages[i].start);
     const roleSpan = member(msg, "role");
     const role = roleSpan ? readString(buf, roleSpan) : undefined;
     if (role !== "system" && role !== "developer") break;
-    const content = member(msg, "content");
-    if (content) out.set(`messages.${i}`, content);
+    content(`messages.${i}.${role}`, member(msg, "content"));
   }
   return out;
 }
 
 /**
- * Byte edits that pin each changed clock value in `curr` to the baseline's value. Only the value's
- * own bytes are replaced; every other byte of the string, escapes included, stays as sent. A
- * value whose bytes are escaped in the current request is left alone.
+ * Byte edits that put `pins` into the string at `span`, or null when one cannot be placed. Only
+ * the value's own bytes are replaced; every other byte of the string, escapes included, stays as
+ * sent. A value whose bytes are escaped in the current request is not rewritten.
+ */
+function pinEdits(curr: Buffer, span: JsonSpan, currText: string, pins: Array<{ span: [number, number]; value: string }>): ByteEdit[] | null {
+  const offsets = stringUnitOffsets(curr, span);
+  // One offset per decoded code unit, or the pins (decoded positions) cannot be placed (N04).
+  if (offsets.length !== currText.length + 1) return null;
+  const edits: ByteEdit[] = [];
+  for (const pin of pins) {
+    const start = offsets[pin.span[0]];
+    const end = offsets[pin.span[1]];
+    // Clock values are plain ASCII; escaped spellings are not rewritten.
+    if (curr.toString("latin1", start, end) !== currText.slice(pin.span[0], pin.span[1])) return null;
+    edits.push({ start, end, bytes: Buffer.from(pin.value, "utf8") });
+  }
+  return edits;
+}
+
+/**
+ * Byte edits that pin each changed clock value in `curr` to the baseline's value.
+ *
+ * N24: the blocks are compared in the order the provider reads them, and a block is pinned only
+ * while everything before it is the same as in the baseline (as sent, or once its own clock is
+ * pinned). The first block that has no counterpart at the same place and role, is not text,
+ * differs in anything but a clock value, or holds a clock value that cannot be rewritten ends the
+ * walk: the cache prefix ends there, and pinning a later block would save nothing and hand the
+ * model a stale clock.
  */
 function timestampEdits(
   provider: ProviderKind,
@@ -942,29 +975,21 @@ function timestampEdits(
   const baseRoot = readObject(base, baseStart);
   if (hasDuplicateKeys(baseRoot)) return [];
 
-  const baseSpans = systemTextSpans(provider, operation, base, baseRoot);
+  const baseBlocks = systemBlocks(provider, operation, base, baseRoot);
+  const currBlocks = systemBlocks(provider, operation, curr, currRoot);
   const edits: ByteEdit[] = [];
-  for (const [key, cSpan] of systemTextSpans(provider, operation, curr, currRoot)) {
-    const bSpan = baseSpans.get(key);
-    if (!bSpan) continue;
-    const currText = readString(curr, cSpan);
-    const pins = clockPins(readString(base, bSpan), currText);
-    if (!pins || pins.length === 0 || currText === undefined) continue;
-    const offsets = stringUnitOffsets(curr, cSpan);
-    // One offset per decoded code unit, or the pins (decoded positions) cannot be placed (N04).
-    if (offsets.length !== currText.length + 1) continue;
-    const fieldEdits: ByteEdit[] = [];
-    for (const { span, value } of pins) {
-      const start = offsets[span[0]];
-      const end = offsets[span[1]];
-      // Clock values are plain ASCII; escaped spellings are not rewritten.
-      if (curr.toString("latin1", start, end) !== currText.slice(span[0], span[1])) {
-        fieldEdits.length = 0;
-        break;
-      }
-      fieldEdits.push({ start, end, bytes: Buffer.from(value, "utf8") });
-    }
-    edits.push(...fieldEdits);
+  for (let k = 0; k < currBlocks.length; k++) {
+    const b = baseBlocks[k];
+    const c = currBlocks[k];
+    if (b === undefined || b.key !== c.key || b.text === null || c.text === null) break;
+    const baseText = readString(base, b.text);
+    const currText = readString(curr, c.text);
+    if (baseText === undefined || currText === undefined) break;
+    if (baseText === currText) continue;
+    const pins = clockPins(baseText, currText);
+    const blockEdits = pins && pins.length > 0 ? pinEdits(curr, c.text, currText, pins) : null;
+    if (blockEdits === null) break;
+    edits.push(...blockEdits);
   }
   return edits;
 }
