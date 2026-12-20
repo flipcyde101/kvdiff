@@ -84,7 +84,7 @@ Usage:
 Options:
   --port <n>                      Local port (default: 4318)
   --host <addr>                   Bind host (default: 127.0.0.1)
-  --heal                          Opt-in deterministic tool/schema canonicalizer
+  --heal                          Opt-in: reorder tool definitions by name (lossless)
   --heal-cache-key                Opt-in: inject stable prompt_cache_key on OpenAI requests
   --heal-timestamps               Opt-in: pin volatile ISO/clock timestamps in system prompts
   --no-store-body                 Do not persist raw request bodies in SQLite (in-memory diffing)

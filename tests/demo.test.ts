@@ -28,7 +28,7 @@ describe("seedDemoSession (--demo fixture)", () => {
     const turn13 = turns[12];
     const turn15 = turns[14];
     expect(turn15.healed).toBe(true);
-    expect(turn15.healChanges).toEqual(["canonicalized 15 tools and schema keys"]);
+    expect(turn15.healChanges).toEqual(["reordered 15 tool definitions by name"]);
     expect(turn15.diagnosis.cacheHitRate).toBeGreaterThan(0.9);
     expect(turn15.diagnosis.kind).toBe("NONE");
     expect(turn15.diagnosis.jsonPath).toBe("$.tools[9].name");

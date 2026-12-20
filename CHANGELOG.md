@@ -4,6 +4,10 @@ All notable changes to kvdiff are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Fixed
+
+- `--heal` is now lossless. It reorders tool definitions by moving their original bytes instead of parsing and re-serializing the whole request, so integers beyond 2^53 (for example `{"enum":[9007199254740993]}`), `1.0`, `1e2`, schema key order, string escapes and whitespace reach the provider unchanged. Recursive schema key sorting and JSON whitespace normalization were removed.
+
 ## [0.1.2] - 2026-12-04
 
 Tested live against llama.cpp (Qwen2.5-Coder 1.5B dense and Qwen3.5 9B hybrid attention) and through a mock Anthropic upstream.

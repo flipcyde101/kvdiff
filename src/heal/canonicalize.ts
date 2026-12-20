@@ -1,117 +1,204 @@
 import type { ProviderKind } from "../types.js";
+import {
+  applyEdits,
+  findMember,
+  hasDuplicateKeys,
+  isArrayAt,
+  isObjectAt,
+  readArray,
+  readObject,
+  readString,
+  skipWs,
+  type ByteEdit,
+  type JsonArraySpans,
+  type JsonObjectSpans,
+  type JsonSpan,
+} from "./json-spans.js";
+
+/*
+ * Request healing is LOSSLESS by construction: it never re-serializes a request.
+ * `--heal` only permutes the original bytes of whole tool definitions inside the
+ * `tools` array (and Gemini `functionDeclarations`). Schema key order, number
+ * spellings (`1.0`, `1e2`, integers beyond 2^53), string escapes and whitespace are
+ * forwarded exactly as the client sent them, and every byte outside the edited spans
+ * is copied verbatim. Recursive schema-key sorting was removed on purpose: it could
+ * change valid JSON values (see review finding H2) and is not offered.
+ */
 
 function compareCodeUnit(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-function compareCanonicalKey(a: string, b: string): number {
-  if (a === b) return 0;
-  if (a === "name") return -1;
-  if (b === "name") return 1;
-  return a < b ? -1 : 1;
-}
-
-function defineSafeProp(target: Record<string, unknown>, key: string, value: unknown): void {
-  Object.defineProperty(target, key, {
-    value,
-    enumerable: true,
-    writable: true,
-    configurable: true,
-  });
-}
-
-function sortObjectKeysDeep(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    // NEVER reorder arrays (preserves enum[], required[], anyOf[], etc.)
-    return value.map(sortObjectKeysDeep);
+function sortKeyOf(buf: Buffer, span: JsonSpan): string {
+  if (!isObjectAt(buf, span)) return "";
+  const obj = readObject(buf, span.start);
+  const name = findMember(obj, "name");
+  if (name) {
+    const s = readString(buf, name.value);
+    if (s !== undefined) return s;
   }
-  if (value !== null && typeof value === "object") {
-    const record = value as Record<string, unknown>;
-    const sorted: Record<string, unknown> = {};
-    for (const key of Object.keys(record).sort(compareCanonicalKey)) {
-      defineSafeProp(sorted, key, sortObjectKeysDeep(record[key]));
+  const fn = findMember(obj, "function");
+  if (fn && isObjectAt(buf, fn.value)) {
+    const fnName = findMember(readObject(buf, fn.value.start), "name");
+    if (fnName) {
+      const s = readString(buf, fnName.value);
+      if (s !== undefined) return s;
     }
-    return sorted;
-  }
-  return value;
-}
-
-function cloneWithoutKey(record: Record<string, unknown>, omitKey: string): Record<string, unknown> {
-  const copy: Record<string, unknown> = {};
-  for (const key of Object.keys(record)) {
-    if (key === omitKey) continue;
-    defineSafeProp(copy, key, record[key]);
-  }
-  return copy;
-}
-
-function canonicalizeAnthropicTools(toolsArr: unknown[]): unknown[] {
-  // Partition tools at every cache_control boundary so mid-list breakpoints stay in place
-  // while tools within each cache segment sort deterministically. When only the last tool
-  // carries cache_control (the common case), the entire list is one segment and the
-  // breakpoint stays on the final sorted tool.
-  const segments: Array<{ items: unknown[]; cacheControl: unknown }> = [];
-  let current: unknown[] = [];
-
-  for (const tool of toolsArr) {
-    if (
-      tool &&
-      typeof tool === "object" &&
-      !Array.isArray(tool) &&
-      Object.prototype.hasOwnProperty.call(tool, "cache_control")
-    ) {
-      const rec = tool as Record<string, unknown>;
-      current.push(cloneWithoutKey(rec, "cache_control"));
-      segments.push({ items: current, cacheControl: rec.cache_control });
-      current = [];
-    } else {
-      current.push(tool);
-    }
-  }
-  if (current.length > 0) {
-    segments.push({ items: current, cacheControl: undefined });
-  }
-
-  const out: unknown[] = [];
-  for (const seg of segments) {
-    const sortedSeg = seg.items
-      .map(sortObjectKeysDeep)
-      .sort((a, b) => compareCodeUnit(getToolSortKey(a), getToolSortKey(b)));
-
-    if (seg.cacheControl !== undefined && sortedSeg.length > 0) {
-      const lastIdx = sortedSeg.length - 1;
-      const lastTool = sortedSeg[lastIdx];
-      if (lastTool && typeof lastTool === "object" && !Array.isArray(lastTool)) {
-        const withBp: Record<string, unknown> = {};
-        for (const key of Object.keys(lastTool as Record<string, unknown>)) {
-          defineSafeProp(withBp, key, (lastTool as Record<string, unknown>)[key]);
-        }
-        defineSafeProp(withBp, "cache_control", seg.cacheControl);
-        sortedSeg[lastIdx] = sortObjectKeysDeep(withBp);
-      }
-    }
-    out.push(...sortedSeg);
-  }
-
-  return out;
-}
-
-function getToolSortKey(tool: unknown): string {
-  if (!tool || typeof tool !== "object") return "";
-  const rec = tool as Record<string, unknown>;
-  if (typeof rec.name === "string") return rec.name;
-  if (
-    rec.function &&
-    typeof rec.function === "object" &&
-    typeof (rec.function as Record<string, unknown>).name === "string"
-  ) {
-    return (rec.function as Record<string, unknown>).name as string;
   }
   return "";
 }
 
+/** Stable sort of element indexes by tool name. */
+function sortedOrder(keys: string[], indexes: number[]): number[] {
+  return [...indexes].sort((a, b) => compareCodeUnit(keys[a], keys[b]) || a - b);
+}
+
+/**
+ * Rebuilds an array with its elements permuted: separators and whitespace stay in their
+ * original slots, and each element keeps its original bytes unless `replacement` has it.
+ */
+function permuteArray(
+  buf: Buffer,
+  arr: JsonArraySpans,
+  order: number[],
+  replacement: Map<number, Buffer> = new Map()
+): Buffer {
+  const els = arr.elements;
+  const parts: Buffer[] = [buf.subarray(arr.start, els[0].start)];
+  for (let slot = 0; slot < els.length; slot++) {
+    const src = order[slot];
+    parts.push(replacement.get(src) ?? buf.subarray(els[src].start, els[src].end));
+    const gapEnd = slot + 1 < els.length ? els[slot + 1].start : arr.end;
+    parts.push(buf.subarray(els[slot].end, gapEnd));
+  }
+  return Buffer.concat(parts);
+}
+
+function isIdentity(order: number[]): boolean {
+  return order.every((v, i) => v === i);
+}
+
+function isWsByte(b: number): boolean {
+  return b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d;
+}
+
+/** Object bytes with member `idx` removed, keeping the remaining members' bytes untouched. */
+function withoutMember(buf: Buffer, obj: JsonObjectSpans, idx: number): Buffer {
+  const m = obj.members[idx];
+  if (obj.members.length === 1) {
+    return Buffer.concat([buf.subarray(obj.start, m.keyStart), buf.subarray(m.value.end, obj.end)]);
+  }
+  if (idx > 0) {
+    const prev = obj.members[idx - 1];
+    return Buffer.concat([buf.subarray(obj.start, prev.value.end), buf.subarray(m.value.end, obj.end)]);
+  }
+  const next = obj.members[1];
+  return Buffer.concat([buf.subarray(obj.start, m.keyStart), buf.subarray(next.keyStart, obj.end)]);
+}
+
+/** Object bytes with `memberBytes` appended as the last member, reusing the object's own indentation. */
+function withMemberAppended(buf: Buffer, obj: JsonObjectSpans, memberBytes: Buffer): Buffer {
+  if (obj.members.length === 0) {
+    return Buffer.concat([buf.subarray(obj.start, obj.start + 1), memberBytes, buf.subarray(obj.start + 1, obj.end)]);
+  }
+  const last = obj.members[obj.members.length - 1];
+  let wsStart = last.keyStart;
+  while (wsStart > obj.start + 1 && isWsByte(buf[wsStart - 1])) wsStart--;
+  return Buffer.concat([
+    buf.subarray(obj.start, last.value.end),
+    Buffer.from(",", "utf8"),
+    buf.subarray(wsStart, last.keyStart),
+    memberBytes,
+    buf.subarray(last.value.end, obj.end),
+  ]);
+}
+
+/**
+ * Anthropic tools: partition at every `cache_control` breakpoint so mid-list breakpoints
+ * stay in place, sort within each segment, and keep each segment's breakpoint on the
+ * segment's LAST position after sorting. When the breakpoint tool moves, its original
+ * `"cache_control": ...` member bytes are cut out and appended to the new last tool.
+ */
+function reorderAnthropicTools(buf: Buffer, arr: JsonArraySpans): Buffer | null {
+  const els = arr.elements;
+  const keys = els.map((el) => sortKeyOf(buf, el));
+  const objects = els.map((el) => (isObjectAt(buf, el) ? readObject(buf, el.start) : null));
+  const ccIndex = objects.map((obj) => {
+    if (!obj) return -1;
+    findMember(obj, "cache_control"); // throws on duplicates
+    return obj.members.findIndex((m) => m.key === "cache_control");
+  });
+
+  const order: number[] = [];
+  const replacement = new Map<number, Buffer>();
+  let segment: number[] = [];
+  const flush = (breakpoint: number | null): void => {
+    let sorted = sortedOrder(keys, segment);
+    if (breakpoint !== null) {
+      const newLast = sorted[sorted.length - 1];
+      if (newLast !== breakpoint) {
+        const target = objects[newLast];
+        const source = objects[breakpoint]!;
+        if (!target) {
+          sorted = segment; // cannot carry the breakpoint onto a non-object; keep this segment as sent
+        } else {
+          const member = source.members[ccIndex[breakpoint]];
+          replacement.set(breakpoint, withoutMember(buf, source, ccIndex[breakpoint]));
+          replacement.set(newLast, withMemberAppended(buf, target, buf.subarray(member.keyStart, member.value.end)));
+        }
+      }
+    }
+    order.push(...sorted);
+    segment = [];
+  };
+
+  for (let i = 0; i < els.length; i++) {
+    segment.push(i);
+    if (ccIndex[i] >= 0) flush(i);
+  }
+  if (segment.length > 0) flush(null);
+
+  if (isIdentity(order)) return null;
+  return permuteArray(buf, arr, order, replacement);
+}
+
+function reorderPlain(buf: Buffer, arr: JsonArraySpans): Buffer | null {
+  const keys = arr.elements.map((el) => sortKeyOf(buf, el));
+  const order = sortedOrder(
+    keys,
+    arr.elements.map((_, i) => i)
+  );
+  if (isIdentity(order)) return null;
+  return permuteArray(buf, arr, order);
+}
+
+type PathStep = string | number;
+
+function spanAt(buf: Buffer, root: JsonObjectSpans, path: PathStep[]): JsonSpan | undefined {
+  let current: JsonSpan = root;
+  for (const step of path) {
+    if (typeof step === "number") {
+      if (!isArrayAt(buf, current)) return undefined;
+      const el: JsonSpan | undefined = readArray(buf, current.start).elements[step];
+      if (!el) return undefined;
+      current = el;
+    } else {
+      if (!isObjectAt(buf, current)) return undefined;
+      const member = findMember(readObject(buf, current.start), step);
+      if (!member) return undefined;
+      current = member.value;
+    }
+  }
+  return current;
+}
+
+function arrayLength(buf: Buffer, span: JsonSpan | undefined): number {
+  if (!span || !isArrayAt(buf, span)) return 0;
+  return readArray(buf, span.start).elements.length;
+}
+
 export interface HealOptions {
-  /** Sort tool definitions and schema keys deterministically (default: true). */
+  /** Reorder tool definitions by name, moving their original bytes (default: true). */
   sortTools?: boolean;
   /** Auto-inject a stable prompt_cache_key on OpenAI requests when absent. */
   cacheKey?: string;
@@ -124,105 +211,85 @@ export interface HealOptions {
 const VOLATILE_TS_RE =
   /\b(?:\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?|\d{2}:\d{2}:\d{2}(?:\s*(?:UTC|GMT|Z))?)\b/g;
 
-function pinVolatileTimestampString(prevText: unknown, currText: unknown): string | null {
+function pinVolatileTimestampString(prevText: unknown, currText: unknown): boolean {
   if (typeof prevText !== "string" || typeof currText !== "string" || prevText === currText) {
-    return null;
+    return false;
   }
   const prevSkeleton = prevText.replace(VOLATILE_TS_RE, "<TS>");
   const currSkeleton = currText.replace(VOLATILE_TS_RE, "<TS>");
-  if (prevSkeleton !== currSkeleton || !prevSkeleton.includes("<TS>")) {
-    return null;
-  }
-  return prevText;
+  return prevSkeleton === currSkeleton && prevSkeleton.includes("<TS>");
 }
 
-function pinSystemTimestamps(
+/** Pairs of [baseline path, current path] for the system-prompt text fields each provider uses. */
+function systemTextPaths(
   provider: ProviderKind,
-  baselineRoot: Record<string, unknown>,
-  currRoot: Record<string, unknown>
-): boolean {
-  let changed = false;
-
+  base: Buffer,
+  baseRoot: JsonObjectSpans,
+  curr: Buffer,
+  currRoot: JsonObjectSpans
+): Array<[PathStep[], PathStep[]]> {
+  const pairs: Array<[PathStep[], PathStep[]]> = [];
   if (provider === "anthropic") {
-    const pinnedStr = pinVolatileTimestampString(baselineRoot.system, currRoot.system);
-    if (pinnedStr !== null) {
-      currRoot.system = pinnedStr;
-      return true;
-    }
-    if (Array.isArray(baselineRoot.system) && Array.isArray(currRoot.system)) {
-      const n = Math.min(baselineRoot.system.length, currRoot.system.length);
-      for (let i = 0; i < n; i++) {
-        const pb = baselineRoot.system[i];
-        const cb = currRoot.system[i];
-        if (pb && cb && typeof pb === "object" && typeof cb === "object") {
-          const pinned = pinVolatileTimestampString(
-            (pb as Record<string, unknown>).text,
-            (cb as Record<string, unknown>).text
-          );
-          if (pinned !== null) {
-            (cb as Record<string, unknown>).text = pinned;
-            changed = true;
-          }
-        }
-      }
-    }
-    return changed;
+    pairs.push([["system"], ["system"]]);
+    const n = Math.min(
+      arrayLength(base, spanAt(base, baseRoot, ["system"])),
+      arrayLength(curr, spanAt(curr, currRoot, ["system"]))
+    );
+    for (let i = 0; i < n; i++) pairs.push([["system", i, "text"], ["system", i, "text"]]);
+    return pairs;
   }
-
   if (provider === "gemini") {
-    const prevKey = "systemInstruction" in baselineRoot ? "systemInstruction" : "system_instruction";
-    const currKey = "systemInstruction" in currRoot ? "systemInstruction" : "system_instruction";
-    const pSys = baselineRoot[prevKey];
-    const cSys = currRoot[currKey];
-    if (pSys && cSys && typeof pSys === "object" && typeof cSys === "object") {
-      const pParts = (pSys as Record<string, unknown>).parts;
-      const cParts = (cSys as Record<string, unknown>).parts;
-      if (Array.isArray(pParts) && Array.isArray(cParts)) {
-        const n = Math.min(pParts.length, cParts.length);
-        for (let i = 0; i < n; i++) {
-          const pp = pParts[i];
-          const cp = cParts[i];
-          if (pp && cp && typeof pp === "object" && typeof cp === "object") {
-            const pinned = pinVolatileTimestampString(
-              (pp as Record<string, unknown>).text,
-              (cp as Record<string, unknown>).text
-            );
-            if (pinned !== null) {
-              (cp as Record<string, unknown>).text = pinned;
-              changed = true;
-            }
-          }
-        }
-      }
-    }
-    return changed;
+    const baseKey = findMember(baseRoot, "systemInstruction") ? "systemInstruction" : "system_instruction";
+    const currKey = findMember(currRoot, "systemInstruction") ? "systemInstruction" : "system_instruction";
+    const n = Math.min(
+      arrayLength(base, spanAt(base, baseRoot, [baseKey, "parts"])),
+      arrayLength(curr, spanAt(curr, currRoot, [currKey, "parts"]))
+    );
+    for (let i = 0; i < n; i++) pairs.push([[baseKey, "parts", i, "text"], [currKey, "parts", i, "text"]]);
+    return pairs;
   }
-
   // OpenAI / local-openai: instructions + leading system/developer messages
-  const pinnedInstr = pinVolatileTimestampString(baselineRoot.instructions, currRoot.instructions);
-  if (pinnedInstr !== null) {
-    currRoot.instructions = pinnedInstr;
-    changed = true;
+  pairs.push([["instructions"], ["instructions"]]);
+  const n = Math.min(
+    arrayLength(base, spanAt(base, baseRoot, ["messages"])),
+    arrayLength(curr, spanAt(curr, currRoot, ["messages"]))
+  );
+  for (let i = 0; i < n; i++) {
+    const roleOf = (buf: Buffer, root: JsonObjectSpans): string | undefined => {
+      const span = spanAt(buf, root, ["messages", i, "role"]);
+      return span ? readString(buf, span) : undefined;
+    };
+    const pRole = roleOf(base, baseRoot);
+    const cRole = roleOf(curr, currRoot);
+    if ((pRole !== "system" && pRole !== "developer") || (cRole !== "system" && cRole !== "developer")) break;
+    pairs.push([["messages", i, "content"], ["messages", i, "content"]]);
   }
-  if (Array.isArray(baselineRoot.messages) && Array.isArray(currRoot.messages)) {
-    const n = Math.min(baselineRoot.messages.length, currRoot.messages.length);
-    for (let i = 0; i < n; i++) {
-      const pm = baselineRoot.messages[i];
-      const cm = currRoot.messages[i];
-      if (!pm || !cm || typeof pm !== "object" || typeof cm !== "object") break;
-      const pRec = pm as Record<string, unknown>;
-      const cRec = cm as Record<string, unknown>;
-      if ((pRec.role !== "system" && pRec.role !== "developer") || (cRec.role !== "system" && cRec.role !== "developer")) {
-        break;
-      }
-      const pinned = pinVolatileTimestampString(pRec.content, cRec.content);
-      if (pinned !== null) {
-        cRec.content = pinned;
-        changed = true;
-      }
+  return pairs;
+}
+
+function timestampEdits(provider: ProviderKind, curr: Buffer, currRoot: JsonObjectSpans, baselineBody: string): ByteEdit[] {
+  try {
+    JSON.parse(baselineBody);
+  } catch {
+    return [];
+  }
+  const base = Buffer.from(baselineBody, "utf8");
+  const baseStart = skipWs(base, 0);
+  if (!isObjectAt(base, { start: baseStart, end: base.length })) return [];
+  const baseRoot = readObject(base, baseStart);
+  if (hasDuplicateKeys(baseRoot)) return [];
+
+  const edits: ByteEdit[] = [];
+  for (const [basePath, currPath] of systemTextPaths(provider, base, baseRoot, curr, currRoot)) {
+    const bSpan = spanAt(base, baseRoot, basePath);
+    const cSpan = spanAt(curr, currRoot, currPath);
+    if (!bSpan || !cSpan) continue;
+    if (pinVolatileTimestampString(readString(base, bSpan), readString(curr, cSpan))) {
+      // Reuse the baseline's exact serialized string so the prefix is byte-identical
+      edits.push({ start: cSpan.start, end: cSpan.end, bytes: Buffer.from(base.subarray(bSpan.start, bSpan.end)) });
     }
   }
-  return changed;
+  return edits;
 }
 
 export function healRequestPayload(
@@ -230,97 +297,82 @@ export function healRequestPayload(
   rawBody: Buffer,
   options?: HealOptions
 ): { body: Buffer; changes: string[] } {
+  const unchanged = { body: rawBody, changes: [] as string[] };
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawBody.toString("utf8"));
   } catch {
-    return { body: rawBody, changes: [] };
+    return unchanged;
   }
-
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return { body: rawBody, changes: [] };
+    return unchanged;
   }
 
-  const root = parsed as Record<string, unknown>;
-  const changes: string[] = [];
-  const shouldSortTools = options?.sortTools !== false;
+  try {
+    const root = readObject(rawBody, skipWs(rawBody, 0));
+    // The upstream's choice between duplicate keys is not ours to second-guess
+    if (hasDuplicateKeys(root)) return unchanged;
 
-  if (shouldSortTools && Array.isArray(root.tools) && root.tools.length > 0) {
-    const toolsArr = root.tools;
-    if (provider === "gemini") {
-      const beforeTools = JSON.stringify(toolsArr);
-      let declCount = 0;
-      root.tools = toolsArr.map((entry) => {
-        if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
-        const src = entry as Record<string, unknown>;
-        const block: Record<string, unknown> = {};
-        for (const key of Object.keys(src)) {
-          defineSafeProp(block, key, src[key]);
-        }
-        for (const declKey of ["functionDeclarations", "function_declarations"] as const) {
-          if (Array.isArray(block[declKey])) {
-            const canonicalDecls = [...(block[declKey] as unknown[])]
-              .map(sortObjectKeysDeep)
-              .sort((a, b) => compareCodeUnit(getToolSortKey(a), getToolSortKey(b)));
-            declCount += canonicalDecls.length;
-            defineSafeProp(block, declKey, canonicalDecls);
+    const edits: ByteEdit[] = [];
+    const changes: string[] = [];
+
+    const toolsMember = findMember(root, "tools");
+    if (options?.sortTools !== false && toolsMember && isArrayAt(rawBody, toolsMember.value)) {
+      const toolsArr = readArray(rawBody, toolsMember.value.start);
+      if (toolsArr.elements.length > 0) {
+        if (provider === "gemini") {
+          let declCount = 0;
+          for (const entry of toolsArr.elements) {
+            if (!isObjectAt(rawBody, entry)) continue;
+            const block = readObject(rawBody, entry.start);
+            for (const declKey of ["functionDeclarations", "function_declarations"]) {
+              const decls = findMember(block, declKey);
+              if (!decls || !isArrayAt(rawBody, decls.value)) continue;
+              const declArr = readArray(rawBody, decls.value.start);
+              if (declArr.elements.length === 0) continue;
+              const bytes = reorderPlain(rawBody, declArr);
+              if (bytes) {
+                edits.push({ start: declArr.start, end: declArr.end, bytes });
+                declCount += declArr.elements.length;
+              }
+            }
+          }
+          if (declCount > 0) changes.push(`reordered ${declCount} Gemini function declarations by name`);
+        } else {
+          const bytes =
+            provider === "anthropic" ? reorderAnthropicTools(rawBody, toolsArr) : reorderPlain(rawBody, toolsArr);
+          if (bytes) {
+            edits.push({ start: toolsArr.start, end: toolsArr.end, bytes });
+            changes.push(`reordered ${toolsArr.elements.length} tool definitions by name`);
           }
         }
-        return sortObjectKeysDeep(block);
-      });
-      if (JSON.stringify(root.tools) !== beforeTools) {
-        changes.push(`canonicalized ${declCount || toolsArr.length} Gemini tool definitions`);
-      }
-    } else {
-      const beforeTools = JSON.stringify(toolsArr);
-      const canonicalTools =
-        provider === "anthropic"
-          ? canonicalizeAnthropicTools(toolsArr)
-          : toolsArr
-              .map(sortObjectKeysDeep)
-              .sort((a, b) => compareCodeUnit(getToolSortKey(a), getToolSortKey(b)));
-
-      root.tools = canonicalTools;
-      if (JSON.stringify(canonicalTools) !== beforeTools) {
-        changes.push(`canonicalized ${canonicalTools.length} tools and schema keys`);
       }
     }
-  }
 
-  if (
-    options?.cacheKey &&
-    provider === "openai" &&
-    typeof root.prompt_cache_key !== "string"
-  ) {
-    root.prompt_cache_key = options.cacheKey;
-    changes.push(`injected stable prompt_cache_key (${options.cacheKey})`);
-  }
-
-  if (options?.healTimestamps && options.baselineBody) {
-    try {
-      const baseParsed = JSON.parse(options.baselineBody);
-      if (baseParsed && typeof baseParsed === "object" && !Array.isArray(baseParsed)) {
-        if (pinSystemTimestamps(provider, baseParsed as Record<string, unknown>, root)) {
-          changes.push("pinned volatile system timestamp to baseline");
-        }
+    if (options?.healTimestamps && options.baselineBody) {
+      const tsEdits = timestampEdits(provider, rawBody, root, options.baselineBody);
+      if (tsEdits.length > 0) {
+        edits.push(...tsEdits);
+        changes.push("pinned volatile system timestamp to baseline");
       }
-    } catch {
-      // ignore unparseable baseline
     }
-  }
 
-  // Always emit compact canonical JSON under --heal when bytes differ (prevents Turn 1 compact vs Turn 2 pretty mismatch)
-  if (!shouldSortTools && changes.length === 0) {
-    return { body: rawBody, changes: [] };
-  }
-
-  const serialized = Buffer.from(JSON.stringify(root), "utf8");
-  if (!serialized.equals(rawBody)) {
-    if (changes.length === 0) {
-      changes.push("normalized JSON whitespace for deterministic prefix");
+    if (options?.cacheKey && provider === "openai" && !findMember(root, "prompt_cache_key")) {
+      const value = JSON.stringify(options.cacheKey);
+      const last = root.members[root.members.length - 1];
+      edits.push(
+        last
+          ? { start: last.value.end, end: last.value.end, bytes: Buffer.from(`,"prompt_cache_key":${value}`, "utf8") }
+          : { start: root.start + 1, end: root.start + 1, bytes: Buffer.from(`"prompt_cache_key":${value}`, "utf8") }
+      );
+      changes.push(`injected stable prompt_cache_key (${options.cacheKey})`);
     }
-    return { body: serialized, changes };
-  }
 
-  return { body: rawBody, changes: [] };
+    if (edits.length === 0) return unchanged;
+    const body = applyEdits(rawBody, edits);
+    JSON.parse(body.toString("utf8")); // defensive: never forward something we broke
+    return { body, changes };
+  } catch {
+    return unchanged;
+  }
 }

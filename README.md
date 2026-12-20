@@ -165,7 +165,7 @@ kvdiff compares the cache-relevant parts of each request in the order the provid
 
 | Break Kind | What Happened on the Wire | Fix |
 |---|---|---|
-| `TOOL_REORDER` | MCP servers reconnected or registered tools in non-deterministic order | Pass `--heal` to sort `tools[]` (and Gemini `functionDeclarations[]`) deterministically |
+| `TOOL_REORDER` | MCP servers reconnected or registered tools in non-deterministic order | Pass `--heal` to reorder `tools[]` (and Gemini `functionDeclarations[]`) by name, losslessly |
 | `TOOL_MUTATED` | A dynamic tool description or schema field changed mid-session | Pin static tool descriptions outside the cached prefix |
 | `VOLATILE_SYSTEM` | A timestamp, UUID, or mutable status string landed inside `$.system` / `$.systemInstruction` | Move dynamic metadata into the trailing user turn |
 | `HISTORY_MUTATED` | An earlier message was edited, dropped or compacted | Append new turns instead of rewriting old ones |
@@ -205,7 +205,7 @@ flowchart LR
 - **100% Local:** Binds to `127.0.0.1` by default. Stores traffic only in `~/.kvdiff/kvdiff.db`. Zero telemetry, zero cloud accounts.
 - **Strict Zero-Mutation Default:** Without `--heal`, `kvdiff` forwards your exact raw request bytes and every non-hop-by-hop header (`Authorization`, `x-api-key`, `x-goog-api-key`, `anthropic-beta`, `openai-beta`) unmodified.
 - **Zero-Buffering SSE:** Streaming responses flush downstream chunk-by-chunk as they arrive from upstream.
-- **Safe `--heal` Invariant:** `--heal` sorts tools and tool-definition keys, normalizes JSON formatting, and keeps the trailing Anthropic cache breakpoint on the final tool after sorting. It **never** reorders `messages[]`, `contents[]`, `parts[]`, `content[]`, `input[]`, or JSON Schema `enum[]`.
+- **Lossless `--heal` Invariant:** `--heal` reorders whole tool definitions (`tools[]`, Gemini `functionDeclarations[]`) by name by moving their original bytes. It never re-serializes the request: schema key order, numbers such as `1.0`, `1e2` or integers beyond 2^53, string escapes and whitespace are forwarded exactly as sent, and requests with nothing to reorder are forwarded byte-for-byte. Each Anthropic `cache_control` breakpoint stays on the last tool position of its segment. It **never** reorders `messages[]`, `contents[]`, `parts[]`, `content[]`, `input[]`, or JSON Schema `enum[]`.
 
 ---
 
