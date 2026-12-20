@@ -39,6 +39,11 @@ export interface TokenUsage {
   outputTokens: number;
   totalPromptTokens: number;
   /**
+   * Set on historical rows whose totalPromptTokens the migration rebuilt from the four counters
+   * (the provider did not report it): kept so a later re-evaluation never prices it (M15).
+   */
+  totalPromptSynthesized?: true;
+  /**
    * Billed prompt size when it exceeds the reported totalPromptTokens (contradictory write buckets),
    * stored with the usage so every hit rate uses the size the price used. See effectivePromptTokens().
    */

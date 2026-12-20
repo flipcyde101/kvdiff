@@ -728,7 +728,10 @@ export class KvStore {
     const usage = parsedUsage && writeInferred ? { ...parsedUsage, cacheWriteImplied: true } : parsedUsage;
     // A total rebuilt from four counters, with no record of which ones the provider reported, is not
     // a measured prompt: it backs the hit rate, but not a price (M15).
-    const totalSynthesized = usage !== null && !hasCount(r.usage_json, "totalPromptTokens");
+    // A total an earlier pass rebuilt carries totalPromptSynthesized, so a later re-evaluation still
+    // knows it was not reported (M15).
+    const totalSynthesized =
+      usage !== null && (!hasCount(r.usage_json, "totalPromptTokens") || parseObject(r.usage_json)?.totalPromptSynthesized === true);
     const priceable = usage !== null && (!totalSynthesized || usage.reported !== undefined);
     const diagnosis = (parseObject(r.diagnosis_json) ?? {}) as Partial<CacheDiagnosis>;
     const complete = generationStatusOf(r) === "complete";
@@ -768,7 +771,7 @@ export class KvStore {
         diagnosis.summary.startsWith(LEGACY_COMPACTION_SUMMARY));
     const kind = downgrade ? "HISTORY_MUTATED" : (diagnosis.kind ?? "UNKNOWN");
     // Only a measurement backs a loss figure, a zero included (N02): an unmeasured turn's $0 is unknown.
-    const measuredUsage = usage !== null && complete && cacheMeasured(usage) && kind !== "USAGE_UNAVAILABLE";
+    const measuredUsage = measurementEligible(usage, complete, kind);
     // The earlier compaction rule counted every uncached token as re-cache; as an ordinary miss only
     // the baseline's prompt could have been lost, so the loss is rebuilt from it, or unknown (D02).
     const baseline = downgrade ? this.legacyBaselinePrompt(r, diagnosis.prevTurnIndex) : null;
@@ -807,7 +810,7 @@ export class KvStore {
       const { effectivePromptTokens: _stale, ...storedUsage } = parseObject(r.usage_json) ?? {};
       const patched = JSON.stringify({
         ...storedUsage,
-        ...(totalSynthesized ? { totalPromptTokens: usage.totalPromptTokens } : {}),
+        ...(totalSynthesized ? { totalPromptTokens: usage.totalPromptTokens, totalPromptSynthesized: true } : {}),
         ...(effective !== undefined ? { effectivePromptTokens: effective } : {}),
         ...(writeInferred ? { cacheWriteImplied: true } : {}),
       });
@@ -815,15 +818,12 @@ export class KvStore {
     }
     // The hit rate is the share of the effective (billed) prompt read from cache, recomputed for every
     // measured row, so a reconciled prompt or a rate an earlier build stored never survives (N05).
+    // Measured means what the loss above means (S04): a row that is not a measurement has no rate.
     const billedPrompt = usage ? effectivePromptTokens({ ...usage, effectivePromptTokens: undefined }) : 0;
     const hitRate =
-      usage && cacheMeasured(usage) && billedPrompt > 0 ? Math.min(1, Math.max(0, usage.cacheReadTokens / billedPrompt)) : null;
-    const sets: string[] = ["'$.wastedUsd', ?"];
-    const params: Array<string | number | null> = [wastedUsd];
-    if (hitRate !== null) {
-      sets.push("'$.cacheHitRate', ?");
-      params.push(hitRate);
-    }
+      measuredUsage && billedPrompt > 0 ? Math.min(1, Math.max(0, usage!.cacheReadTokens / billedPrompt)) : null;
+    const sets: string[] = ["'$.wastedUsd', ?", "'$.cacheHitRate', ?"];
+    const params: Array<string | number | null> = [wastedUsd, hitRate];
     if (explicitZero) sets.push("'$.wastedTokens', 0");
     let diagnosisExpr = "diagnosis_json";
     if (downgrade) {
@@ -861,7 +861,7 @@ export class KvStore {
         UPDATE turns SET cost_status = ?, cost_usd = ?, cache_read_cost_usd = ?, cache_write_cost_usd = ?,
           uncached_input_cost_usd = ?, wasted_usd = ?, cost_uncertain = ?, cost_version = ${COST_VERSION},
           break_kind = CASE WHEN ? = 1 THEN 'HISTORY_MUTATED' ELSE break_kind END,
-          cache_hit_rate = COALESCE(?, cache_hit_rate),
+          cache_hit_rate = COALESCE(?, 0),
           usage_json = COALESCE(?, usage_json),
           diagnosis_json = json_set(${diagnosisExpr}, ${sets.join(", ")})
         WHERE id = ? AND cost_version IS NULL
@@ -885,7 +885,8 @@ export class KvStore {
   /**
    * The billed prompt of the baseline an older diagnosis recorded (prevTurnIndex), when that turn is
    * an eligible comparison: an earlier turn (lower turn index, another row) of the same session and
-   * provider, a successful, complete generation with measured usage. Null otherwise, also for a
+   * provider, a successful, complete generation with measured usage, whose request did not start
+   * after this one's when both starts are known (equal starts allowed). Null otherwise, also for a
    * reference to the row itself or to another provider's turn (F04).
    */
   private legacyBaselinePrompt(current: RepriceRow, prevTurnIndex: unknown): { promptTokens: number } | null {
@@ -897,9 +898,12 @@ export class KvStore {
         WHERE session_id = ? AND turn_index = ? AND id != ? AND provider = ?
           AND status_code >= 200 AND status_code < 300
           AND (generation_status IS NULL OR generation_status = 'complete') AND break_kind != 'USAGE_UNAVAILABLE'
+          AND NOT (request_started_ms IS NOT NULL AND ? IS NOT NULL AND request_started_ms > ?)
         ORDER BY id LIMIT 1
       `)
-      .get(current.session_id, prevTurnIndex, current.id, current.provider) as { usage_json: string } | undefined;
+      .get(
+        current.session_id, prevTurnIndex, current.id, current.provider, current.request_started_ms ?? null, current.request_started_ms ?? null
+      ) as { usage_json: string } | undefined;
     const u = row ? parseLegacyUsage(row.usage_json) : null;
     if (!u || !cacheMeasured(u)) return null;
     const promptTokens = effectivePromptTokens({ ...u, effectivePromptTokens: undefined });
