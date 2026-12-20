@@ -165,4 +165,67 @@ describe("H8: healing only touches supported generation requests", () => {
     expect(res.changes).toEqual([]);
     expect(res.body.equals(noShape)).toBe(true);
   });
+  it("operation-specific shapes: a recognized route with the wrong request shape is forwarded byte-for-byte", async () => {
+    const { upstream, proxy } = await setup({ heal: true, healCacheKey: true });
+    const tools = '"tools":[{"type":"function","function":{"name":"z"}},{"type":"function","function":{"name":"a"}}]';
+    const cases: Array<[string, string]> = [
+      // custom gateway payload at a chat route: `input` is not a chat request
+      ["/v1/chat/completions", '{"input":"custom gateway operation"}'],
+      // chat messages sent to the Responses route
+      ["/v1/responses", '{"model":"gpt-5","messages":[{"role":"user","content":"hi"}]}'],
+      // incorrectly typed fields
+      ["/v1/chat/completions", `{"model":"gpt-5","messages":"hi",${tools}}`],
+      ["/v1/responses", `{"model":"gpt-5","input":{"text":"hi"},${tools}}`],
+      // legacy completions take no tools and no prompt_cache_key
+      ["/v1/completions", `{"model":"gpt-3.5-turbo-instruct","prompt":"hi",${tools}}`],
+    ];
+    for (const [path, body] of cases) await post(proxy.url, path, Buffer.from(body, "utf8"));
+    expect(upstream.seen).toHaveLength(cases.length);
+    for (const [i, [, body]] of cases.entries()) {
+      expect(upstream.seen[i].body.toString("utf8"), cases[i][0]).toBe(body);
+    }
+  });
+
+  it("anthropic and gemini routes require their own request shapes before tool sorting", async () => {
+    const upstream = await startCapturingUpstream();
+    cleanups.push(() => closeServer(upstream.server));
+    const store = new KvStore(":memory:");
+    cleanups.push(async () => store.close());
+    const proxy = await createProxyServer({
+      store,
+      port: 0,
+      heal: true,
+      defaultSessionId: "s-h8b",
+      upstreamAnthropic: upstream.url,
+      upstreamGemini: upstream.url,
+    });
+    cleanups.push(() => proxy.close());
+    const anthropicNoMessages = '{"model":"claude-sonnet-4-5","tools":[{"name":"z"},{"name":"a"}],"prompt":"hi"}';
+    const geminiNoContents = '{"tools":[{"functionDeclarations":[{"name":"z"},{"name":"a"}]}],"input":"x"}';
+    await post(proxy.url, "/v1/messages", Buffer.from(anthropicNoMessages), { "anthropic-version": "2023-06-01" });
+    await post(proxy.url, "/v1beta/models/gemini-2.5-pro:generateContent", Buffer.from(geminiNoContents));
+    expect(upstream.seen.map((s) => s.body.toString("utf8"))).toEqual([anthropicNoMessages, geminiNoContents]);
+  });
+
+  it.each([
+    ["--heal-cache-key", { heal: false, healCacheKey: true }],
+    ["--heal-timestamps", { heal: false, healTimestamps: true }],
+  ] as const)("%s alone never reorders unsorted tools", async (_name, opts) => {
+    const { upstream, proxy } = await setup(opts);
+    const body = '{"model":"gpt-5","tools":[{"type":"function","function":{"name":"z"}},{"type":"function","function":{"name":"a"}}],"messages":[{"role":"user","content":"hi"}]}';
+    await post(proxy.url, "/v1/chat/completions", Buffer.from(body));
+    const sent = upstream.seen[0].body.toString("utf8");
+    expect(sent.indexOf('"name":"z"')).toBeLessThan(sent.indexOf('"name":"a"'));
+  });
+
+  it("healRequestPayload honours the operation it is given", () => {
+    const chatShaped = Buffer.from('{"model":"gpt-5","tools":[{"name":"z"},{"name":"a"}],"messages":[]}', "utf8");
+    expect(healRequestPayload("openai", chatShaped, { operation: "openai.completions", cacheKey: "k" }).changes).toEqual([]);
+    // a chat-shaped body is not a Responses request: nothing is transformed
+    expect(healRequestPayload("openai", chatShaped, { operation: "openai.responses", cacheKey: "k" }).changes).toEqual([]);
+    expect(healRequestPayload("openai", chatShaped, { operation: "openai.chat", cacheKey: "k" }).changes).toEqual([
+      "reordered 2 tool definitions by name",
+      "injected stable prompt_cache_key (k)",
+    ]);
+  });
 });

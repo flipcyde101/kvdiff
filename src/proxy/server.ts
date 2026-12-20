@@ -23,7 +23,7 @@ import type { StreamOutcome } from "../providers/anthropic.js";
 import { extractGeminiModel } from "../providers/gemini.js";
 import { cacheTtlMs, cacheTtlPolicy, diagnoseCacheBreak } from "../diff/diagnose.js";
 import { extractConversationFingerprint } from "../diff/thread.js";
-import { acceptsPromptCacheKey, healRequestPayload } from "../heal/canonicalize.js";
+import { acceptsPromptCacheKey, healOperationForRoute, healRequestPayload } from "../heal/canonicalize.js";
 import { estimateCost } from "../pricing.js";
 import { createUsageAccumulator, StreamingUsageSseParser } from "./sse.js";
 import { extractResponseId } from "../providers/response-id.js";
@@ -129,10 +129,15 @@ function normalizeRoutePrefix(prefix: string | undefined): string {
  * path that clients put in front of the routes (e.g. `/gw` for `/gw/v1/chat/completions`).
  */
 export function isGenerationEndpoint(provider: ProviderKind, pathname: string, routePrefix?: string): boolean {
+  return GENERATION_ROUTES[provider].test(generationPath(pathname, routePrefix));
+}
+
+/** The request path with trailing slashes and the configured route prefix removed. */
+function generationPath(pathname: string, routePrefix?: string): string {
   let clean = pathname.replace(/\/+$/, "") || "/";
   const prefix = normalizeRoutePrefix(routePrefix);
   if (prefix && clean.startsWith(`${prefix}/`)) clean = clean.slice(prefix.length);
-  return GENERATION_ROUTES[provider].test(clean);
+  return clean;
 }
 
 function normalizeIncomingUrl(rawUrl: string): { pathname: string; search: string; normalized: string } {
@@ -1073,12 +1078,18 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
           }
         }
         const cacheKey = opts.healCacheKey && acceptsPromptCacheKey(provider, pathname) ? `kvdiff-${sessionId}` : undefined;
-        const healRes = healRequestPayload(provider, inspectReqBuf, {
-          sortTools: opts.heal,
-          cacheKey,
-          healTimestamps: Boolean(opts.healTimestamps),
-          baselineBody,
-        });
+        const operation = healOperationForRoute(provider, generationPath(pathname, opts.routePrefix));
+        const healRes =
+          operation === null
+            ? { body: inspectReqBuf, changes: [] as string[] }
+            : healRequestPayload(provider, inspectReqBuf, {
+                operation,
+                // Explicit: the helper's own default sorts tools, which only --heal may enable.
+                sortTools: Boolean(opts.heal),
+                cacheKey,
+                healTimestamps: Boolean(opts.healTimestamps),
+                baselineBody,
+              });
         if (healRes.changes.length > 0) {
           forwardReqBuf = healRes.body;
           recordedReqBuf = healRes.body;

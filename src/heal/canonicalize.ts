@@ -207,13 +207,74 @@ export function acceptsPromptCacheKey(provider: ProviderKind, pathname: string):
   return /(?:^|\/)(?:chat\/completions|responses)$/i.test(clean);
 }
 
+/**
+ * The generation operation a request was recognized as, from its provider route. Each operation
+ * has one request shape kvdiff knows how to heal; a body that does not have it is never changed.
+ * - `anthropic.messages` (`/v1/messages`): `messages` array
+ * - `openai.chat` (`chat/completions`): `messages` array
+ * - `openai.responses` (`responses`): `input` string or array
+ * - `openai.completions` (legacy `completions`) and `llamacpp.completion` (`/completion`): no
+ *   supported healing (no tool list, no prompt_cache_key); always forwarded unchanged
+ * - `gemini.generateContent` (`:generateContent` / `:streamGenerateContent`): `contents` array
+ */
+export type HealOperation =
+  | "anthropic.messages"
+  | "openai.chat"
+  | "openai.responses"
+  | "openai.completions"
+  | "llamacpp.completion"
+  | "gemini.generateContent";
+
+/** Operation for a provider generation route (already matched as a generation endpoint), or null. */
+export function healOperationForRoute(provider: ProviderKind, generationPath: string): HealOperation | null {
+  const clean = generationPath.replace(/\/+$/, "");
+  if (provider === "anthropic") return /^\/v1\/messages$/.test(clean) ? "anthropic.messages" : null;
+  if (provider === "gemini") return /:(?:generateContent|streamGenerateContent)$/.test(clean) ? "gemini.generateContent" : null;
+  if (/(?:^|\/)chat\/completions$/.test(clean)) return "openai.chat";
+  if (/(?:^|\/)responses$/.test(clean)) return "openai.responses";
+  if (/(?:^|\/)completions$/.test(clean)) return "openai.completions";
+  if (provider === "local-openai" && /^\/completion$/.test(clean)) return "llamacpp.completion";
+  return null;
+}
+
+/** Library default when a caller names no operation: the provider's main generation call. */
+function defaultOperation(provider: ProviderKind, root: JsonObjectSpans): HealOperation {
+  if (provider === "anthropic") return "anthropic.messages";
+  if (provider === "gemini") return "gemini.generateContent";
+  return findMember(root, "messages") ? "openai.chat" : "openai.responses";
+}
+
+/** True when the body has the request shape of `operation` (see HealOperation). */
+function hasOperationShape(buf: Buffer, root: JsonObjectSpans, operation: HealOperation): boolean {
+  const member = (key: string) => findMember(root, key)?.value;
+  const isArr = (span: JsonSpan | undefined) => span !== undefined && isArrayAt(buf, span);
+  switch (operation) {
+    case "anthropic.messages":
+    case "openai.chat":
+      return isArr(member("messages"));
+    case "openai.responses": {
+      const input = member("input");
+      return input !== undefined && (isArrayAt(buf, input) || buf[input.start] === 0x22);
+    }
+    case "gemini.generateContent":
+      return isArr(member("contents"));
+    default:
+      return false;
+  }
+}
+
 export interface HealOptions {
+  /**
+   * The recognized generation operation (see `healOperationForRoute`). The body must have that
+   * operation's shape before any transformation runs. Omitted: the provider's main generation call.
+   */
+  operation?: HealOperation;
   /** Reorder tool definitions by name, moving their original bytes (default: true). */
   sortTools?: boolean;
   /**
    * Auto-inject a stable prompt_cache_key on OpenAI requests when absent. Callers must pass it
-   * only for endpoints where `acceptsPromptCacheKey` is true; the body must also look like a
-   * chat (`messages`) or Responses (`input`) request.
+   * only for endpoints where `acceptsPromptCacheKey` is true; it applies only to the `openai.chat`
+   * and `openai.responses` operations, with their request shapes.
    */
   cacheKey?: string;
   /**
@@ -360,13 +421,17 @@ export function healRequestPayload(
     // The upstream's choice between duplicate keys is not ours to second-guess
     if (hasDuplicateKeys(root)) return unchanged;
 
+    const operation = options?.operation ?? defaultOperation(provider, root);
+    if (!hasOperationShape(rawBody, root, operation)) return unchanged;
+
     const edits: ByteEdit[] = [];
     const changes: string[] = [];
 
     const toolsMember = findMember(root, "tools");
     if (options?.sortTools !== false && toolsMember && isArrayAt(rawBody, toolsMember.value)) {
       const toolsArr = readArray(rawBody, toolsMember.value.start);
-      if (toolsArr.elements.length > 0) {
+      // Every tool must be an object (a definition); anything else is not a shape kvdiff sorts.
+      if (toolsArr.elements.length > 0 && toolsArr.elements.every((el) => isObjectAt(rawBody, el))) {
         if (provider === "gemini") {
           let declCount = 0;
           for (const entry of toolsArr.elements) {
@@ -404,8 +469,8 @@ export function healRequestPayload(
       }
     }
 
-    const generationShape = Boolean(findMember(root, "messages") || findMember(root, "input"));
-    if (options?.cacheKey && provider === "openai" && generationShape && !findMember(root, "prompt_cache_key")) {
+    const keyedOperation = operation === "openai.chat" || operation === "openai.responses";
+    if (options?.cacheKey && provider === "openai" && keyedOperation && !findMember(root, "prompt_cache_key")) {
       const value = JSON.stringify(options.cacheKey);
       const last = root.members[root.members.length - 1];
       edits.push(
