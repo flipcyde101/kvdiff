@@ -15,7 +15,7 @@ import { extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { hostname as osHostname, networkInterfaces } from "node:os";
 import { lookup as dnsLookup } from "node:dns/promises";
-import { isIP } from "node:net";
+import { isIP, type LookupFunction } from "node:net";
 import type { KvStore } from "../store.js";
 import type { GenerationStatus, LocationUnavailableReason, ProviderKind, TokenUsage, TurnRecord } from "../types.js";
 import { detectProvider } from "../providers/detect.js";
@@ -297,6 +297,8 @@ export interface SelfTargetProbe {
 }
 
 const SELF_TARGET_LOOKUP_TIMEOUT_MS = 2_000;
+/** A15: how long a self-target refusal of a first-use check is kept before the name is checked again. */
+export const SELF_TARGET_RECHECK_MS = 30_000;
 
 async function defaultLookup(hostname: string): Promise<string[] | null> {
   let timer: NodeJS.Timeout | undefined;
@@ -859,12 +861,17 @@ function forwardUnchanged(
   req: http.IncomingMessage,
   res: http.ServerResponse,
   upstreamUrl: URL,
-  uiAccessToken: string
+  uiAccessToken: string,
+  connectLookup: LookupFunction | undefined
 ): void {
   const transport = upstreamUrl.protocol === "https:" ? https : http;
   const upstreamReq = transport.request(
     upstreamUrl,
-    { method: req.method, headers: buildForwardHeaders(req.headers, upstreamUrl, false, uiAccessToken) },
+    {
+      method: req.method,
+      headers: buildForwardHeaders(req.headers, upstreamUrl, false, uiAccessToken),
+      ...(connectLookup ? { lookup: connectLookup } : {}),
+    },
     (upstreamRes) => {
       res.writeHead(upstreamRes.statusCode ?? 502, buildResponseHeaders(upstreamRes.headers));
       upstreamRes.pipe(res);
@@ -884,15 +891,33 @@ function forwardUnchanged(
   req.on("error", () => upstreamReq.destroy());
   upstreamReq.on("error", (err) => {
     if (!res.headersSent) {
-      res.writeHead(502, { "content-type": "application/json" });
+      const refused = upstreamErrorBody(err);
+      res.writeHead(refused.status, { "content-type": "application/json" });
       if (!res.writableEnded) {
-        res.end(JSON.stringify({ error: "kvdiff_upstream_error", message: err.message }));
+        res.end(JSON.stringify(refused.body));
       }
     } else if (!res.destroyed) {
       res.destroy(err);
     }
   });
   req.pipe(upstreamReq);
+}
+
+/** Code on a connection refused by the guarded lookup because the name now reaches this listener. */
+const SELF_TARGET_CONNECT_CODE = "KVDIFF_SELF_TARGET";
+
+/** Response for an upstream request error: 508 for a refused self-target connect, else 502. */
+function upstreamErrorBody(err: Error): { status: number; body: { error: string; message: string } } {
+  if ((err as NodeJS.ErrnoException).code === SELF_TARGET_CONNECT_CODE) {
+    return { status: 508, body: { error: "kvdiff_self_target", message: err.message } };
+  }
+  return { status: 502, body: { error: "kvdiff_upstream_error", message: err.message } };
+}
+
+/** Provider label of the upstream a request goes to (matches the --upstream-<label> flags). */
+function upstreamLabelFor(provider: ProviderKind, opts: ProxyServerOptions): string {
+  if (provider === "local-openai" && opts.upstreamLocal) return "local";
+  return provider === "anthropic" || provider === "gemini" ? provider : "openai";
 }
 
 /**
@@ -947,18 +972,37 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
    */
   const unverifiedUpstreams = new Map<
     string,
-    { label: string; url: string; check: Promise<{ status: number; code: string; message: string } | null> | null }
+    {
+      label: string;
+      url: string;
+      check: Promise<{ status: number; code: string; message: string } | null> | null;
+      /** A15: when a self-target refusal was decided; it is kept for SELF_TARGET_RECHECK_MS. */
+      refusedAt?: number;
+    }
   >();
   const verifyUpstreamBeforeUse = async (
     upstreamBase: string
   ): Promise<{ status: number; code: string; message: string } | null> => {
     const entry = unverifiedUpstreams.get(upstreamBase);
     if (!entry) return null;
+    // A15: a refusal is retained for a bounded interval, then the name is checked again, so a
+    // DNS fix (or a moved listener) is picked up without restarting kvdiff.
+    if (entry.refusedAt !== undefined && Date.now() - entry.refusedAt >= SELF_TARGET_RECHECK_MS) {
+      entry.check = null;
+      entry.refusedAt = undefined;
+    }
     entry.check ??= (async () => {
       const unresolved: Array<{ label: string; url: string }> = [];
       const loop = await findSelfTargetUpstream([entry], listenerHosts, listenerPort, opts.selfTargetProbe ?? {}, unresolved);
       if (loop) {
-        return { status: 508, code: "kvdiff_self_target", message: selfTargetError(loop, listenerHosts[0], listenerPort).message };
+        entry.refusedAt = Date.now();
+        return {
+          status: 508,
+          code: "kvdiff_self_target",
+          message:
+            `${selfTargetError(loop, listenerHosts[0], listenerPort).message} ` +
+            `kvdiff checks the name again ${SELF_TARGET_RECHECK_MS / 1000} s after this refusal.`,
+        };
       }
       if (unresolved.length > 0) {
         entry.check = null; // retry on the next request
@@ -975,6 +1019,53 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
       return null;
     })();
     return entry.check;
+  };
+  /**
+   * M1: the address the request connects to is checked, not only the one the startup or
+   * first-use check saw. For an upstream host name on the listener port, the transport resolves it
+   * through this lookup at connect time; if any resolved address reaches this listener the
+   * connection is refused (508 kvdiff_self_target), so a DNS answer that changes after the check
+   * cannot loop requests back here. Other upstreams use the default resolver unchanged.
+   */
+  const connectLookupFor = (upstreamUrl: URL, label: string): LookupFunction | undefined => {
+    const targetPort = upstreamUrl.port ? Number(upstreamUrl.port) : upstreamUrl.protocol === "https:" ? 443 : 80;
+    const hostname = normalizeHostLiteral(upstreamUrl.hostname);
+    if (listenerPort <= 0 || targetPort !== listenerPort || !hostname || isIP(hostname) !== 0 || hostname === "localhost") {
+      return undefined;
+    }
+    const probe = opts.selfTargetProbe ?? {};
+    const resolveNames = probe.lookup ?? defaultLookup;
+    const lookupFn = (name: string, options: { family?: number | string; all?: boolean }, callback: (...args: unknown[]) => void) => {
+      void (async () => {
+        const addresses = (await resolveNames(name)) ?? [];
+        for (const address of addresses) {
+          const literal = isIP(address) === 6 ? `[${address}]` : address;
+          const loop = await findSelfTargetUpstream([{ label, url: `http://${literal}:${listenerPort}` }], listenerHosts, listenerPort, probe);
+          if (loop) {
+            const err = new Error(
+              `${selfTargetError({ label, url: upstreamUrl.href }, listenerHosts[0], listenerPort).message} ` +
+                `(the name resolved to this listener when kvdiff connected).`
+            ) as NodeJS.ErrnoException;
+            err.code = SELF_TARGET_CONNECT_CODE;
+            callback(err);
+            return;
+          }
+        }
+        const want = options.family === 4 || options.family === "IPv4" ? 4 : options.family === 6 || options.family === "IPv6" ? 6 : 0;
+        const usable = addresses
+          .map((address) => ({ address, family: isIP(address) }))
+          .filter((a) => a.family !== 0 && (want === 0 || a.family === want));
+        if (usable.length === 0) {
+          const err = new Error(`getaddrinfo ENOTFOUND ${name}`) as NodeJS.ErrnoException;
+          err.code = "ENOTFOUND";
+          callback(err);
+          return;
+        }
+        if (options.all) callback(null, usable);
+        else callback(null, usable[0].address, usable[0].family);
+      })().catch((err: unknown) => callback(err instanceof Error ? err : new Error(String(err))));
+    };
+    return lookupFn as unknown as LookupFunction;
   };
   const maxRequestBytes = opts.maxRequestBytes ?? DEFAULT_MAX_REQUEST_BYTES;
   const resolvedUiDir = resolve(opts.uiDir ?? resolveDefaultUiDir());
@@ -1314,8 +1405,9 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
         provider === "openai" && Boolean(opts.upstreamOpenAiIsClientBase)
       );
 
+      const connectLookup = connectLookupFor(upstreamUrl, upstreamLabelFor(provider, opts));
       if (!isGeneration) {
-        forwardUnchanged(req, res, upstreamUrl, accessToken);
+        forwardUnchanged(req, res, upstreamUrl, accessToken, connectLookup);
         return;
       }
 
@@ -1399,6 +1491,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
         {
           method: req.method,
           headers: forwardHeaders,
+          ...(connectLookup ? { lookup: connectLookup } : {}),
         },
         (upstreamRes) => {
           gotResponse = true;
@@ -1682,9 +1775,10 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
       upstreamReq.on("error", (err) => {
         if (!gotResponse) settleRecording();
         if (!res.headersSent) {
-          res.writeHead(502, { "content-type": "application/json" });
+          const refused = upstreamErrorBody(err);
+          res.writeHead(refused.status, { "content-type": "application/json" });
           if (!res.writableEnded) {
-            res.end(JSON.stringify({ error: "kvdiff_upstream_error", message: err.message }));
+            res.end(JSON.stringify(refused.body));
           }
         } else if (!res.destroyed) {
           res.destroy(err);

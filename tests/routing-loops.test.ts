@@ -124,13 +124,15 @@ describe("M1: an upstream whose name did not resolve at startup is verified befo
     expect(lookup).toHaveBeenCalledTimes(3);
   });
 
-  it("forwards once the name resolves to another machine, without further lookups", async () => {
-    const { send, lookup } = await start([null, ["93.184.216.34"]]);
-    // gw.internal is not a real host, so the forward itself fails: but as an upstream error, not a refusal
+  it("forwards once the name resolves to another machine, without repeating the first-use check", async () => {
+    // Startup: unresolved; first use: another machine; at connect (M1 guarded lookup): no answer,
+    // so the forward fails as an upstream error, not a refusal, and nothing leaves this machine.
+    const { send, lookup } = await start([null, ["93.184.216.34"], null]);
     const res = await send();
     expect(res.body.error).toBe("kvdiff_upstream_error");
     await send();
-    expect(lookup).toHaveBeenCalledTimes(2);
+    // 1 startup + 1 first-use check + 1 connect-time resolution per request.
+    expect(lookup).toHaveBeenCalledTimes(4);
   });
 });
 
