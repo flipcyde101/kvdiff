@@ -10,6 +10,13 @@ import {
 } from "./api.js";
 import { DiffInspector } from "./DiffInspector.js";
 import {
+  createTurnsLoader,
+  EMPTY_TURNS_VIEW,
+  turnsFor,
+  type SessionTurnsView,
+  type TurnsLoader,
+} from "./sessionTurns.js";
+import {
   KIND_LABEL,
   costLabel,
   formatSeconds,
@@ -46,7 +53,12 @@ export function App() {
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const activeSessionIdRef = useRef<string | null>(null);
-  const [turns, setTurns] = useState<TurnSummary[]>([]);
+  // Turns are always tagged with the session they were loaded for (see sessionTurns.ts).
+  const [turnsView, setTurnsView] = useState<SessionTurnsView>(EMPTY_TURNS_VIEW);
+  const loaderRef = useRef<TurnsLoader | null>(null);
+  if (!loaderRef.current) loaderRef.current = createTurnsLoader(fetchSessionTurns, setTurnsView);
+  const loader = loaderRef.current;
+  const sessionsRequest = useRef<AbortController | null>(null);
   const [selectedTurnId, setSelectedTurnId] = useState<number | null>(null);
   const [breaksOnly, setBreaksOnly] = useState(false);
   const [modelFilter, setModelFilter] = useState<string>("all");
@@ -61,9 +73,13 @@ export function App() {
   const streamWasDown = useRef(false);
 
   const loadAll = async (preserveSelection = true) => {
+    sessionsRequest.current?.abort();
+    const ctrl = new AbortController();
+    sessionsRequest.current = ctrl;
     setRefreshing(true);
     try {
-      const list = await fetchSessions();
+      const list = await fetchSessions(ctrl.signal);
+      if (sessionsRequest.current !== ctrl) return;
       setErrorMsg(null);
       setSessions(list);
       const currentActive = activeSessionIdRef.current;
@@ -74,19 +90,26 @@ export function App() {
 
       activeSessionIdRef.current = targetId;
       setActiveSessionId(targetId);
-      if (!targetId) {
-        setTurns([]);
-      } else {
-        const tList = await fetchSessionTurns(targetId);
-        setTurns(tList);
-        setSelectedTurnId((prev) => {
-          if (preserveSelection && prev && tList.some((t) => t.id === prev)) return prev;
-          return pickWorstBreak(tList)?.id ?? tList[tList.length - 1]?.id ?? null;
-        });
+      const view = await loader.load(targetId);
+      // Null: a newer selection or refresh replaced this load; its answer is dropped.
+      if (!view) return;
+      if (view.status === "unauthorized") {
+        setAuthNeeded(true);
+        return;
       }
+      if (view.status === "error") {
+        setErrorMsg(`Can't reach the kvdiff proxy (${view.error}). Showing the last data received.`);
+        return;
+      }
+      const tList = view.turns;
+      setSelectedTurnId((prev) => {
+        if (preserveSelection && prev && tList.some((t) => t.id === prev)) return prev;
+        return pickWorstBreak(tList)?.id ?? tList[tList.length - 1]?.id ?? null;
+      });
       setLastUpdate(Date.now());
       setAuthNeeded(false);
     } catch (err) {
+      if (ctrl.signal.aborted) return;
       if (err instanceof UnauthorizedError) {
         setAuthNeeded(true);
         return;
@@ -94,8 +117,11 @@ export function App() {
       // Keep the last good data on screen and say what failed.
       setErrorMsg(`Can't reach the kvdiff proxy (${(err as Error).message}). Showing the last data received.`);
     } finally {
-      setLoaded(true);
-      setRefreshing(false);
+      if (sessionsRequest.current === ctrl) {
+        sessionsRequest.current = null;
+        setLoaded(true);
+        setRefreshing(false);
+      }
     }
   };
 
@@ -127,12 +153,12 @@ export function App() {
         if (!currentActive) {
           activeSessionIdRef.current = incomingSession.id;
           setActiveSessionId(incomingSession.id);
-          setTurns([incomingTurn]);
+          loader.replace(incomingSession.id, [incomingTurn]);
           setSelectedTurnId(incomingTurn.id);
           return;
         }
         if (currentActive === incomingTurn.sessionId) {
-          setTurns((prev) => (prev.some((t) => t.id === incomingTurn.id) ? prev : [...prev, incomingTurn]));
+          loader.appendTurn(incomingTurn);
           setSelectedTurnId((prev) => prev ?? incomingTurn.id);
         }
       },
@@ -149,6 +175,8 @@ export function App() {
     return () => {
       clearInterval(timer);
       unsubscribe();
+      loader.cancel();
+      sessionsRequest.current?.abort();
     };
   }, []);
 
@@ -157,18 +185,20 @@ export function App() {
     setActiveSessionId(id);
     setModelFilter("all");
     setBreaksOnly(false);
-    try {
-      const tList = await fetchSessionTurns(id);
-      setErrorMsg(null);
-      setTurns(tList);
-      setSelectedTurnId(pickWorstBreak(tList)?.id ?? tList[tList.length - 1]?.id ?? null);
-    } catch (err) {
-      if (err instanceof UnauthorizedError) {
-        setAuthNeeded(true);
-        return;
-      }
-      setErrorMsg(`Couldn't load that session (${(err as Error).message}).`);
+    setSelectedTurnId(null);
+    // Cancels any earlier load; the list shows nothing from the previous session meanwhile.
+    const view = await loader.load(id);
+    if (!view) return;
+    if (view.status === "unauthorized") {
+      setAuthNeeded(true);
+      return;
     }
+    if (view.status === "error") {
+      setErrorMsg(`Couldn't load that session (${view.error}).`);
+      return;
+    }
+    setErrorMsg(null);
+    setSelectedTurnId(pickWorstBreak(view.turns)?.id ?? view.turns[view.turns.length - 1]?.id ?? null);
   };
 
   const selectTurn = (id: number) => {
@@ -179,6 +209,8 @@ export function App() {
   };
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
+  const turns = turnsFor(turnsView, activeSessionId);
+  const turnsLoading = turnsView.status === "loading" && turnsView.sessionId === activeSessionId;
   const models = Array.from(new Set(turns.map((t) => t.model)));
   const providers = Array.from(new Set(turns.map((t) => t.provider)));
   const breakCount = turns.filter(isBreakTurn).length;
@@ -423,6 +455,10 @@ export function App() {
             <p class="empty">
               {authNeeded && turns.length === 0 ? (
                 <>Session data appears here after you open the link kvdiff printed when it started.</>
+              ) : turns.length === 0 && turnsLoading ? (
+                <>Loading this session's turns…</>
+              ) : turns.length === 0 && turnsView.status === "error" ? (
+                <>This session's turns could not be loaded. Use Retry now above.</>
               ) : turns.length === 0 ? (
                 <>
                   Waiting for API traffic. Run <code>kvdiff -- claude</code>, or <code>kvdiff --demo</code> to see a

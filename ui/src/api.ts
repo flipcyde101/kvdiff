@@ -19,19 +19,20 @@ export class UnauthorizedError extends Error {
   }
 }
 
-async function getJson<T>(url: string): Promise<T> {
-  const res = await fetch(url, { credentials: "same-origin" });
+async function getJson<T>(url: string, signal?: AbortSignal): Promise<T> {
+  const res = await fetch(url, { credentials: "same-origin", signal });
   if (res.status === 401) throw new UnauthorizedError();
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return (await res.json()) as T;
 }
 
-export function fetchSessions(): Promise<SessionSummary[]> {
-  return getJson<SessionSummary[]>("/__kvdiff/api/sessions");
+export function fetchSessions(signal?: AbortSignal): Promise<SessionSummary[]> {
+  return getJson<SessionSummary[]>("/__kvdiff/api/sessions", signal);
 }
 
-export function fetchSessionTurns(sessionId: string): Promise<TurnSummary[]> {
-  return getJson<TurnSummary[]>(`/__kvdiff/api/sessions/${encodeURIComponent(sessionId)}/turns`);
+/** Pass a signal so a newer selection can cancel this request (see sessionTurns.ts). */
+export function fetchSessionTurns(sessionId: string, signal?: AbortSignal): Promise<TurnSummary[]> {
+  return getJson<TurnSummary[]>(`/__kvdiff/api/sessions/${encodeURIComponent(sessionId)}/turns`, signal);
 }
 
 export function subscribeEvents(
