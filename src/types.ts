@@ -12,6 +12,7 @@ export type CacheBreakKind =
   | "PREFIX_TOO_SHORT"
   | "MODEL_CHANGED"
   | "HISTORY_MUTATED"
+  | "COMPACTED"
   | "USAGE_UNAVAILABLE"
   | "UNKNOWN";
 
@@ -78,6 +79,28 @@ export type BodyStatus = "stored" | "not_stored" | "pruned" | "decode_failed" | 
  */
 export type LocationUnavailableReason = "not_stored" | "evicted" | "restarted" | "pruned" | "decode_failed" | "missing";
 
+/**
+ * COMPACTED only: what the agent's context compaction replaced and what it cost to cache again.
+ * One such miss per compaction is expected; repeated misses on the turns after it are not.
+ */
+export interface CompactionFacts {
+  /** Conversation items (messages, Responses input items, Gemini contents) before, system messages excluded. */
+  messagesBefore: number;
+  messagesAfter: number;
+  /** Items in front of the first rewritten one that were kept byte-identical. */
+  keptMessages: number;
+  /** Items of the previous request, from the first rewritten one on, that were replaced. */
+  replacedMessages: number;
+  /** Prompt tokens still read from cache this turn (tools, system prompt and any kept messages). */
+  keptPrefixTokens: number;
+  /** Prompt tokens processed again this turn (written to cache or uncached): the rewritten history. */
+  rewrittenTokens: number;
+  /** Dollars this one-time re-cache cost over reading the same tokens from cache; null when the price is unknown. */
+  recacheUsd: number | null;
+  /** Always true: a compaction rewrites history on purpose, so one miss is expected. */
+  expected: true;
+}
+
 export interface CacheDiagnosis {
   kind: CacheBreakKind;
   byteOffset: number | null;
@@ -120,6 +143,8 @@ export interface CacheDiagnosis {
    * compared.
    */
   ttlUncertain?: boolean;
+  /** Set on COMPACTED turns; see CompactionFacts. */
+  compaction?: CompactionFacts;
 }
 
 /**

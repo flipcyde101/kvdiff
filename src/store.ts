@@ -1026,7 +1026,9 @@ function wastedUsdKnown(d: CacheDiagnosis, status: CostStatus): boolean {
 
 /** Null out a dollar loss the turn's cost status cannot back (unknown price, unmeasured, legacy). */
 function normalizeDiagnosis(d: CacheDiagnosis, status: CostStatus): CacheDiagnosis {
-  return wastedUsdKnown(d, status) || d.wastedUsd === null ? d : { ...d, wastedUsd: null };
+  if (wastedUsdKnown(d, status) || d.wastedUsd === null) return d;
+  // A compaction's one-time re-cache cost is the same figure as its wasted dollars.
+  return d.compaction ? { ...d, wastedUsd: null, compaction: { ...d.compaction, recacheUsd: null } } : { ...d, wastedUsd: null };
 }
 
 function hydrateTurnSummary(row: RawTurnSummaryRow): TurnSummary {

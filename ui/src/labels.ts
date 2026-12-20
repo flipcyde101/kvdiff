@@ -15,6 +15,7 @@ export const KIND_LABEL: Record<Kind, string> = {
   PREFIX_TOO_SHORT: "Prefix too short to cache",
   MODEL_CHANGED: "Model changed",
   HISTORY_MUTATED: "History rewritten",
+  COMPACTED: "Context compacted",
   USAGE_UNAVAILABLE: "No usage reported",
   UNKNOWN: "Unexplained miss",
 };

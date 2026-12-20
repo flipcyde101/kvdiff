@@ -2,6 +2,7 @@ import type {
   BodyStatus,
   CacheBreakKind,
   CacheDiagnosis,
+  CompactionFacts,
   LocationUnavailableReason,
   ProviderKind,
   TokenUsage,
@@ -10,6 +11,7 @@ import type {
 import { findByteLcp } from "./lcp.js";
 import { byteOffsetToJsonPath } from "./jsonpath.js";
 import { findSectionBreak, type BreakSection } from "./sections.js";
+import { detectCompaction, type CompactionShape } from "./compaction.js";
 import { costStatusFor, estimateCost, isCostAvailable } from "../pricing.js";
 import { cacheMeasured, COUNTER_LABEL, missingCounters } from "../usage.js";
 
@@ -302,6 +304,45 @@ function usageUnavailableSummary(usage: TokenUsage): string {
   return `Provider response did not report ${names} token counts, so this turn's cache behaviour cannot be measured. ${advice}`;
 }
 
+/** Provider-specific advice for keeping the prefix in front of the history cached across compaction. */
+function compactionAdvice(provider: ProviderKind): string {
+  if (provider === "anthropic") {
+    return (
+      "Keep the system prompt and tools byte-stable so they stay cached across compaction, and put a cache_control " +
+      "breakpoint at the end of the system prompt (tools render before it, so one breakpoint covers both)."
+    );
+  }
+  if (provider === "openai") {
+    return (
+      "Keep the instructions and tools byte-stable so they stay cached across compaction, and set prompt_cache_key " +
+      "so the compacted conversation is routed to the same cache."
+    );
+  }
+  if (provider === "gemini") {
+    return "Keep systemInstruction and tools byte-stable so they stay cached across compaction.";
+  }
+  return "Keep the system prompt and tools byte-stable so they stay cached across compaction.";
+}
+
+/** The COMPACTED summary: what was replaced, what still hit, what was re-cached and what it cost. */
+function compactionSummary(provider: ProviderKind, facts: CompactionFacts, wastedMs: number | null): string {
+  const n = facts.replacedMessages;
+  const replaced =
+    `${fmtInt(n)} earlier ${n === 1 ? "message was" : "messages were"} replaced by a summary` +
+    (facts.keptMessages > 0 ? ` after ${fmtInt(facts.keptMessages)} kept ${facts.keptMessages === 1 ? "message" : "messages"}` : "");
+  const kept =
+    facts.keptPrefixTokens > 0
+      ? `Tools and system prompt were unchanged, and ${fmtInt(facts.keptPrefixTokens)} prompt tokens in front of the rewritten history were still read from cache.`
+      : "Tools and system prompt were unchanged, but nothing was read from cache this turn, so they were processed again too.";
+  const cost = facts.recacheUsd === null ? "price unknown" : `$${facts.recacheUsd.toFixed(4)}`;
+  const time = wastedMs !== null ? `, ${formatSeconds(wastedMs)}` : "";
+  return (
+    `Context compacted (${fmtInt(facts.messagesBefore)} → ${fmtInt(facts.messagesAfter)} messages): ${replaced}. ${kept} ` +
+    `${fmtInt(facts.rewrittenTokens)} tokens of rewritten history had to be cached again, a one-time re-cache (${cost}${time}). ` +
+    `One miss per compaction is expected; only repeated misses on the turns after it are a problem. ${compactionAdvice(provider)}`
+  );
+}
+
 export function diagnoseCacheBreak(params: {
   provider: ProviderKind;
   prevTurn: TurnRecord | null;
@@ -417,6 +458,49 @@ export function diagnoseCacheBreak(params: {
     pricingKnown,
     ...(unavailable ? { locationUnavailable: unavailable } : {}),
   };
+
+  // Compaction rewrites the history on purpose. It is reported even when the shrunken prompt lost
+  // less than the healthy-hit margin of the old one, because the history did change.
+  const compactionShape: CompactionShape | null =
+    !unavailable && located.section === "history" && currModel === prevTurn.model
+      ? detectCompaction(provider, prevObj, currObj)
+      : null;
+  if (compactionShape) {
+    const rewrittenTokens = Math.max(0, totalPrompt - currUsage.cacheReadTokens);
+    // The premium over reading those tokens from cache, priced the same way as any miss.
+    const recache = estimateCost(currModel, currUsage, totalPrompt, {
+      provider,
+      ttl1h: provider === "anthropic" && ttl === 60 * MINUTE_MS,
+    }).wastedUsd;
+    const priced = isCostAvailable(costStatusFor(currModel, provider, currUsage));
+    const recacheUsd = !priced ? null : rewrittenTokens > 0 ? recache : 0;
+    let compactionMs: number | null = null;
+    if (
+      rewrittenTokens > 0 &&
+      typeof currUsage.promptMs === "number" &&
+      currUsage.promptMs > 0 &&
+      typeof currUsage.promptEvalTokens === "number" &&
+      currUsage.promptEvalTokens > 0
+    ) {
+      compactionMs = Math.round(currUsage.promptMs * Math.min(1, rewrittenTokens / currUsage.promptEvalTokens));
+    }
+    const facts: CompactionFacts = {
+      ...compactionShape,
+      keptPrefixTokens: currUsage.cacheReadTokens,
+      rewrittenTokens,
+      recacheUsd,
+      expected: true,
+    };
+    return {
+      ...base,
+      kind: "COMPACTED",
+      summary: compactionSummary(provider, facts, compactionMs),
+      wastedUsd: recacheUsd,
+      wastedTokens: rewrittenTokens,
+      wastedMs: compactionMs,
+      compaction: facts,
+    };
+  }
 
   if (isHealthyHit) {
     const reuse = isLocal
