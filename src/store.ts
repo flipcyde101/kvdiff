@@ -70,10 +70,16 @@ const COST_STATUS = "(CASE WHEN t.id IS NULL THEN NULL ELSE COALESCE(t.cost_stat
 const COST_KNOWN = `${COST_STATUS} IN ('priced', 'local')`;
 const WASTED_TOKENS = "COALESCE(json_extract(t.diagnosis_json, '$.wastedTokens'), 0)";
 /**
- * The turn's wasted dollars are known: the diagnosis has a figure, and either the turn is priced or it
- * lost no tokens (a real $0 at any price). Must match wastedUsdKnown() below.
+ * A recorded zero loss: the diagnosis says, explicitly, zero tokens and zero dollars were lost. A
+ * missing wastedTokens (older diagnoses) is not evidence of no loss.
  */
-const WASTE_KNOWN = `(json_extract(t.diagnosis_json, '$.wastedUsd') IS NOT NULL AND (${COST_KNOWN} OR ${WASTED_TOKENS} = 0))`;
+const ZERO_LOSS = `(json_type(t.diagnosis_json, '$.wastedTokens') IN ('integer', 'real')
+  AND json_extract(t.diagnosis_json, '$.wastedTokens') = 0 AND json_extract(t.diagnosis_json, '$.wastedUsd') = 0)`;
+/**
+ * The turn's wasted dollars are known: the diagnosis has a figure, and either the turn is priced or it
+ * recorded a zero loss (a real $0 at any price). Must match wastedUsdKnown() below.
+ */
+const WASTE_KNOWN = `(json_extract(t.diagnosis_json, '$.wastedUsd') IS NOT NULL AND (${COST_KNOWN} OR ${ZERO_LOSS}))`;
 
 /** Per-session aggregates over the joined `turns t`, shared by getSessionSummary and listSessions. */
 const TURN_AGGREGATE_COLUMNS = `
@@ -166,7 +172,8 @@ interface FoldedTurn {
   cacheWriteCostUsd: number;
   uncachedInputCostUsd: number;
   wastedUsd: number | null;
-  wastedTokens: number;
+  /** The diagnosis's wastedTokens; null when it recorded none (not evidence of a zero loss). */
+  wastedTokens: number | null;
   wastedMs: number;
 }
 
@@ -177,7 +184,8 @@ function foldTurn(agg: LiveAggregate, t: FoldedTurn): void {
   const r = agg.row;
   const hitRate = t.kind !== "FIRST_TURN" && t.kind !== "USAGE_UNAVAILABLE";
   const costKnown = t.costStatus === "priced" || t.costStatus === "local";
-  const wasteKnown = t.wastedUsd !== null && (costKnown || t.wastedTokens === 0);
+  const wasteKnown = t.wastedUsd !== null && (costKnown || (t.wastedTokens === 0 && t.wastedUsd === 0));
+  const wastedTokens = t.wastedTokens ?? 0;
   r.turn_count = Number(r.turn_count ?? 0) + 1;
   if (hitRate) {
     r.hit_rate_turn_count = Number(r.hit_rate_turn_count ?? 0) + 1;
@@ -201,9 +209,9 @@ function foldTurn(agg: LiveAggregate, t: FoldedTurn): void {
     r.known_wasted_usd = addNullable(r.known_wasted_usd, t.wastedUsd ?? 0);
   } else {
     r.waste_unknown_turn_count = Number(r.waste_unknown_turn_count ?? 0) + 1;
-    if (t.wastedTokens > 0) r.unpriced_waste_turn_count = Number(r.unpriced_waste_turn_count ?? 0) + 1;
+    if (wastedTokens > 0) r.unpriced_waste_turn_count = Number(r.unpriced_waste_turn_count ?? 0) + 1;
   }
-  r.total_wasted_tokens = Number(r.total_wasted_tokens ?? 0) + t.wastedTokens;
+  r.total_wasted_tokens = Number(r.total_wasted_tokens ?? 0) + wastedTokens;
   r.total_wasted_ms = Number(r.total_wasted_ms ?? 0) + t.wastedMs;
   if (t.kind !== "NONE" && t.kind !== "COMPACTED" && hitRate) r.break_count = Number(r.break_count ?? 0) + 1;
   if (t.kind === "COMPACTED") r.compaction_count = Number(r.compaction_count ?? 0) + 1;
@@ -620,7 +628,7 @@ export class KvStore {
       cacheWriteCostUsd: costKnown ? costBreakdown.cacheWriteCostUsd : 0,
       uncachedInputCostUsd: costKnown ? costBreakdown.inputCostUsd : 0,
       wastedUsd: diagnosis.wastedUsd ?? null,
-      wastedTokens: diagnosis.wastedTokens ?? 0,
+      wastedTokens: typeof diagnosis.wastedTokens === "number" ? diagnosis.wastedTokens : null,
       wastedMs: diagnosis.wastedMs ?? 0,
     });
 
@@ -1116,9 +1124,13 @@ function hydrateSessionSummary(r: RawSessionAggRow): SessionSummary {
 
 const COST_STATUSES: ReadonlySet<string> = new Set(["priced", "local", "unpriced", "unmeasured", "legacy"]);
 
-/** Wasted dollars are known when the diagnosis has a figure and the turn is priced or lost nothing. */
+/**
+ * Wasted dollars are known when the diagnosis has a figure and the turn is priced, or it recorded a
+ * zero loss explicitly (zero tokens and $0). A missing token count stays unknown.
+ */
 function wastedUsdKnown(d: CacheDiagnosis, status: CostStatus): boolean {
-  return d.wastedUsd !== null && d.wastedUsd !== undefined && (isCostAvailable(status) || (d.wastedTokens ?? 0) === 0);
+  if (d.wastedUsd === null || d.wastedUsd === undefined) return false;
+  return isCostAvailable(status) || (d.wastedTokens === 0 && d.wastedUsd === 0);
 }
 
 /** Null out a dollar loss the turn's cost status cannot back (unknown price, unmeasured, legacy). */
