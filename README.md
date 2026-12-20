@@ -46,7 +46,7 @@ Prints a link such as `http://127.0.0.1:4318/?token=...` and serves two simulate
 With the demo running you can read the same data the UI shows from the local API, using the token kvdiff wrote at startup:
 
 ```bash
-curl -s -H "Authorization: Bearer $(cat ~/.kvdiff/ui-token)" \
+curl -s -H "Authorization: Bearer $(cat ~/.kvdiff/ui-token-4318)" \
   http://127.0.0.1:4318/__kvdiff/api/sessions/demo-claude-mcp/turns
 ```
 
@@ -228,8 +228,9 @@ flowchart LR
 
 The UI and its data API (`/__kvdiff/api/sessions`, `/__kvdiff/api/sessions/<id>/turns`, `/__kvdiff/api/events`) are protected by an access token generated fresh on every launch (32 random bytes, base64url), in the same way Jupyter protects its notebook server.
 
-- **Browser:** `kvdiff serve`, `kvdiff ui` and `kvdiff --demo` print `http://127.0.0.1:<port>/?token=<token>`. Opening it sets an `HttpOnly; SameSite=Strict; Path=/` cookie (named `kvdiff_token_<port>`) and redirects to `/`, so the token leaves the address bar. Wrap mode prints the same kind of link for its run on stderr. A page opened without the link shows "This page needs the link kvdiff printed when it started."
-- **Scripts and agents:** while `serve`, `ui` or `--demo` runs, the token is in `~/.kvdiff/ui-token` (or `$KVDIFF_HOME/ui-token`), readable only by your user (mode 0600 on macOS and Linux; on Windows it sits in your user profile). Send it as `Authorization: Bearer <token>`. The file is removed on a clean shutdown (Ctrl+C); if several instances run, the most recently started one owns the file.
+- **Browser:** on a terminal, `kvdiff serve`, `kvdiff ui`, `kvdiff --demo` and wrap mode (on stderr) print `http://127.0.0.1:<port>/?token=<token>`. Opening it sets an `HttpOnly; SameSite=Strict; Path=/` cookie (named `kvdiff_token_<port>`) and redirects to `/`, so the token leaves the address bar. A page opened without the link shows "This page needs the link kvdiff printed when it started."
+- **Captured output (CI, pipes, files):** when stdout (or stderr, for wrap mode) is not a terminal, kvdiff never prints the token. It prints the plain address and the token file path instead, so retained job logs hold no live credential.
+- **Scripts and agents:** every instance, including wrap mode, writes its token to `~/.kvdiff/ui-token-<port>` (or `$KVDIFF_HOME/ui-token-<port>`), readable only by your user (mode 0600 on macOS and Linux; on Windows it sits in your user profile). Send it as `Authorization: Bearer <token>`. Each instance removes only its own file on a clean shutdown (Ctrl+C), so concurrent instances never remove each other's. `~/.kvdiff/ui-token` additionally holds the most recently started instance's token and is removed only by that instance.
 - **Errors:** a missing or wrong token gets HTTP 401 with `{"error":{"code":"unauthorized","message":"..."}}`. A wrong `Host` or `Origin` (anything but the bound address and port, plus `localhost`, `127.0.0.1` and `[::1]` on loopback binds) gets HTTP 403 `{"error":"forbidden_host"}`, also on non-loopback binds. Recovery for both: open, or read the token from, the link and file of the instance you are talking to; restarting prints a new token and invalidates the old one.
 - **Not gated:** the static UI files (`/`, `/assets/*`) contain no session data and stay public. Proxy traffic from your agent to the providers is never asked for this token.
 

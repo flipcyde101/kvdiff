@@ -234,16 +234,17 @@ describe("H1: session API requires the per-launch access token", () => {
     const run = main(["--demo", "--port", "0"], { ...process.env, KVDIFF_HOME: home }, {
       log,
       untilShutdown: () => shutdown,
+      isInteractive: () => true,
     });
     await started;
-    const tokenFile = join(home, "ui-token");
-    const token = readFileSync(tokenFile, "utf8").trim();
     const link = lines.find((l) => l.includes("?token="))!;
     const m = /http:\/\/127\.0\.0\.1:(\d+)\/\?token=([A-Za-z0-9_-]+)/.exec(link);
     expect(m).not.toBeNull();
+    const port = Number(m![1]);
+    const tokenFile = join(home, `ui-token-${port}`);
+    const token = readFileSync(tokenFile, "utf8").trim();
     expect(m![2]).toBe(token);
     expect(lines.join("\n")).toContain(tokenFile);
-    const port = Number(m![1]);
     const res = await send(port, "/__kvdiff/api/sessions", {
       Host: `127.0.0.1:${port}`,
       Authorization: `Bearer ${token}`,

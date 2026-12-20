@@ -10,7 +10,7 @@ export const TOKEN_QUERY_PARAM = "token";
 export const UNAUTHORIZED_MESSAGE =
   "kvdiff session API needs the access token. Open the link kvdiff printed when it started " +
   "(http://<host>:<port>/?token=...), or send 'Authorization: Bearer <token>' using the token " +
-  "from the ui-token file kvdiff wrote at startup.";
+  "from the ui-token-<port> file kvdiff wrote at startup (in ~/.kvdiff or $KVDIFF_HOME).";
 
 /** Per-launch random access token: 32 random bytes, base64url (43 characters). */
 export function generateAccessToken(): string {
