@@ -238,8 +238,12 @@ export const HEAL_SKIPPED_PREFIX = "heal skipped: ";
  *   required alternatives (`input_image`: `image_url` or `file_id`) needs one of them.
  * - The only objects not described further are named payloads healing never looks inside: JSON
  *   schemas, tool call arguments, computer actions and Gemini built-in tool settings (`OPAQUE`).
- * - Tool names and call ids are nonempty strings (6A02). Anthropic built-in tools must belong to
- *   a known family (`bash_20250124`, `web_search_20250305`, ...), not just look versioned.
+ * - Tool names and call ids are nonempty strings (6A02), an optional call id included when it is
+ *   present. Anthropic built-in tools must belong to a known family (`bash_20250124`,
+ *   `web_search_20250305`, ...), not just look versioned.
+ * - Round 7: a variant must carry what its provider requires. An assistant chat message needs a
+ *   payload (content, a call, a refusal or an audio reference), and a recognised Responses
+ *   built-in tool its required members (`file_search`: `vector_store_ids`).
  * - Members a table does not name are never read by healing and are forwarded with the rest of
  *   the bytes (a whole tool definition moves as one unit when tools are sorted).
  * - The operation must belong to the provider: an OpenAI operation is never healed as Anthropic.
@@ -287,6 +291,7 @@ const kinds =
   };
 const STR = kinds("a string", { string: ok });
 const BOOL = kinds("a boolean", { boolean: ok });
+const NUM = kinds("a number", { number: ok });
 /** A nonempty string: tool names, call ids (6A02). */
 const NAME: Rule = (buf, span, path) => (stringAt(buf, span) ? null : `${subject(path)} is not a nonempty string`);
 /** A named payload object healing never looks inside (a JSON schema, call arguments, an action). */
@@ -448,18 +453,33 @@ const C_TOOL_CALL = tagged({
   function: members({ id: NAME, function: record({ name: NAME, arguments: STR }) }),
   custom: members({ id: NAME, custom: record({ name: NAME, input: STR }) }),
 });
+/** What an assistant message can carry; a message with none of them says nothing (H8). */
+const C_ASSISTANT_PAYLOADS = ["content", "tool_calls", "function_call", "refusal", "audio"];
+const C_ASSISTANT_MEMBERS = members({
+  content: opt(content(C_PART, true)),
+  name: opt(STR),
+  tool_calls: opt(list(C_TOOL_CALL)),
+  function_call: opt(orNull(record({ name: NAME, arguments: STR }))),
+  refusal: opt(orNull(STR)),
+  audio: opt(orNull(record({ id: NAME }))),
+});
+/** Present and not empty-handed: a `null` member and an empty `tool_calls` list carry nothing. */
+function carries(buf: Buffer, obj: JsonObjectSpans, key: string): boolean {
+  const value = memberOf(obj, key);
+  if (value === undefined) return false;
+  const kind = kindAt(buf, value);
+  if (kind === "null") return false;
+  return kind !== "array" || key !== "tool_calls" || readArray(buf, value.start).elements.length > 0;
+}
+const C_ASSISTANT: ObjectRule = (buf, obj, path) =>
+  C_ASSISTANT_MEMBERS(buf, obj, path) ??
+  (C_ASSISTANT_PAYLOADS.some((key) => carries(buf, obj, key)) ? null : `${subject(path)} has none of ${C_ASSISTANT_PAYLOADS.join(", ")}`);
 const C_MESSAGE = tagged(
   {
     system: members({ content: content(C_TEXT_PART), name: opt(STR) }),
     developer: members({ content: content(C_TEXT_PART), name: opt(STR) }),
     user: members({ content: content(C_PART), name: opt(STR) }),
-    assistant: members({
-      content: opt(content(C_PART, true)),
-      name: opt(STR),
-      tool_calls: opt(list(C_TOOL_CALL)),
-      function_call: opt(orNull(record({ name: NAME, arguments: STR }))),
-      refusal: opt(orNull(STR)),
-    }),
+    assistant: C_ASSISTANT,
     tool: members({ content: content(C_TEXT_PART), tool_call_id: NAME }),
     function: members({ content: opt(content(C_TEXT_PART, true)), name: NAME }),
   },
@@ -538,18 +558,38 @@ const R_ITEM = tagged(
   },
   { absent: "message" }
 );
-/** Responses built-in tools: valid, but the tool list is then kept as sent. */
-const R_BUILTIN_TOOLS = [
-  "web_search",
-  "web_search_preview",
-  "web_search_preview_2025_03_11",
-  "web_search_2025_08_26",
-  "file_search",
-  "computer_use_preview",
-  "code_interpreter",
-  "image_generation",
-  "local_shell",
-];
+const R_WEB_SEARCH = members({ search_context_size: opt(STR), user_location: opt(orNull(OPAQUE)), filters: opt(orNull(OPAQUE)) });
+/**
+ * Responses built-in tools: valid, but the tool list is then kept as sent. Each needs the members
+ * the API requires of it (H8); the optional ones healing knows are typed, the rest are not read.
+ */
+const R_BUILTIN_TOOLS: Record<string, ObjectRule> = {
+  web_search: R_WEB_SEARCH,
+  web_search_preview: R_WEB_SEARCH,
+  web_search_preview_2025_03_11: R_WEB_SEARCH,
+  web_search_2025_08_26: R_WEB_SEARCH,
+  file_search: members({ vector_store_ids: list(NAME), max_num_results: opt(NUM), filters: opt(orNull(OPAQUE)), ranking_options: opt(OPAQUE) }),
+  computer_use_preview: members({ display_width: NUM, display_height: NUM, environment: STR }),
+  code_interpreter: members({
+    container: kinds("a container id or an auto container", {
+      string: NAME,
+      object: tagged({ auto: members({ file_ids: opt(list(STR)) }) }),
+    }),
+  }),
+  image_generation: members({
+    model: opt(STR),
+    size: opt(STR),
+    quality: opt(STR),
+    background: opt(STR),
+    moderation: opt(STR),
+    output_format: opt(STR),
+    output_compression: opt(NUM),
+    partial_images: opt(NUM),
+    input_fidelity: opt(orNull(STR)),
+    input_image_mask: opt(OPAQUE),
+  }),
+  local_shell: members({}),
+};
 
 const OPENAI_RESPONSES: Rule = record({
   input: kinds("a string or a list", { string: ok, array: listItems(R_ITEM) }),
@@ -559,8 +599,8 @@ const OPENAI_RESPONSES: Rule = record({
       tagged({
         function: members(FUNCTION_DEFINITION),
         custom: members({ name: NAME, description: opt(STR), format: opt(OPAQUE) }),
-        mcp: members({ server_label: STR }),
-        ...Object.fromEntries(R_BUILTIN_TOOLS.map((type) => [type, members({})])),
+        mcp: members({ server_label: NAME, server_url: opt(NAME), connector_id: opt(NAME) }, ["server_url", "connector_id"]),
+        ...R_BUILTIN_TOOLS,
       })
     )
   ),
@@ -569,8 +609,8 @@ const OPENAI_RESPONSES: Rule = record({
 
 // ---- Gemini generateContent -------------------------------------------------------------------
 
-const G_FUNCTION_CALL = record({ name: NAME, args: opt(OPAQUE), id: opt(STR) });
-const G_FUNCTION_RESPONSE = record({ name: NAME, response: OPAQUE, id: opt(STR) });
+const G_FUNCTION_CALL = record({ name: NAME, args: opt(OPAQUE), id: opt(NAME) });
+const G_FUNCTION_RESPONSE = record({ name: NAME, response: OPAQUE, id: opt(NAME) });
 const G_BLOB = record({ data: STR, mimeType: opt(STR), mime_type: opt(STR) }, ["mimeType", "mime_type"]);
 const G_FILE = record({ fileUri: opt(STR), file_uri: opt(STR), mimeType: opt(STR), mime_type: opt(STR) }, ["fileUri", "file_uri"]);
 /** A part's payloads (camelCase or snake_case spelling): exactly one per part. */

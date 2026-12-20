@@ -95,7 +95,7 @@ describe("H8: known shapes still heal", () => {
 
   it("assistant tool-call messages with null content and typed content parts are supported", () => {
     const body =
-      '{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"hi"}]},{"role":"assistant","content":null,"tool_calls":[]},{"role":"tool","tool_call_id":"c","content":"ok"}],"tools":[{"type":"function","function":{"name":"z"}},{"type":"function","function":{"name":"a"}}]}';
+      '{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"hi"}]},{"role":"assistant","content":null,"tool_calls":[{"id":"c","type":"function","function":{"name":"a","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c","content":"ok"}],"tools":[{"type":"function","function":{"name":"z"}},{"type":"function","function":{"name":"a"}}]}';
     const res = healRequestPayload("openai", Buffer.from(body), { operation: "openai.chat" });
     expect(res.changes).toEqual(["reordered 2 tool definitions by name"]);
   });
