@@ -17,6 +17,40 @@ export function turnsFor(view: SessionTurnsView, activeSessionId: string | null)
   return view.sessionId !== null && view.sessionId === activeSessionId ? view.turns : [];
 }
 
+/**
+ * Reconcile a snapshot with live turns that arrived while it was in flight, by stable turn id.
+ * The snapshot was received last, so it wins for a turn both contain; live turns it lacks were
+ * recorded after it was taken and are kept, in arrival order. Turns that are in neither (pruned on
+ * the server) are gone.
+ */
+export function mergeTurns(snapshot: TurnSummary[], liveDuringLoad: TurnSummary[]): TurnSummary[] {
+  const seen = new Set(snapshot.map((t) => t.id));
+  const merged = [...snapshot];
+  for (const t of liveDuringLoad) {
+    if (seen.has(t.id)) continue;
+    seen.add(t.id);
+    merged.push(t);
+  }
+  return merged;
+}
+
+/**
+ * Same reconciliation for the session list. A live summary received during the request replaces the
+ * snapshot's only when it counts more turns (it saw a turn the snapshot had not); on a tie the
+ * snapshot, received last, wins. A session first seen live is added in front; a session the
+ * snapshot no longer lists (pruned) is not brought back unless it was updated during the request.
+ */
+export function mergeSessions<S extends { id: string; turnCount: number }>(snapshot: S[], liveDuringRequest: S[]): S[] {
+  const live = new Map(liveDuringRequest.map((s) => [s.id, s]));
+  const merged = snapshot.map((s) => {
+    const l = live.get(s.id);
+    return l && l.turnCount > s.turnCount ? l : s;
+  });
+  const known = new Set(snapshot.map((s) => s.id));
+  const added = [...live.values()].filter((s) => !known.has(s.id));
+  return [...added.reverse(), ...merged];
+}
+
 export interface TurnsLoader {
   /**
    * Load a session's turns, cancelling any load still running. Resolves with the resulting view,
@@ -25,7 +59,10 @@ export interface TurnsLoader {
   load(sessionId: string | null): Promise<SessionTurnsView | null>;
   /** Show these turns for a session directly (e.g. the first live turn of a new session). */
   replace(sessionId: string, turns: TurnSummary[]): void;
-  /** Add a live turn when it belongs to the session on screen and is not there yet. */
+  /**
+   * Add a live turn when it belongs to the session on screen and is not there yet. A turn that
+   * arrives while a load of that session is in flight is also kept when the load completes.
+   */
   appendTurn(turn: TurnSummary): void;
   /** Abort any load still running (on unmount). */
   cancel(): void;
@@ -41,6 +78,8 @@ export function createTurnsLoader(
 ): TurnsLoader {
   let view: SessionTurnsView = EMPTY_TURNS_VIEW;
   let inflight: AbortController | null = null;
+  // Live turns received while the current load is in flight, merged into its snapshot.
+  let liveDuringLoad: TurnSummary[] = [];
   const emit = (next: SessionTurnsView) => {
     view = next;
     onView(next);
@@ -59,16 +98,20 @@ export function createTurnsLoader(
       }
       const ctrl = new AbortController();
       inflight = ctrl;
+      liveDuringLoad = [];
       emit({ sessionId, turns: ownTurns(sessionId), status: "loading", error: null });
       try {
-        const turns = await fetchTurns(sessionId, ctrl.signal);
+        const snapshot = await fetchTurns(sessionId, ctrl.signal);
         if (inflight !== ctrl) return null;
         inflight = null;
+        const turns = mergeTurns(snapshot, liveDuringLoad);
+        liveDuringLoad = [];
         emit({ sessionId, turns, status: "ready", error: null });
         return view;
       } catch (err) {
         if (inflight !== ctrl || ctrl.signal.aborted) return null;
         inflight = null;
+        liveDuringLoad = [];
         const unauthorized = err instanceof UnauthorizedError;
         emit({
           sessionId,
@@ -85,7 +128,9 @@ export function createTurnsLoader(
       emit({ sessionId, turns, status: "ready", error: null });
     },
     appendTurn(turn) {
-      if (view.sessionId !== turn.sessionId || view.turns.some((t) => t.id === turn.id)) return;
+      if (view.sessionId !== turn.sessionId) return;
+      if (inflight) liveDuringLoad.push(turn);
+      if (view.turns.some((t) => t.id === turn.id)) return;
       emit({ ...view, turns: [...view.turns, turn] });
     },
     cancel() {

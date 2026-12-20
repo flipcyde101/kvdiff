@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createTurnsLoader, turnsFor, type SessionTurnsView } from "../ui/src/sessionTurns.js";
+import { createTurnsLoader, mergeSessions, mergeTurns, turnsFor, type SessionTurnsView } from "../ui/src/sessionTurns.js";
 import { fetchSessionTurns, UnauthorizedError } from "../ui/src/api.js";
 import type { TurnSummary } from "../src/types.js";
 import { deferred } from "./helpers/http.js";
@@ -120,5 +120,82 @@ describe("M16: session turn loading in the UI", () => {
     const ctrl = new AbortController();
     await fetchSessionTurns("A", ctrl.signal);
     expect(seen[0]).toBe(ctrl.signal);
+  });
+});
+
+// M16 round 2: a snapshot that was in flight while live turns arrived must not drop them.
+describe("M16: live turns during an outstanding snapshot", () => {
+  it("a live turn delivered while a refresh is outstanding survives the older snapshot", async () => {
+    const { calls, fetchTurns } = fakeFetch();
+    let view: SessionTurnsView | null = null;
+    const loader = createTurnsLoader(fetchTurns, (v) => (view = v));
+    const first = loader.load("A");
+    calls[0].answer.resolve([1, 2, 3, 4].map((id) => turn("A", id)));
+    await first;
+
+    const refresh = loader.load("A");
+    loader.appendTurn(turn("A", 5));
+    expect(view!.turns.map((t) => t.id)).toEqual([1, 2, 3, 4, 5]);
+    // The older snapshot (taken before turn 5 was recorded) now completes.
+    calls[1].answer.resolve([1, 2, 3, 4].map((id) => turn("A", id)));
+    expect(await refresh).toMatchObject({ status: "ready" });
+    expect(view!.turns.map((t) => t.id)).toEqual([1, 2, 3, 4, 5]);
+  });
+
+  it("the snapshot wins for a turn it also contains, and pruned turns still disappear", async () => {
+    const { calls, fetchTurns } = fakeFetch();
+    let view: SessionTurnsView | null = null;
+    const loader = createTurnsLoader(fetchTurns, (v) => (view = v));
+    const first = loader.load("A");
+    calls[0].answer.resolve([1, 2, 3].map((id) => turn("A", id)));
+    await first;
+
+    const refresh = loader.load("A");
+    const live = { ...turn("A", 4), latencyMs: 10 };
+    loader.appendTurn(live);
+    // Turn 1 was pruned on the server; turn 4 is in the snapshot with newer data.
+    const fresh = { ...turn("A", 4), latencyMs: 99 };
+    calls[1].answer.resolve([turn("A", 2), turn("A", 3), fresh]);
+    await refresh;
+    expect(view!.turns.map((t) => t.id)).toEqual([2, 3, 4]);
+    expect(view!.turns[2].latencyMs).toBe(99);
+  });
+
+  it("live turns from before the refresh started are not kept once the snapshot drops them", async () => {
+    const { calls, fetchTurns } = fakeFetch();
+    let view: SessionTurnsView | null = null;
+    const loader = createTurnsLoader(fetchTurns, (v) => (view = v));
+    const first = loader.load("A");
+    calls[0].answer.resolve([turn("A", 1)]);
+    await first;
+    loader.appendTurn(turn("A", 2));
+
+    const refresh = loader.load("A");
+    calls[1].answer.resolve([]); // everything pruned
+    await refresh;
+    expect(view!.turns).toEqual([]);
+  });
+
+  it("mergeTurns keeps snapshot order and adds unseen live turns in arrival order", () => {
+    const merged = mergeTurns([turn("A", 1), turn("A", 3)], [turn("A", 4), turn("A", 3), turn("A", 2), turn("A", 4)]);
+    expect(merged.map((t) => t.id)).toEqual([1, 3, 4, 2]);
+  });
+});
+
+describe("M16: session totals during an outstanding sessions request", () => {
+  const s = (id: string, turnCount: number) => ({ id, turnCount, label: id });
+
+  it("a live summary with more turns beats the older snapshot; the snapshot wins a tie", () => {
+    const merged = mergeSessions([s("A", 4), s("B", 2)], [s("A", 5), s("B", 2)]);
+    expect(merged.map((x) => [x.id, x.turnCount])).toEqual([
+      ["A", 5],
+      ["B", 2],
+    ]);
+    expect(mergeSessions([s("A", 4)], [s("A", 4)])[0]).not.toBe(undefined);
+  });
+
+  it("a session first seen live is added; a session the snapshot dropped stays dropped", () => {
+    const merged = mergeSessions([s("B", 2)], [s("C", 1)]);
+    expect(merged.map((x) => x.id)).toEqual(["C", "B"]);
   });
 });

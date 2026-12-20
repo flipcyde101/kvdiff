@@ -12,6 +12,7 @@ import { DiffInspector } from "./DiffInspector.js";
 import {
   createTurnsLoader,
   EMPTY_TURNS_VIEW,
+  mergeSessions,
   turnsFor,
   type SessionTurnsView,
   type TurnsLoader,
@@ -62,6 +63,8 @@ export function App() {
   if (!loaderRef.current) loaderRef.current = createTurnsLoader(fetchSessionTurns, setTurnsView);
   const loader = loaderRef.current;
   const sessionsRequest = useRef<AbortController | null>(null);
+  // Session summaries the event stream delivered while the sessions request was in flight (M16).
+  const liveSessionsDuringRequest = useRef<Map<string, SessionSummary> | null>(null);
   const [selectedTurnId, setSelectedTurnId] = useState<number | null>(null);
   const [breaksOnly, setBreaksOnly] = useState(false);
   const [modelFilter, setModelFilter] = useState<string>("all");
@@ -79,10 +82,15 @@ export function App() {
     sessionsRequest.current?.abort();
     const ctrl = new AbortController();
     sessionsRequest.current = ctrl;
+    const liveDuring = new Map<string, SessionSummary>();
+    liveSessionsDuringRequest.current = liveDuring;
     setRefreshing(true);
     try {
-      const list = await fetchSessions(ctrl.signal);
+      const snapshot = await fetchSessions(ctrl.signal);
       if (sessionsRequest.current !== ctrl) return;
+      // An older snapshot must not undo totals a live event already showed.
+      const list = mergeSessions(snapshot, [...liveDuring.values()]);
+      if (liveSessionsDuringRequest.current === liveDuring) liveSessionsDuringRequest.current = null;
       setErrorMsg(null);
       setSessions(list);
       const currentActive = activeSessionIdRef.current;
@@ -120,6 +128,7 @@ export function App() {
       // Keep the last good data on screen and say what failed.
       setErrorMsg(`Can't reach the kvdiff proxy (${(err as Error).message}). Showing the last data received.`);
     } finally {
+      if (liveSessionsDuringRequest.current === liveDuring) liveSessionsDuringRequest.current = null;
       if (sessionsRequest.current === ctrl) {
         sessionsRequest.current = null;
         setLoaded(true);
@@ -141,6 +150,7 @@ export function App() {
         }
         const incomingSession = ev.session;
         const incomingTurn = ev.turn;
+        liveSessionsDuringRequest.current?.set(incomingSession.id, incomingSession);
 
         setSessions((prev) => {
           const idx = prev.findIndex((s) => s.id === incomingSession.id);
