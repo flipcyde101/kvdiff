@@ -56,6 +56,28 @@ export interface TokenUsage {
   promptEvalTokens?: number;
 }
 
+/**
+ * Whether a turn's request body is kept:
+ * - stored: in SQLite (it can still fail to decode; see decode_failed).
+ * - not_stored: privacy mode (--no-store-body); only kept in the proxy's memory for a while.
+ * - pruned: cleared by `kvdiff prune --bodies-only`.
+ * - decode_failed: a stored compressed body could not be decoded.
+ * - missing: no body and no record of why (rows from older kvdiff versions).
+ */
+export type BodyStatus = "stored" | "not_stored" | "pruned" | "decode_failed" | "missing";
+
+/**
+ * Stable reason codes for a diagnosis made without the baseline's request body, so the break
+ * location (byte offset, JSON path, excerpts) is unavailable:
+ * - not_stored: privacy mode, and the body is not in the proxy's memory.
+ * - evicted: privacy mode, dropped from the proxy's in-memory cache of recent bodies.
+ * - restarted: privacy mode, recorded by an earlier kvdiff process (memory does not survive a restart).
+ * - pruned: cleared by `kvdiff prune --bodies-only`.
+ * - decode_failed: the stored compressed body could not be decoded.
+ * - missing: no stored body, reason unknown (older databases).
+ */
+export type LocationUnavailableReason = "not_stored" | "evicted" | "restarted" | "pruned" | "decode_failed" | "missing";
+
 export interface CacheDiagnosis {
   kind: CacheBreakKind;
   byteOffset: number | null;
@@ -87,6 +109,11 @@ export interface CacheDiagnosis {
    * Offsets, JSON path, summary, token counts and model stay.
    */
   excerptRedacted?: "privacy" | "pruned";
+  /**
+   * Set when the baseline's request body was not available, so no byte comparison was run: the
+   * kind and token counts come from usage and timing only, and byteOffset/jsonPath are null.
+   */
+  locationUnavailable?: LocationUnavailableReason;
 }
 
 /**
@@ -126,6 +153,8 @@ export interface TurnRecord {
   requestStartedMs?: number;
   /** Provider response ID (OpenAI `resp_...`/`chatcmpl-...`, Anthropic `msg_...`, Gemini responseId). */
   responseId?: string | null;
+  /** Whether the request body is kept; see BodyStatus. Set by the store on every turn it returns. */
+  bodyStatus?: BodyStatus;
 }
 
 /** Lightweight turn representation returned to the UI and SSE stream (excludes rawRequestBody). */

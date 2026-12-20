@@ -20,6 +20,12 @@ export function formatReread(d: CacheDiagnosis): string {
   return `re-read ${fmtInt(tokens)} tok${time}`;
 }
 
+/** "at $.messages[2] (byte 120)", or why the location is unavailable. */
+function formatLocation(d: CacheDiagnosis): string {
+  if (d.locationUnavailable) return `location unavailable (${d.locationUnavailable})`;
+  return `at ${d.jsonPath ?? "$"} (byte ${d.byteOffset ?? 0})`;
+}
+
 /** One stderr line per recorded turn in serve mode. */
 export function formatTurnLine(turn: TurnRecord): string {
   const d = turn.diagnosis;
@@ -86,7 +92,7 @@ export function formatExitSummary(turns: TurnRecord[], uiUrl: string): string {
   if (worst) {
     const reread = formatReread(worst.diagnosis);
     lines.push(
-      `[kvdiff] Worst break: Turn #${worst.turnIndex} (${worst.diagnosis.kind}) at ${worst.diagnosis.jsonPath ?? "$"} (byte ${worst.diagnosis.byteOffset ?? 0}) -> ${worst.diagnosis.wastedUsd === null ? "price unknown" : `-$${worst.diagnosis.wastedUsd.toFixed(2)}`}${reread ? `, ${reread}` : ""}`
+      `[kvdiff] Worst break: Turn #${worst.turnIndex} (${worst.diagnosis.kind}) ${formatLocation(worst.diagnosis)} -> ${worst.diagnosis.wastedUsd === null ? "price unknown" : `-$${worst.diagnosis.wastedUsd.toFixed(2)}`}${reread ? `, ${reread}` : ""}`
     );
   }
   lines.push(`[kvdiff] Inspect waterfall: ${uiUrl}`);

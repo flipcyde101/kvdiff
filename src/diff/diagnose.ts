@@ -1,4 +1,12 @@
-import type { CacheBreakKind, CacheDiagnosis, ProviderKind, TokenUsage, TurnRecord } from "../types.js";
+import type {
+  BodyStatus,
+  CacheBreakKind,
+  CacheDiagnosis,
+  LocationUnavailableReason,
+  ProviderKind,
+  TokenUsage,
+  TurnRecord,
+} from "../types.js";
 import { findByteLcp } from "./lcp.js";
 import { byteOffsetToJsonPath } from "./jsonpath.js";
 import { findSectionBreak, type BreakSection } from "./sections.js";
@@ -193,6 +201,34 @@ export function anthropicMinCacheTokens(model: string): number {
   return 1_024;
 }
 
+const UNAVAILABLE_TEXT: Record<LocationUnavailableReason, string> = {
+  not_stored: "was not stored (privacy mode, --no-store-body)",
+  evicted: "was dropped from kvdiff's in-memory cache of recent bodies (privacy mode, --no-store-body)",
+  restarted: "was recorded by an earlier kvdiff run and privacy mode keeps bodies only in memory",
+  pruned: "was cleared by kvdiff prune",
+  decode_failed: "could not be decoded from the database",
+  missing: "is not in the database",
+};
+
+function reasonFromBodyStatus(status: BodyStatus | undefined): LocationUnavailableReason {
+  if (status === "not_stored" || status === "pruned" || status === "decode_failed") return status;
+  return "missing";
+}
+
+/**
+ * Why the baseline body cannot be compared, or null when it can. An explicit reason from the
+ * caller (the proxy knows about its in-memory cache) wins; otherwise an empty body is explained
+ * by the turn's stored body status.
+ */
+function baselineBodyUnavailable(
+  prevTurn: TurnRecord,
+  explicit: LocationUnavailableReason | null | undefined
+): LocationUnavailableReason | null {
+  if (explicit) return explicit;
+  if (prevTurn.rawRequestBody.length > 0) return null;
+  return reasonFromBodyStatus(prevTurn.bodyStatus);
+}
+
 /** Why a turn could not be measured, naming the counters the provider left out. */
 function usageUnavailableSummary(usage: TokenUsage): string {
   const missing = missingCounters(usage);
@@ -213,6 +249,11 @@ export function diagnoseCacheBreak(params: {
   currModel: string;
   currTimestampMs: number;
   currUsage: TokenUsage;
+  /**
+   * The baseline's request body is not available (and why). When set, or when the baseline body is
+   * empty, no byte comparison is run: the diagnosis uses token counts and timing only.
+   */
+  prevBodyUnavailable?: LocationUnavailableReason | null;
 }): CacheDiagnosis {
   const { provider, prevTurn, currBody, currModel, currTimestampMs, currUsage } = params;
 
@@ -265,11 +306,24 @@ export function diagnoseCacheBreak(params: {
     };
   }
 
-  const prevBuf = Buffer.from(prevTurn.rawRequestBody, "utf8");
-  const prevObj = safeJsonParse(prevTurn.rawRequestBody);
-  const located: LocatedBreak =
-    findSectionBreak(provider, prevBuf, currBody, prevObj ?? undefined, currObj ?? undefined) ??
-    locateRawBreak(prevBuf, currBody);
+  const unavailable = baselineBodyUnavailable(prevTurn, params.prevBodyUnavailable);
+  const prevBuf = unavailable ? Buffer.alloc(0) : Buffer.from(prevTurn.rawRequestBody, "utf8");
+  const prevObj = unavailable ? null : safeJsonParse(prevTurn.rawRequestBody);
+  // Comparing against an empty or missing body would invent a location, so none is reported.
+  const located: LocatedBreak = unavailable
+    ? {
+        section: null,
+        byteOffset: null,
+        jsonPath: null,
+        prevSnippet: "",
+        currSnippet: "",
+        prevHighlightOffset: null,
+        currHighlightOffset: null,
+        appendOnly: false,
+        stablePrefixBytes: 0,
+      }
+    : (findSectionBreak(provider, prevBuf, currBody, prevObj ?? undefined, currObj ?? undefined) ??
+      locateRawBreak(prevBuf, currBody));
 
   const isLocal = provider === "local-openai";
 
@@ -294,6 +348,7 @@ export function diagnoseCacheBreak(params: {
     prevTurnIndex: prevTurn.turnIndex,
     cacheHitRate,
     pricingKnown,
+    ...(unavailable ? { locationUnavailable: unavailable } : {}),
   };
 
   if (isHealthyHit) {
@@ -333,7 +388,12 @@ export function diagnoseCacheBreak(params: {
   const where = `${located.jsonPath ?? "$"} (byte ${located.byteOffset ?? 0})`;
 
   let kind: CacheBreakKind = "UNKNOWN";
-  let summary = lead(`Cache miss at ${where}.`);
+  let summary = unavailable
+    ? lead(
+        `Cache miss; location unavailable (${unavailable}): baseline turn #${prevTurn.turnIndex}'s request body ` +
+          `${UNAVAILABLE_TEXT[unavailable]}, so the prompts could not be compared byte by byte. Token counts are measured.`
+      )
+    : lead(`Cache miss at ${where}.`);
   let fullReprocess = false;
 
   const effectiveTtl = cacheTtlMs(provider, currObj ?? prevObj);

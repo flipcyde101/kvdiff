@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import { gunzipSync, gzipSync } from "node:zlib";
-import type { CacheDiagnosis, CostStatus, ProviderKind, SessionSummary, TokenUsage, TurnRecord, TurnSummary } from "./types.js";
+import type { BodyStatus, CacheDiagnosis, CostStatus, ProviderKind, SessionSummary, TokenUsage, TurnRecord, TurnSummary } from "./types.js";
 import { extractConversationFingerprint, type ConversationFingerprint } from "./diff/thread.js";
 import { costStatusFor, estimateCost, isCostAvailable } from "./pricing.js";
 
@@ -30,6 +30,10 @@ interface RawTurnSummaryRow {
   /** NULL on rows recorded before request-start tracking. */
   request_started_ms?: number | null;
   response_id?: string | null;
+  /** NULL on rows recorded before body status was tracked. */
+  body_status?: string | null;
+  /** 1 when a plain or compressed body is stored. */
+  has_body?: number | null;
 }
 
 interface RawTurnRow extends RawTurnSummaryRow {
@@ -44,7 +48,8 @@ interface RawTurnRow extends RawTurnSummaryRow {
 /** Turn columns every hydrated TurnSummary needs (no request body). */
 const TURN_COLUMNS = `id, session_id, turn_index, timestamp_ms, provider, endpoint, model,
         status_code, latency_ms, healed, heal_changes_json, usage_json,
-        cost_usd, cost_status, diagnosis_json, request_started_ms, response_id`;
+        cost_usd, cost_status, diagnosis_json, request_started_ms, response_id, body_status,
+        (length(raw_request_body) > 0 OR COALESCE(length(raw_request_body_gz), 0) > 0) AS has_body`;
 
 const HIT_RATE_TURN = "t.break_kind NOT IN ('FIRST_TURN', 'USAGE_UNAVAILABLE')";
 
@@ -179,6 +184,7 @@ export class KvStore {
         response_id TEXT,
         previous_response_id TEXT,
         request_started_ms INTEGER,
+        body_status TEXT,
         FOREIGN KEY (session_id) REFERENCES sessions(id)
       );
 
@@ -243,6 +249,9 @@ export class KvStore {
     }
     if (!existing.has("request_started_ms")) {
       this.db.exec("ALTER TABLE turns ADD COLUMN request_started_ms INTEGER;");
+    }
+    if (!existing.has("body_status")) {
+      this.db.exec("ALTER TABLE turns ADD COLUMN body_status TEXT;");
     }
     const version = Number((this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version);
     if (version < 1) {
@@ -375,8 +384,8 @@ export class KvStore {
         raw_request_body, raw_request_body_gz,
         explicit_key, first_user_hash, system_hash, message_count,
         cache_read_cost_usd, cache_write_cost_usd, uncached_input_cost_usd, cost_status,
-        response_id, previous_response_id, request_started_ms
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        response_id, previous_response_id, request_started_ms, body_status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const res = stmt.run(
       turn.sessionId,
@@ -408,7 +417,8 @@ export class KvStore {
       costStatus,
       turn.responseId ?? null,
       fp.previousResponseId ?? null,
-      turn.requestStartedMs ?? null
+      turn.requestStartedMs ?? null,
+      persistBody ? "stored" : "not_stored"
     );
 
     return {
@@ -417,6 +427,7 @@ export class KvStore {
       costUsd,
       costStatus,
       diagnosis,
+      bodyStatus: persistBody ? "stored" : "not_stored",
     };
   }
 
@@ -711,7 +722,7 @@ export class KvStore {
       if (rows.length > 0) {
         const res = this.db
           .prepare(
-            "UPDATE turns SET raw_request_body = '', raw_request_body_gz = NULL WHERE id IN (SELECT value FROM json_each(?))"
+            "UPDATE turns SET raw_request_body = '', raw_request_body_gz = NULL, body_status = 'pruned' WHERE id IN (SELECT value FROM json_each(?))"
           )
           .run(JSON.stringify(rows.map((r) => Number(r.id))));
         bodiesCleared = Number(res.changes ?? 0);
@@ -882,7 +893,19 @@ function hydrateTurnSummary(row: RawTurnSummaryRow): TurnSummary {
       ? { requestStartedMs: Number(row.request_started_ms) }
       : {}),
     responseId: row.response_id ?? null,
+    bodyStatus: bodyStatusOf(row),
   };
+}
+
+const BODY_STATUSES: ReadonlySet<string> = new Set(["stored", "not_stored", "pruned", "decode_failed", "missing"]);
+
+function bodyStatusOf(row: RawTurnSummaryRow): BodyStatus {
+  const hasBody = Number(row.has_body ?? 0) === 1;
+  if (row.body_status && BODY_STATUSES.has(row.body_status)) {
+    // A row marked stored whose body is empty was cleared by an older kvdiff prune.
+    return row.body_status === "stored" && !hasBody ? "pruned" : (row.body_status as BodyStatus);
+  }
+  return hasBody ? "stored" : "missing";
 }
 
 /** The stored request body, or null when a gzip body cannot be decoded. */
@@ -897,13 +920,13 @@ function decodeStoredBody(plain: string, gz: Uint8Array | null | undefined): str
   return plain;
 }
 
-function hydrateRawBody(row: RawTurnRow): string {
-  return decodeStoredBody(row.raw_request_body, row.raw_request_body_gz) ?? row.raw_request_body;
-}
 
 function hydrateTurn(row: RawTurnRow): TurnRecord {
-  return {
-    ...hydrateTurnSummary(row),
-    rawRequestBody: hydrateRawBody(row),
-  };
+  const summary = hydrateTurnSummary(row);
+  const decoded = decodeStoredBody(row.raw_request_body, row.raw_request_body_gz);
+  if (decoded === null) {
+    // Never hand out compressed bytes or a stale plain column as the request body.
+    return { ...summary, rawRequestBody: "", bodyStatus: "decode_failed" };
+  }
+  return { ...summary, rawRequestBody: decoded };
 }

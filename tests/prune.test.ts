@@ -124,7 +124,12 @@ describe("prune (H7)", () => {
       const store = new KvStore(dbPath);
       const beforeSummaries = store.getSessionTurnSummaries("old");
       store.pruneBodies({ keepPerSession: 0 });
-      expect(store.getSessionTurnSummaries("old")).toEqual(beforeSummaries);
+      const after = store.getSessionTurnSummaries("old");
+      // Only the body status changes, so a later diagnosis knows why the body is gone.
+      expect(after.map((t) => t.bodyStatus)).toEqual(["pruned", "pruned", "pruned"]);
+      expect(after.map(({ bodyStatus: _b, ...rest }) => rest)).toEqual(
+        beforeSummaries.map(({ bodyStatus: _b, ...rest }) => rest)
+      );
       expect(store.listSessions()).toHaveLength(3);
       store.close();
     });

@@ -111,6 +111,13 @@ export function DiffInspector({ turn }: Props) {
         </p>
       )}
 
+      {d.locationUnavailable && (
+        <p class="snip-hidden">
+          Break location unavailable ({d.locationUnavailable}): the baseline turn's request body was not available, so
+          kvdiff did not compare bytes. The kind and token counts above come from usage and timing only.
+        </p>
+      )}
+
       {d.excerptRedacted && !d.prevSnippet && !d.currSnippet && d.byteOffset !== null && (
         <p class="snip-hidden">
           {d.excerptRedacted === "privacy"

@@ -14,7 +14,7 @@ import { extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { hostname as osHostname, networkInterfaces } from "node:os";
 import type { KvStore } from "../store.js";
-import type { ProviderKind, TokenUsage, TurnRecord } from "../types.js";
+import type { LocationUnavailableReason, ProviderKind, TokenUsage, TurnRecord } from "../types.js";
 import { detectProvider } from "../providers/detect.js";
 import { parseAnthropicUsage } from "../providers/anthropic.js";
 import { parseOpenAiUsage } from "../providers/openai.js";
@@ -523,6 +523,8 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
   // In-memory rolling cache of the most recent raw body per turnId when --no-store-body is enabled
   const ephemeralBodies = new Map<number, string>();
   const MAX_EPHEMERAL_BODIES = 32;
+  // First turn this proxy kept in memory: an older privacy-mode turn was recorded by an earlier run.
+  let firstEphemeralTurnId: number | null = null;
 
   const broadcastEvent = (payload: unknown): void => {
     const msg = `data: ${JSON.stringify(payload)}\n\n`;
@@ -870,6 +872,11 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
                     rawPrevTurn && !rawPrevTurn.rawRequestBody && ephemeralBodies.has(rawPrevTurn.id)
                       ? { ...rawPrevTurn, rawRequestBody: ephemeralBodies.get(rawPrevTurn.id)! }
                       : rawPrevTurn;
+                  let prevBodyUnavailable: LocationUnavailableReason | null = null;
+                  if (prevTurn && !prevTurn.rawRequestBody && prevTurn.bodyStatus === "not_stored") {
+                    prevBodyUnavailable =
+                      firstEphemeralTurnId !== null && prevTurn.id >= firstEphemeralTurnId ? "evicted" : "restarted";
+                  }
                   const diagnosis = diagnoseCacheBreak({
                     provider,
                     prevTurn,
@@ -878,6 +885,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
                     currModel: model,
                     currTimestampMs: nowMs,
                     currUsage: usage,
+                    prevBodyUnavailable,
                   });
                   const { costUsd } = estimateCost(model, usage, prevTurn?.usage.totalPromptTokens ?? 0, {
                     provider,
@@ -906,6 +914,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
               );
 
               if (opts.noStoreBody) {
+                firstEphemeralTurnId ??= turn.id;
                 ephemeralBodies.set(turn.id, rawBodyStr);
                 if (ephemeralBodies.size > MAX_EPHEMERAL_BODIES) {
                   const oldest = ephemeralBodies.keys().next().value;
