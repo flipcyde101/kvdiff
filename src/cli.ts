@@ -250,6 +250,8 @@ Share reports (report --format md|html):
   output_exists, excerpts_unavailable, write_failed); under --json as {"error":{"code":...}}, and
   success prints {"schemaVersion":2,"format","sessionId","path","bytes","redacted","excerpts",
   "excerptsIncluded","excerptCount"}: "redacted":false and "excerpts":"raw" with --include-excerpts.
+  A file is written to a temporary file first and then moved into place, so a failed write leaves
+  any earlier report untouched.
 
 Prune rules:
   kvdiff prune [--older-than <dur>]

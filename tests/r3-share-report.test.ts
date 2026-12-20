@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildShareModel, publicModelLabel, renderHtml, renderMarkdown } from "../src/report/share.js";
@@ -286,6 +286,48 @@ describe("A14: every requested excerpt is included", () => {
     const md = renderMarkdown(build(session({ breakCount: 21 }), turns, true));
     expect((md.match(/<details><summary>Turn \d+ excerpt/g) ?? []).length).toBe(21);
     expect(md).toContain("curr-22");
+  });
+});
+
+describe("A10: a failed write never destroys the previous report", () => {
+  const turns = [turn(1, { kind: "FIRST_TURN", cacheHitRate: 0 })];
+  const opts = (outPath: string, force: boolean) => ({ format: "md" as const, outPath, force, includeExcerpts: false, version: "9.9.9" });
+
+  it("keeps the old file when a forced overwrite fails, and leaves no temp file", () => {
+    const dir = tempDir();
+    const out = join(dir, "r.md");
+    writeFileSync(out, "previous good report");
+    const failing = {
+      writeFile: (path: string, data: string) => {
+        writeFileSync(path, data.slice(0, 5));
+        throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+      },
+    };
+    expect(() => exportShareReport({ session: session(), turns }, { ...opts(out, true), io: failing })).toThrow(/write_failed|no space/);
+    expect(readFileSync(out, "utf8")).toBe("previous good report");
+    expect(readdirSync(dir)).toEqual(["r.md"]);
+
+    const ok = exportShareReport({ session: session(), turns }, opts(out, true));
+    expect(ok.path).toBe(out);
+    expect(readFileSync(out, "utf8")).toContain("kvdiff cache report");
+  });
+
+  it("a failed first write leaves nothing behind, so a plain retry works", () => {
+    const dir = tempDir();
+    const out = join(dir, "new.md");
+    const failing = {
+      writeFile: () => {
+        throw Object.assign(new Error("EIO"), { code: "EIO" });
+      },
+    };
+    expect(() => exportShareReport({ session: session(), turns }, { ...opts(out, false), io: failing })).toThrow();
+    expect(existsSync(out)).toBe(false);
+    expect(readdirSync(dir)).toEqual([]);
+    exportShareReport({ session: session(), turns }, opts(out, false));
+    expect(existsSync(out)).toBe(true);
+    // Exclusive creation still holds without --force.
+    expect(() => exportShareReport({ session: session(), turns }, opts(out, false))).toThrow(/already exists/);
+    expect(readdirSync(dir)).toEqual(["new.md"]);
   });
 });
 
