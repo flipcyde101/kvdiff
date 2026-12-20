@@ -239,6 +239,11 @@ function cacheMeasured(t: TurnSummary): boolean {
 
 /** Inspector loss figure: dollars, re-read tokens, "none" for a measured zero, else "unknown". */
 export function turnLossLabel(t: TurnSummary): string {
+  const figure = lossFigure(t);
+  return isIncompleteTurn(t) && figure !== "none" && figure !== "unknown" ? `~${figure} · partial` : figure;
+}
+
+function lossFigure(t: TurnSummary): string {
   const d = t.diagnosis;
   if (d.wastedUsd !== null && d.wastedUsd > 0) return formatUsd(d.wastedUsd);
   const tokens = d.wastedTokens ?? 0;

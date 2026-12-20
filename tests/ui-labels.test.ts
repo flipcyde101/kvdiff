@@ -256,6 +256,7 @@ describe("N5: incomplete generations", () => {
     expect(costLabel(failed("provider_error"))).toBe("~$0.0100 lost");
     expect(turnCostLabel(failed("unterminated"))).toEqual({ text: "$0.0200", note: "partial usage, generation incomplete" });
     expect(hitLabel(failed("complete"))).toEqual({ text: "40%", tone: "hot" });
+    expect(turnLossLabel(failed("provider_error"))).toBe("~$0.0100 · partial");
   });
 });
 
