@@ -297,6 +297,8 @@ function foldTurn(agg: LiveAggregate, t: FoldedTurn): void {
 export class KvStore {
   private readonly db: DatabaseSync;
   private readonly liveAggregates = new Map<string, LiveAggregate>();
+  /** PRAGMA data_version when the live aggregates were last known current (see getLiveSessionSummary). */
+  private dataVersion = -1;
 
   constructor(dbPath: string) {
     if (dbPath !== ":memory:") {
@@ -987,6 +989,13 @@ export class KvStore {
    * wrote (detected by row id) trigger one fresh aggregation.
    */
   getLiveSessionSummary(sessionId: string): SessionSummary | null {
+    // PRAGMA data_version changes when another connection commits anything (a delete, a prune, an
+    // edit), which a new-row check cannot see; every cached aggregate is then rebuilt on demand.
+    const dataVersion = Number((this.db.prepare("PRAGMA data_version").get() as { data_version: number }).data_version);
+    if (dataVersion !== this.dataVersion) {
+      this.liveAggregates.clear();
+      this.dataVersion = dataVersion;
+    }
     let agg = this.liveAggregates.get(sessionId);
     if (agg) {
       // `+session_id` keeps SQLite on the rowid range (new rows only) instead of the session index.
