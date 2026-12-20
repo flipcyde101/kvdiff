@@ -534,9 +534,12 @@ export function diagnoseCacheBreak(params: {
   const isLocal = provider === "local-openai";
 
   const totalPrompt = effectivePromptTokens(currUsage);
-  const lostTokens =
-    expectedCacheable > 0 ? Math.max(0, Math.min(expectedCacheable, totalPrompt) - currUsage.cacheReadTokens) : 0;
-  const allowedLoss = Math.max(LOSS_FLOOR_TOKENS[provider], Math.round(expectedCacheable * LOSS_FRACTION));
+  // What this request could have read from cache: no more than the previous prompt, and no more
+  // than its own. The loss, its tolerated margin and "partial" are all measured against it (N07):
+  // scaled by the previous prompt alone, a prompt that shrank would be allowed to lose all of itself.
+  const comparableTokens = Math.min(expectedCacheable, totalPrompt);
+  const lostTokens = expectedCacheable > 0 ? Math.max(0, comparableTokens - currUsage.cacheReadTokens) : 0;
+  const allowedLoss = Math.max(LOSS_FLOOR_TOKENS[provider], Math.round(comparableTokens * LOSS_FRACTION));
 
   const isHealthyHit =
     currUsage.cacheReadTokens > 0 && (expectedCacheable === 0 || lostTokens <= allowedLoss);
@@ -665,10 +668,10 @@ export function diagnoseCacheBreak(params: {
   }
 
   // "Partial" only when a meaningful share survived; 22 of 2,737 tokens is a miss.
-  const partial = expectedCacheable > 0 && currUsage.cacheReadTokens >= expectedCacheable * LOCAL_DROPPED_FRACTION;
+  const partial = comparableTokens > 0 && currUsage.cacheReadTokens >= comparableTokens * LOCAL_DROPPED_FRACTION;
   const reread =
     wastedTokens > 0
-      ? ` Re-read ${fmtInt(wastedTokens)} of ${fmtInt(Math.min(expectedCacheable, totalPrompt))} previously cached tokens${wastedMs !== null ? ` (${formatSeconds(wastedMs)})` : ""}.`
+      ? ` Re-read ${fmtInt(wastedTokens)} of ${fmtInt(comparableTokens)} previously cached tokens${wastedMs !== null ? ` (${formatSeconds(wastedMs)})` : ""}.`
       : "";
   const lead = (text: string): string => (partial ? `Partial hit: ${text}` : text);
   const where = `${located.jsonPath ?? "$"} (byte ${located.byteOffset ?? 0})`;
@@ -797,7 +800,7 @@ export function diagnoseCacheBreak(params: {
           `shorter-lived part likely expired. Uncertain: the provider does not report which breakpoint it served.`
       );
     } else if (isLocal) {
-      const dropped = expectedCacheable > 0 && currUsage.cacheReadTokens < expectedCacheable * LOCAL_DROPPED_FRACTION;
+      const dropped = comparableTokens > 0 && currUsage.cacheReadTokens < comparableTokens * LOCAL_DROPPED_FRACTION;
       if (dropped) {
         kind = "SLOT_EVICTED";
         summary =
