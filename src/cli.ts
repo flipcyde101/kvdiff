@@ -44,6 +44,7 @@ export interface ParsedArgs {
   upstreamOpenAiIsClientBase?: boolean;
   upstreamGemini?: string;
   upstreamLocal?: string;
+  routePrefix?: string;
   wrappedCommand: string[];
 }
 
@@ -144,6 +145,8 @@ Options:
   --upstream-openai <url>         Override OpenAI API base URL
   --upstream-gemini <url>         Override Google Gemini / Antigravity API base URL
   --upstream-local <url>          Route OpenAI-compatible traffic to local llama.cpp/vLLM
+  --route-prefix <path>           Path clients put before provider routes (e.g. /gw for /gw/v1/messages);
+                                  only exact generation routes are recorded, everything else streams through
   -v, --version                   Show version
   -h, --help                      Show this help
 
@@ -295,6 +298,8 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env):
       parsed.upstreamGemini = requireValue("--upstream-gemini", ++i);
     } else if (arg === "--upstream-local") {
       parsed.upstreamLocal = requireValue("--upstream-local", ++i);
+    } else if (arg === "--route-prefix") {
+      parsed.routePrefix = requireValue("--route-prefix", ++i);
     } else if (arg.startsWith("-")) {
       throw new Error(`Unknown option: ${arg}. Run "kvdiff --help" for usage.`);
     }
@@ -730,6 +735,7 @@ export async function main(
         upstreamOpenAi: args.upstreamOpenAi,
         upstreamGemini: args.upstreamGemini,
         upstreamLocal: args.upstreamLocal,
+        routePrefix: args.routePrefix,
         onTurnRecorded: (turn) => {
           process.stderr.write(`${formatTurnLine(turn)}\n`);
         },
@@ -771,6 +777,7 @@ export async function main(
       upstreamOpenAiIsClientBase: args.upstreamOpenAiIsClientBase,
       upstreamGemini: args.upstreamGemini,
       upstreamLocal: args.upstreamLocal,
+      routePrefix: args.routePrefix,
     });
 
     try {

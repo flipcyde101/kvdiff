@@ -57,6 +57,12 @@ export interface ProxyServerOptions {
   upstreamOpenAiIsClientBase?: boolean;
   upstreamGemini?: string;
   upstreamLocal?: string;
+  /**
+   * Optional path clients put in front of the provider routes, e.g. `/gw` when clients call
+   * `http://127.0.0.1:4318/gw/v1/chat/completions`. The path is forwarded as sent; it only lets
+   * kvdiff recognize the generation route behind it.
+   */
+  routePrefix?: string;
   uiDir?: string;
   /**
    * Access token for the session API (`/__kvdiff/api/*`). Defaults to a fresh random token per
@@ -92,18 +98,38 @@ const MIME_TYPES: Record<string, string> = {
   ".txt": "text/plain; charset=utf-8",
 };
 
-const OPENAI_GENERATION_PATH_RE = /(?:^|\/)(?:chat\/completions|responses|completions|completion)$/i;
-const GEMINI_GENERATION_PATH_RE = /\/models\/[^/]+:(?:generateContent|streamGenerateContent)$/i;
+/**
+ * Generation routes kvdiff records, matched against the whole request path (after an optional
+ * configured route prefix), never by suffix:
+ * - anthropic: `/v1/messages`
+ * - openai: `[/v1]/chat/completions`, `[/v1]/responses`, `[/v1]/completions`
+ * - local-openai: the OpenAI routes plus llama.cpp's native `/completion`
+ * - gemini: `/{v1,v1beta,v1alpha}/models/<model>:{generateContent,streamGenerateContent}`, also with
+ *   the Vertex AI `projects/<p>/locations/<l>/publishers/google/` segment before `models/`
+ */
+const GENERATION_ROUTES: Record<ProviderKind, RegExp> = {
+  anthropic: /^\/v1\/messages$/,
+  openai: /^(?:\/v1)?\/(?:chat\/completions|responses|completions)$/,
+  "local-openai": /^(?:\/v1)?\/(?:chat\/completions|responses|completions)$|^\/completion$/,
+  gemini:
+    /^\/v1(?:beta|alpha)?\/(?:projects\/[^/]+\/locations\/[^/]+\/publishers\/google\/)?models\/[^/:]+:(?:generateContent|streamGenerateContent)$/,
+};
 
-export function isGenerationEndpoint(provider: ProviderKind, pathname: string): boolean {
-  const clean = pathname.replace(/\/+$/, "") || "/";
-  if (provider === "anthropic") {
-    return /(?:^|\/)messages$/i.test(clean);
-  }
-  if (provider === "gemini") {
-    return GEMINI_GENERATION_PATH_RE.test(clean);
-  }
-  return OPENAI_GENERATION_PATH_RE.test(clean);
+function normalizeRoutePrefix(prefix: string | undefined): string {
+  const trimmed = (prefix ?? "").trim().replace(/\/+$/, "");
+  if (!trimmed) return "";
+  return trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+}
+
+/**
+ * True when `pathname` is one of the provider's generation routes. `routePrefix` is an optional
+ * path that clients put in front of the routes (e.g. `/gw` for `/gw/v1/chat/completions`).
+ */
+export function isGenerationEndpoint(provider: ProviderKind, pathname: string, routePrefix?: string): boolean {
+  let clean = pathname.replace(/\/+$/, "") || "/";
+  const prefix = normalizeRoutePrefix(routePrefix);
+  if (prefix && clean.startsWith(`${prefix}/`)) clean = clean.slice(prefix.length);
+  return GENERATION_ROUTES[provider].test(clean);
 }
 
 function normalizeIncomingUrl(rawUrl: string): { pathname: string; search: string; normalized: string } {
@@ -560,6 +586,73 @@ function resolveUpstreamBase(provider: ProviderKind, opts: ProxyServerOptions): 
   return opts.upstreamOpenAi ?? "https://api.openai.com";
 }
 
+function buildForwardHeaders(
+  incoming: http.IncomingHttpHeaders,
+  upstreamUrl: URL,
+  bodyRewritten: boolean
+): Record<string, string | string[]> {
+  const headers: Record<string, string | string[]> = {};
+  for (const [k, v] of Object.entries(incoming)) {
+    if (v === undefined) continue;
+    const lower = k.toLowerCase();
+    if (HOP_BY_HOP_HEADERS.has(lower)) continue;
+    if (lower === "x-kvdiff-session") continue;
+    if (bodyRewritten && (lower === "content-encoding" || lower === "content-length")) continue;
+    headers[k] = v;
+  }
+  headers["host"] = upstreamUrl.host;
+  return headers;
+}
+
+function buildResponseHeaders(incoming: http.IncomingHttpHeaders): Record<string, string | string[]> {
+  const headers: Record<string, string | string[]> = {};
+  for (const [k, v] of Object.entries(incoming)) {
+    if (v === undefined) continue;
+    if (HOP_BY_HOP_HEADERS.has(k.toLowerCase())) continue;
+    headers[k] = v;
+  }
+  return headers;
+}
+
+/**
+ * Non-generation traffic (files, batches, embeddings, model lists, anything unknown): stream the
+ * request and response straight through with no buffering, size limit, inspection or recording.
+ */
+function forwardUnchanged(req: http.IncomingMessage, res: http.ServerResponse, upstreamUrl: URL): void {
+  const transport = upstreamUrl.protocol === "https:" ? https : http;
+  const upstreamReq = transport.request(
+    upstreamUrl,
+    { method: req.method, headers: buildForwardHeaders(req.headers, upstreamUrl, false) },
+    (upstreamRes) => {
+      res.writeHead(upstreamRes.statusCode ?? 502, buildResponseHeaders(upstreamRes.headers));
+      upstreamRes.pipe(res);
+      const cut = (err?: Error) => {
+        if (!res.destroyed) res.destroy(err);
+      };
+      upstreamRes.on("error", cut);
+      upstreamRes.on("aborted", () => cut());
+      upstreamRes.on("close", () => {
+        if (!upstreamRes.complete) cut();
+      });
+    }
+  );
+  res.on("close", () => {
+    if (!res.writableFinished) upstreamReq.destroy();
+  });
+  req.on("error", () => upstreamReq.destroy());
+  upstreamReq.on("error", (err) => {
+    if (!res.headersSent) {
+      res.writeHead(502, { "content-type": "application/json" });
+      if (!res.writableEnded) {
+        res.end(JSON.stringify({ error: "kvdiff_upstream_error", message: err.message }));
+      }
+    } else if (!res.destroyed) {
+      res.destroy(err);
+    }
+  });
+  req.pipe(upstreamReq);
+}
+
 export async function createProxyServer(opts: ProxyServerOptions): Promise<{
   server: http.Server;
   url: string;
@@ -734,6 +827,21 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
 
       // Reverse proxy LLM API traffic
       const startedAt = Date.now();
+      const provider = detectProvider(normalized, req.headers, Boolean(opts.upstreamLocal));
+      const upstreamBase = resolveUpstreamBase(provider, opts);
+      const upstreamUrl = buildUpstreamUrl(
+        upstreamBase,
+        pathname,
+        search,
+        provider === "openai" && Boolean(opts.upstreamOpenAiIsClientBase)
+      );
+
+      // Everything except a provider's generation routes streams through unbuffered and unrecorded.
+      if (req.method !== "POST" || !isGenerationEndpoint(provider, pathname, opts.routePrefix)) {
+        forwardUnchanged(req, res, upstreamUrl);
+        return;
+      }
+
       const { buf: rawReqBuf, truncated: reqTruncated } = await readStreamToBuffer(req, maxRequestBytes);
       if (reqTruncated) {
         res.writeHead(413, { "content-type": "application/json; charset=utf-8" });
@@ -752,14 +860,6 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
       if (!inspectable) {
         logSkippedInspection(`${req.method} ${pathname}`, `request_${reqDecoded.reason}`, describeDecodeFailure(reqDecoded));
       }
-      const provider = detectProvider(normalized, req.headers, Boolean(opts.upstreamLocal));
-      const upstreamBase = resolveUpstreamBase(provider, opts);
-      const upstreamUrl = buildUpstreamUrl(
-        upstreamBase,
-        pathname,
-        search,
-        provider === "openai" && Boolean(opts.upstreamOpenAiIsClientBase)
-      );
 
       const sessionHeader = req.headers["x-kvdiff-session"];
       const sessionId =
@@ -774,7 +874,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
 
       const anyHealEnabled = Boolean(opts.heal || opts.healCacheKey || opts.healTimestamps);
       // Mutations apply only to supported generation calls; all other traffic is forwarded byte-for-byte
-      if (anyHealEnabled && inspectReqBuf.length > 0 && req.method === "POST" && isGenerationEndpoint(provider, pathname)) {
+      if (anyHealEnabled && inspectReqBuf.length > 0) {
         let baselineBody: string | undefined;
         if (opts.healTimestamps) {
           const preFp = extractConversationFingerprint(provider, inspectReqBuf);
@@ -801,16 +901,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
         }
       }
 
-      const forwardHeaders: Record<string, string | string[]> = {};
-      for (const [k, v] of Object.entries(req.headers)) {
-        if (v === undefined) continue;
-        const lower = k.toLowerCase();
-        if (HOP_BY_HOP_HEADERS.has(lower)) continue;
-        if (lower === "x-kvdiff-session") continue;
-        if (healed && (lower === "content-encoding" || lower === "content-length")) continue;
-        forwardHeaders[k] = v;
-      }
-      forwardHeaders["host"] = upstreamUrl.host;
+      const forwardHeaders = buildForwardHeaders(req.headers, upstreamUrl, healed);
       if (healed) {
         forwardHeaders["content-length"] = String(forwardReqBuf.length);
       }
@@ -823,14 +914,8 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
           headers: forwardHeaders,
         },
         (upstreamRes) => {
-          const respHeaders: Record<string, string | string[]> = {};
-          for (const [k, v] of Object.entries(upstreamRes.headers)) {
-            if (v === undefined) continue;
-            if (HOP_BY_HOP_HEADERS.has(k.toLowerCase())) continue;
-            respHeaders[k] = v;
-          }
           const statusCode = upstreamRes.statusCode ?? 502;
-          res.writeHead(statusCode, respHeaders);
+          res.writeHead(statusCode, buildResponseHeaders(upstreamRes.headers));
 
           const contentType = String(upstreamRes.headers["content-type"] ?? "").toLowerCase();
           const isSse = contentType.includes("text/event-stream");
@@ -887,8 +972,8 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
               if (upstreamErrored || !upstreamRes.complete) {
                 return;
               }
-              // Only inspect and persist explicit generation endpoints on POST
-              if (req.method !== "POST" || recordedReqBuf.length === 0 || !isGenerationEndpoint(provider, pathname)) {
+              // Nothing to inspect (e.g. a request body that could not be decoded)
+              if (recordedReqBuf.length === 0) {
                 return;
               }
               // Skip failed upstream responses so 429/500 errors don't pollute turn baselines
