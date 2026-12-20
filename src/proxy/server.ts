@@ -880,6 +880,9 @@ function generationStatusOf(outcome: StreamOutcome): GenerationStatus {
   return outcome.terminal ? "complete" : "unterminated";
 }
 
+/** B03: how many pending entries parent waits have inspected (a test counter, never reset here). */
+export const parentWaitStats = { candidateChecks: 0 };
+
 /** Largest backward clock step (ms) the arrival clock rides out instead of following. */
 const ARRIVAL_BACKSTEP_LIMIT_MS = 1_000;
 
@@ -1206,12 +1209,15 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
   const pendingRecordings = new Set<Promise<void>>();
   // The same pending recordings by session (with their arrival order) and by provider response ID
   // once a stream reveals it, so a continuation can wait for its own parent and nothing else.
-  // M6: each entry keeps its provider and revealed response ID, so a recording that cannot produce
-  // a continuation's parent (another provider, or a different ID already revealed) is never awaited.
+  // M6: each entry keeps its provider, its recognized operation and its revealed response ID, so a
+  // recording that cannot produce a continuation's parent (another provider, another operation, or
+  // a different ID already revealed) is never awaited.
   interface PendingEntry {
     seq: number;
     provider: ProviderKind;
+    operation: HealOperation | null;
     responseId: string | null;
+    settled: boolean;
     done: Promise<void>;
   }
   const pendingBySession = new Map<string, Set<PendingEntry>>();
@@ -1229,12 +1235,13 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
   let pendingSeq = 0;
   const trackPendingRecording = (
     sessionId: string,
-    provider: ProviderKind
+    provider: ProviderKind,
+    operation: HealOperation | null
   ): { seq: number; settle: () => void; registerResponseId: (id: string | null) => void } => {
     let finish!: () => void;
     const pending = new Promise<void>((r) => (finish = r));
     pendingRecordings.add(pending);
-    const entry: PendingEntry = { seq: ++pendingSeq, provider, responseId: null, done: pending };
+    const entry: PendingEntry = { seq: ++pendingSeq, provider, operation, responseId: null, settled: false, done: pending };
     const sessionSet = pendingBySession.get(sessionId) ?? new Set<PendingEntry>();
     sessionSet.add(entry);
     pendingBySession.set(sessionId, sessionSet);
@@ -1254,6 +1261,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
       settle: () => {
         if (settled) return;
         settled = true;
+        entry.settled = true;
         pendingRecordings.delete(pending);
         sessionSet.delete(entry);
         if (sessionSet.size === 0) pendingBySession.delete(sessionId);
@@ -1270,14 +1278,17 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
 
   /**
    * Wait (bounded) until the parent of a Responses API continuation is recorded. Candidates are
-   * the earlier pending recordings of the same session and provider that revealed that response
-   * ID; when none has (a buffered response's ID is read only after it ends), the session's earlier
-   * recordings of the same provider whose ID is still unknown (M6: another provider's recording,
-   * or one that already revealed a different ID, can never be the parent). Later requests are
-   * never awaited, so two continuations cannot wait on each other.
+   * the earlier pending Responses recordings of the same session and provider that revealed that
+   * response ID; when none has (a buffered response's ID is read only after it ends), the earlier
+   * ones whose ID is still unknown. M6: another provider's recording, another operation's (a Chat
+   * Completions call never produces a Responses parent) or one that already revealed a different
+   * ID can never be the parent. Later requests are never awaited, so two continuations cannot
+   * wait on each other.
    * A08: the stored parent is checked again every time a candidate settles or reveals its ID, so
    * the wait ends as soon as the parent is available or nothing can still produce it.
-   * B03: one listener and one timer per waiting continuation, however many candidates settle.
+   * B03: the candidate set is built ONCE per wait and then updated in place from each change
+   * notification (a reveal moves or drops one entry, a settlement drops it), with one listener and
+   * one timer per waiting continuation: linear in the number of candidates, however they settle.
    * Returns false when the wait timed out with the parent still unavailable.
    */
   const waitForParentRecording = async (
@@ -1296,21 +1307,34 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
         messageCount: 1,
         previousResponseId,
       }) !== null;
-    const key = responseKey(sessionId, provider, previousResponseId);
-    const candidates = (): PendingEntry[] => {
-      const named = [...(pendingByResponseId.get(key) ?? [])].filter((e) => e.seq < selfSeq);
-      if (named.length > 0) return named;
-      return [...(pendingBySession.get(sessionId) ?? [])].filter(
-        (e) => e.seq < selfSeq && e.provider === provider && e.responseId === null
-      );
-    };
     if (parentStored()) return true;
+    const named = new Set<PendingEntry>();
+    const unnamed = new Set<PendingEntry>();
+    for (const e of pendingBySession.get(sessionId) ?? []) {
+      parentWaitStats.candidateChecks++;
+      if (e.seq >= selfSeq || e.provider !== provider || e.operation !== "openai.responses") continue;
+      if (e.responseId === previousResponseId) named.add(e);
+      else if (e.responseId === null) unnamed.add(e);
+    }
+    // Revealed parents first; only while none is known can an unidentified recording be it.
+    const remaining = () => (named.size > 0 ? named.size : unnamed.size);
     // Nothing earlier can still produce the parent: it is unknown here, not late.
-    if (candidates().length === 0) return true;
+    if (remaining() === 0) return true;
 
-    let wake: ((timedOut: boolean) => void) | null = null;
+    let wake: (() => void) | null = null;
     const listener = (changed: PendingEntry) => {
-      if (changed.seq < selfSeq && changed.provider === provider) wake?.(false);
+      if (!named.has(changed) && !unnamed.has(changed)) return;
+      parentWaitStats.candidateChecks++;
+      if (changed.settled) {
+        named.delete(changed);
+        unnamed.delete(changed);
+      } else if (changed.responseId === previousResponseId) {
+        unnamed.delete(changed);
+        named.add(changed);
+      } else if (changed.responseId !== null) {
+        unnamed.delete(changed);
+      }
+      wake?.();
     };
     const waiters = parentWaiters.get(sessionId) ?? new Set<(changed: PendingEntry) => void>();
     waiters.add(listener);
@@ -1318,15 +1342,15 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
-      wake?.(true);
+      wake?.();
     }, Math.max(0, timeoutMs));
     try {
       for (;;) {
-        await new Promise<void>((r) => (wake = () => r()));
+        await new Promise<void>((r) => (wake = r));
         wake = null;
         if (parentStored()) return true;
         if (timedOut) return false;
-        if (candidates().length === 0) return true;
+        if (remaining() === 0) return true;
       }
     } finally {
       clearTimeout(timer);
@@ -1535,7 +1559,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
       if (isGeneration) {
         // A06: a pending recording from the moment the request is identified, before any await
         // (upstream verification included), so a drain can never miss it. Settled on every path.
-        const pending = trackPendingRecording(sessionId, provider);
+        const pending = trackPendingRecording(sessionId, provider, healOperationForRoute(provider, generationPath(pathname, opts.routePrefix)));
         settleRecording = pending.settle;
         registerResponseId = pending.registerResponseId;
         recordingSeq = pending.seq;
