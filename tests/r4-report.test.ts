@@ -89,12 +89,21 @@ describe("H8: a skipped heal is reported as skipped, never as applied", () => {
       turn(3, { kind: "NONE" }, { healed: true, healChanges: ["reordered 2 tool definitions by name"] }),
     ]);
     expect(m.healNotes).toEqual([
-      { turn: 2, notes: ["heal skipped: request shape not recognised"] },
+      // C06 (round 5): a neutral label; the reason may be a valid but unsupported operation
+      { turn: 2, notes: ["heal skipped"] },
       { turn: 3, notes: ["reordered 2 tool definitions by name"] },
     ]);
     const text = all(m);
     expect(text).not.toContain("messages[0]");
     expect(text).not.toMatch(/Healed requests|\*\*Healed \(--heal\)/);
+  });
+
+  it("C06 (round 5): a valid request of an operation without healing is not called unrecognised", () => {
+    for (const reason of ["this operation has no supported healing", "this route has no supported healing", "body is not JSON"]) {
+      const m = build(session(), [turn(1, { kind: "FIRST_TURN", cacheHitRate: 0 }, { healChanges: [`heal skipped: ${reason}`] })]);
+      expect(m.healNotes).toEqual([{ turn: 1, notes: ["heal skipped"] }]);
+      expect(all(m)).not.toMatch(/not recognised|no supported healing|not JSON/);
+    }
   });
 });
 

@@ -156,7 +156,8 @@ export function redactJsonPath(path: string | null | undefined): string | null {
 /** Heal notes kvdiff writes, with any value they carry dropped. Unknown notes are not repeated. */
 function redactHealNote(note: string): string {
   // H8: a skipped heal names the reason by schema path in the UI; a share keeps only the fact.
-  if (splitHealNotes([note]).skipped.length > 0) return "heal skipped: request shape not recognised";
+  // C06: a neutral label, because the reason may also be a valid operation kvdiff does not heal.
+  if (splitHealNotes([note]).skipped.length > 0) return "heal skipped";
   const reorder = /^reordered (\d+) (tool definitions|Gemini function declarations) by name$/.exec(note);
   if (reorder) return `reordered ${reorder[1]} ${reorder[2]} by name`;
   if (note === "pinned volatile system timestamp to baseline") return note;
