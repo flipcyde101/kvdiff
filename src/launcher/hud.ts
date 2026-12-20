@@ -65,7 +65,9 @@ export function formatTurnLine(turn: TurnSummary): string {
   const reread = formatReread(d);
   if (reread) parts.push(reread);
   let line = parts.join(" | ");
-  if (isBreak(d)) line += ` ⚠ ${d.kind}${d.jsonPath ? ` at ${d.jsonPath}` : ""}`;
+  if (isBreak(d)) {
+    line += ` ⚠ ${d.kind}${d.locationUnavailable ? ` (${formatLocation(d)})` : d.jsonPath ? ` at ${d.jsonPath}` : ""}`;
+  }
   if (d.fullReprocess) line += " (whole cache dropped: hybrid model?)";
   return line;
 }

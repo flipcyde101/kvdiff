@@ -271,7 +271,22 @@ const UNAVAILABLE_TEXT: Record<LocationUnavailableReason, string> = {
   pruned: "was cleared by kvdiff prune",
   decode_failed: "could not be decoded from the database",
   missing: "is not in the database",
+  server_side_history: "carries only new input items: OpenAI keeps the history server-side (previous_response_id)",
 };
+
+/** An OpenAI Responses continuation: the history lives on the provider (previous_response_id). */
+function continuesServerSide(provider: ProviderKind, body: Record<string, unknown> | null): boolean {
+  return (
+    (provider === "openai" || provider === "local-openai") &&
+    body !== null &&
+    typeof body.previous_response_id === "string" &&
+    body.previous_response_id.length > 0
+  );
+}
+
+const SERVER_SIDE_TEXT =
+  "server-side history, not comparable: this request continues previous_response_id, so the provider holds the " +
+  "conversation and the request carries only new input items. No byte location can be given";
 
 function reasonFromBodyStatus(status: BodyStatus | undefined): LocationUnavailableReason {
   if (status === "not_stored" || status === "pruned" || status === "decode_failed") return status;
@@ -435,6 +450,27 @@ export function diagnoseCacheBreak(params: {
       }
     : (findSectionBreak(provider, prevBuf, currBody, prevObj ?? undefined, currObj ?? undefined) ??
       locateRawBreak(prevBuf, currBody));
+  // Responses continuations send tools and instructions in full, but not the history: a difference
+  // anywhere else would be an invented location.
+  const serverSide =
+    !unavailable &&
+    (continuesServerSide(provider, currObj ?? null) || continuesServerSide(provider, prevObj)) &&
+    located.section !== "tools" &&
+    located.section !== "system";
+  if (serverSide) {
+    Object.assign(located, {
+      section: null,
+      byteOffset: null,
+      jsonPath: null,
+      prevSnippet: "",
+      currSnippet: "",
+      prevHighlightOffset: null,
+      currHighlightOffset: null,
+      appendOnly: false,
+      stablePrefixBytes: 0,
+    });
+  }
+  const locationReason: LocationUnavailableReason | null = unavailable ?? (serverSide ? "server_side_history" : null);
 
   const isLocal = provider === "local-openai";
 
@@ -459,13 +495,13 @@ export function diagnoseCacheBreak(params: {
     prevTurnIndex: prevTurn.turnIndex,
     cacheHitRate,
     pricingKnown,
-    ...(unavailable ? { locationUnavailable: unavailable } : {}),
+    ...(locationReason ? { locationUnavailable: locationReason } : {}),
   };
 
   // Compaction rewrites the history on purpose. It is reported even when the shrunken prompt lost
   // less than the healthy-hit margin of the old one, because the history did change.
   const compactionShape: CompactionShape | null =
-    !unavailable && located.section === "history" && currModel === prevTurn.model
+    !unavailable && !serverSide && located.section === "history" && currModel === prevTurn.model
       ? detectCompaction(provider, prevObj, currObj)
       : null;
   if (compactionShape) {
@@ -543,7 +579,9 @@ export function diagnoseCacheBreak(params: {
   const where = `${located.jsonPath ?? "$"} (byte ${located.byteOffset ?? 0})`;
 
   let kind: CacheBreakKind = "UNKNOWN";
-  let summary = unavailable
+  let summary = serverSide
+    ? lead(`Cache miss; ${SERVER_SIDE_TEXT}. Token counts are measured.`)
+    : unavailable
     ? lead(
         `Cache miss; location unavailable (${unavailable}): baseline turn #${prevTurn.turnIndex}'s request body ` +
           `${UNAVAILABLE_TEXT[unavailable]}, so the prompts could not be compared byte by byte. Token counts are measured.`
@@ -581,13 +619,15 @@ export function diagnoseCacheBreak(params: {
   ) {
     kind = "PREFIX_TOO_SHORT";
     summary = `Prompt (${totalPrompt} tokens) is below ${provider} minimum cacheable prefix threshold.`;
-  } else if (unavailable && verdict && prevPolicy) {
+  } else if (locationReason && verdict && prevPolicy) {
     kind = "TTL_EXPIRED";
     ttlUncertain = true;
     summary =
       `${gapText}, past the ${formatTtl(verdict === "expired" ? prevPolicy.maxMs : prevPolicy.minMs)} ${provider} cache TTL ` +
-      `of the previous prefix, so it most likely expired. Uncertain: location unavailable (${unavailable}), the prompts ` +
-      `could not be compared, so an edit could also explain the miss.`;
+      `of the previous prefix, so it most likely expired. Uncertain: ` +
+      (serverSide
+        ? `${SERVER_SIDE_TEXT}, so an edit could also explain the miss.`
+        : `location unavailable (${locationReason}), the prompts could not be compared, so an edit could also explain the miss.`);
   } else if (located.section === "tools") {
     const prevTools = extractToolNames(provider, prevObj);
     const currTools = extractToolNames(provider, currObj);

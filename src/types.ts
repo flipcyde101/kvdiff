@@ -101,7 +101,19 @@ export type BodyStatus = "stored" | "not_stored" | "pruned" | "decode_failed" | 
  * - decode_failed: the stored compressed body could not be decoded.
  * - missing: no stored body, reason unknown (older databases).
  */
-export type LocationUnavailableReason = "not_stored" | "evicted" | "restarted" | "pruned" | "decode_failed" | "missing";
+export type LocationUnavailableReason =
+  | "not_stored"
+  | "evicted"
+  | "restarted"
+  | "pruned"
+  | "decode_failed"
+  | "missing"
+  /**
+   * An OpenAI Responses continuation (previous_response_id): the provider keeps the history, so the
+   * request carries only new input items and its history is not comparable byte by byte. Tool and
+   * instruction changes are still located.
+   */
+  | "server_side_history";
 
 /**
  * COMPACTED only: what the agent's context compaction replaced and what it cost to cache again.
