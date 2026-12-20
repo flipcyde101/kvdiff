@@ -87,7 +87,7 @@ describe("Phase 1: Correctness, Privacy, Routing, and --heal", () => {
     });
     expect(resp.status).toBe(200);
     await resp.text();
-    await new Promise((r) => setTimeout(r, 40));
+    expect(await proxy.drainRecordings(3000)).toEqual({ drained: true, pending: 0 });
 
     // HTTP turns endpoint must NOT expose rawRequestBody
     const apiResp = await fetch(`${proxy.url}/__kvdiff/api/sessions/s-privacy/turns`, {
@@ -193,7 +193,7 @@ describe("Phase 1: Correctness, Privacy, Routing, and --heal", () => {
       await r.text();
     }
 
-    await new Promise((r) => setTimeout(r, 40));
+    expect(await proxy.drainRecordings(3000)).toEqual({ drained: true, pending: 0 });
     expect(seenPaths).toEqual(["/v1/files", "/v1/batches", "/v1/embeddings", "/v1/chat/completions"]);
     const turns = store.getSessionTurns("s-allow");
     expect(turns).toHaveLength(1);
@@ -257,12 +257,14 @@ describe("Phase 1: Correctness, Privacy, Routing, and --heal", () => {
   });
 
   it("propagates mid-stream upstream TCP reset as a stream error and does not record truncated turns", async () => {
+    // The upstream resets only after the client has the first frame, so the error is the reset
+    // of a live stream, not a failure before streaming started.
+    let firstFrameSeen!: () => void;
+    const clientHasFirstFrame = new Promise<void>((r) => (firstFrameSeen = r));
     const upstream = await startMockUpstream((_req, res) => {
       res.writeHead(200, { "content-type": "text/event-stream" });
       res.write('data: {"type":"message_start","message":{"usage":{"input_tokens":500}}}\n\n');
-      setTimeout(() => {
-        res.socket?.destroy();
-      }, 15);
+      void clientHasFirstFrame.then(() => res.socket?.destroy());
     });
     cleanups.push(() => closeServer(upstream.server));
 
@@ -277,20 +279,29 @@ describe("Phase 1: Correctness, Privacy, Routing, and --heal", () => {
     });
     cleanups.push(() => proxy.close());
 
-    let errored = false;
-    try {
-      const resp = await fetch(`${proxy.url}/v1/messages`, {
-        method: "POST",
-        headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" },
-        body: JSON.stringify({ model: "claude-sonnet-4-5", stream: true, messages: [{ role: "user", content: "hi" }] }),
-      });
-      await resp.text();
-    } catch {
-      errored = true;
-    }
+    const resp = await fetch(`${proxy.url}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" },
+      body: JSON.stringify({ model: "claude-sonnet-4-5", stream: true, messages: [{ role: "user", content: "hi" }] }),
+      signal: AbortSignal.timeout(5000),
+    });
+    expect(resp.status).toBe(200);
+    const reader = resp.body!.getReader();
+    const first = await reader.read();
+    expect(first.done).toBe(false);
+    expect(Buffer.from(first.value!).toString("utf8")).toContain('"type":"message_start"');
+    firstFrameSeen();
 
-    await new Promise((r) => setTimeout(r, 40));
-    expect(errored).toBe(true);
+    // After the first frame, the reset surfaces as a stream error, never as a clean end.
+    const rest = (async () => {
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) return "ended cleanly";
+      }
+    })();
+    await expect(rest).rejects.toThrow();
+
+    expect(await proxy.drainRecordings(3000)).toEqual({ drained: true, pending: 0 });
     expect(store.getSessionTurns("s-reset")).toHaveLength(0);
   });
 
