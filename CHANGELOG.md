@@ -47,6 +47,7 @@ All notable changes to kvdiff are recorded here. The format follows [Keep a Chan
 - Rows stored by builds before 0.2.0 kept only the clipped cache-write count, so a contradiction between their counters cannot be found: they are priced from the counts they kept, and only new turns get `usage.conflicts`.
 - A diagnosis an older build stored as unreadable JSON is replaced with `UNKNOWN`: no location, an unknown loss and a summary saying it could not be read.
 - Choosing a baseline can be slow in a session with very many earlier turns that are rejected as candidates (incomplete generations, other conversations sharing the system prompt), because each one is checked in turn.
+- Turn order comes from request start times. If the system clock steps back by more than a second while kvdiff is running, turns started around that moment can be compared with the wrong earlier turn.
 
 ### Changed
 
