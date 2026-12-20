@@ -17,7 +17,7 @@ import { hostname as osHostname, networkInterfaces } from "node:os";
 import { lookup as dnsLookup } from "node:dns/promises";
 import { isIP, type LookupFunction } from "node:net";
 import type { KvStore } from "../store.js";
-import type { GenerationStatus, LocationUnavailableReason, ProviderKind, TokenUsage, TurnRecord } from "../types.js";
+import type { CacheDiagnosis, GenerationStatus, LocationUnavailableReason, ProviderKind, TokenUsage, TurnRecord } from "../types.js";
 import { detectProvider } from "../providers/detect.js";
 import type { StreamOutcome } from "../providers/anthropic.js";
 import { extractGeminiModel } from "../providers/gemini.js";
@@ -1863,6 +1863,31 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
                 PARENT_RECORDING_WAIT_MS
               ));
               let comparedWith: TurnRecord | null = null;
+              // This request diagnosed against a candidate baseline. Pure (it only reads the in-memory
+              // bodies), so the store may call it on a provisional compaction comparison and then
+              // build the turn against whichever baseline it keeps, memory-only bodies included.
+              const diagnoseAgainst = (rawPrevTurn: TurnRecord | null): CacheDiagnosis => {
+                const prevTurn =
+                  rawPrevTurn && !rawPrevTurn.rawRequestBody && ephemeralBodies.has(rawPrevTurn.id)
+                    ? { ...rawPrevTurn, rawRequestBody: ephemeralBodies.get(rawPrevTurn.id)! }
+                    : rawPrevTurn;
+                let prevBodyUnavailable: LocationUnavailableReason | null = null;
+                if (prevTurn && !prevTurn.rawRequestBody && prevTurn.bodyStatus === "not_stored") {
+                  prevBodyUnavailable =
+                    firstEphemeralTurnId !== null && prevTurn.id >= firstEphemeralTurnId ? "evicted" : "restarted";
+                }
+                return diagnoseCacheBreak({
+                  provider,
+                  prevTurn,
+                  currBody: recordedReqBuf,
+                  currObj,
+                  currModel: model,
+                  currTimestampMs: nowMs,
+                  currUsage: usage,
+                  currRequestStartMs: startedAt,
+                  prevBodyUnavailable,
+                });
+              };
 
               const turn = opts.store.recordTurnAtomic(
                 sessionId,
@@ -1870,26 +1895,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
                 fingerprint,
                 (rawPrevTurn, turnIndex) => {
                   comparedWith = rawPrevTurn;
-                  const prevTurn =
-                    rawPrevTurn && !rawPrevTurn.rawRequestBody && ephemeralBodies.has(rawPrevTurn.id)
-                      ? { ...rawPrevTurn, rawRequestBody: ephemeralBodies.get(rawPrevTurn.id)! }
-                      : rawPrevTurn;
-                  let prevBodyUnavailable: LocationUnavailableReason | null = null;
-                  if (prevTurn && !prevTurn.rawRequestBody && prevTurn.bodyStatus === "not_stored") {
-                    prevBodyUnavailable =
-                      firstEphemeralTurnId !== null && prevTurn.id >= firstEphemeralTurnId ? "evicted" : "restarted";
-                  }
-                  const diagnosis = diagnoseCacheBreak({
-                    provider,
-                    prevTurn,
-                    currBody: recordedReqBuf,
-                    currObj,
-                    currModel: model,
-                    currTimestampMs: nowMs,
-                    currUsage: usage,
-                    currRequestStartMs: startedAt,
-                    prevBodyUnavailable,
-                  });
+                  const diagnosis = diagnoseAgainst(rawPrevTurn);
                   // No cost here: the store prices the turn at requestStartedMs (see NewTurn).
                   return {
                     sessionId,
@@ -1911,7 +1917,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
                     rawRequestBody: rawBodyStr,
                   };
                 },
-                { storeBody: !opts.noStoreBody, ttl1h, requestStartedMs: startedAt }
+                { storeBody: !opts.noStoreBody, ttl1h, requestStartedMs: startedAt, diagnose: diagnoseAgainst }
               );
 
               // A08: warn only when the turn really was compared without its parent.
