@@ -982,7 +982,15 @@ export class KvStore {
       costKnown && costBreakdown.uncertainReasons.length > 0 ? [...costBreakdown.uncertainReasons] : undefined;
     const persistBody = options?.storeBody !== false;
     const cacheTtl = turn.cacheTtl !== undefined ? turn.cacheTtl : cacheTtlPolicy(turn.provider, parseObject(turn.rawRequestBody));
-    const normalized = normalizeDiagnosis(turn.diagnosis, costStatus);
+    // The per-turn hit rate is the same share of the billed prompt the weighted rate uses, taken
+    // from the normalized usage, never the caller's figure (D05). An unmeasured turn has none.
+    const billedPrompt = effectivePromptTokens(storedUsage);
+    const measuredRate =
+      cacheMeasured(storedUsage) && billedPrompt > 0
+        ? Math.min(1, Math.max(0, (storedUsage.cacheReadTokens || 0) / billedPrompt))
+        : null;
+    const rated = measuredRate !== null ? { ...turn.diagnosis, cacheHitRate: measuredRate } : turn.diagnosis;
+    const normalized = normalizeDiagnosis(rated, costStatus);
     // Privacy mode: excerpts are cut from request text, so they are never written or returned.
     const diagnosis = persistBody ? normalized : redactDiagnosisExcerpts(normalized, "privacy");
     const rawBuf = persistBody ? Buffer.from(turn.rawRequestBody, "utf8") : Buffer.alloc(0);
