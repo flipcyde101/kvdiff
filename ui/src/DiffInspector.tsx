@@ -1,6 +1,7 @@
 import { useState } from "preact/hooks";
 import type { TurnSummary } from "./api.js";
 import { highlightSnippetAt } from "../../src/diff/highlight.js";
+import { KIND_LABEL, formatSeconds, formatTokens, isBreakTurn } from "./labels.js";
 
 export { highlightSnippetAt };
 
@@ -9,111 +10,123 @@ interface Props {
 }
 
 export function DiffInspector({ turn }: Props) {
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<"idle" | "ok" | "failed">("idle");
 
   if (!turn) {
     return (
-      <div class="inspector empty">
-        <p>Select a turn from the waterfall to inspect byte-level prefix divergence.</p>
+      <div class="insp-empty">
+        Select a turn to see the exact byte where its prompt stopped matching the cache.
       </div>
     );
   }
 
   const d = turn.diagnosis;
-  const isBreak = d.kind !== "NONE" && d.kind !== "FIRST_TURN" && d.kind !== "USAGE_UNAVAILABLE";
+  const isBreak = isBreakTurn(turn);
   const prevDiff = highlightSnippetAt(d.prevSnippet, d.currSnippet, d.prevHighlightOffset);
   const currDiff = highlightSnippetAt(d.currSnippet, d.prevSnippet, d.currHighlightOffset);
-  const prevTurnLabel =
-    typeof d.prevTurnIndex === "number" ? `Turn #${d.prevTurnIndex}` : `Turn #${turn.turnIndex - 1}`;
+  const prevTurnLabel = typeof d.prevTurnIndex === "number" ? `Turn ${d.prevTurnIndex}` : `Turn ${turn.turnIndex - 1}`;
+  const hit =
+    d.kind === "USAGE_UNAVAILABLE" ? "n/a" : d.kind === "FIRST_TURN" ? "warm-up" : `${Math.round(d.cacheHitRate * 100)}%`;
 
   const copyJsonReport = async () => {
     try {
       await navigator.clipboard.writeText(JSON.stringify(turn, null, 2));
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
+      setCopied("ok");
     } catch {
-      // clipboard API unavailable in non-secure context
+      setCopied("failed");
     }
+    setTimeout(() => setCopied("idle"), 2000);
   };
 
   return (
-    <div class="inspector">
-      <div class="inspector-header">
-        <div>
-          <span class="turn-badge">Turn #{turn.turnIndex}</span>
-          <span class={`pill ${isBreak ? "pill-red" : turn.healed ? "pill-cyan" : "pill-green"}`}>
-            {turn.healed ? "HEALED" : d.kind}
-          </span>
-          <span class="meta-chip">{turn.provider}</span>
-          <span class="meta-chip">{turn.model}</span>
-        </div>
-        <div class="inspector-cost">
-          <span>Hit: <strong>{d.kind === "USAGE_UNAVAILABLE" ? "n/a" : `${Math.round(d.cacheHitRate * 100)}%`}</strong></span>
-          <span>
-            Cost: <strong>${turn.costUsd.toFixed(4)}</strong>
-            {d.pricingKnown === false && <span class="meta-chip">unknown rate</span>}
-          </span>
-          {d.wastedUsd > 0 && (
-            <span class="waste-text">Wasted: <strong>-${d.wastedUsd.toFixed(4)}</strong></span>
-          )}
-          {(d.wastedTokens ?? 0) > 0 && (
-            <span class="waste-text">
-              Re-read: <strong>{Math.round(d.wastedTokens ?? 0).toLocaleString("en-US")} tok</strong>
-              {typeof d.wastedMs === "number" && d.wastedMs > 0 && (
-                <strong> ({d.wastedMs >= 10_000 ? (d.wastedMs / 1000).toFixed(0) : (d.wastedMs / 1000).toFixed(1)} s)</strong>
-              )}
-            </span>
-          )}
-          <button type="button" class="copy-btn" onClick={() => void copyJsonReport()}>
-            {copied ? "Copied!" : "Copy JSON"}
+    <div class="inspector-card">
+      <div class="insp-top">
+        <h2 class="insp-title">
+          Turn {turn.turnIndex} · {turn.healed ? "Healed" : KIND_LABEL[d.kind]}
+          <small>
+            {turn.provider} · {turn.model}
+            {d.kind !== "NONE" && d.kind !== "FIRST_TURN" ? ` · ${d.kind}` : ""}
+          </small>
+        </h2>
+        <div class="insp-actions">
+          <button type="button" class="ghost-btn" onClick={() => void copyJsonReport()}>
+            {copied === "ok" ? "Copied" : copied === "failed" ? "Copy unavailable" : "Copy JSON"}
           </button>
         </div>
       </div>
 
-      <p class="diag-summary">{d.summary}</p>
+      <p class="summary">{d.summary}</p>
 
-      <div class="locator-bar">
-        <div>
-          <span class="locator-label">JSONPath</span>
-          <code class="locator-value">{d.jsonPath ?? "n/a"}</code>
+      <dl class="figures">
+        <div class="figure">
+          <dt>Cache hit</dt>
+          <dd class={isBreak ? "hot" : ""}>{hit}</dd>
         </div>
-        <div>
-          <span class="locator-label">UTF-8 Byte Offset</span>
-          <code class="locator-value">{d.byteOffset !== null ? d.byteOffset.toLocaleString() : "n/a"}</code>
+        <div class="figure">
+          <dt>Turn cost</dt>
+          <dd>
+            ${turn.costUsd.toFixed(4)}
+            {d.pricingKnown === false ? " (rate unknown)" : ""}
+          </dd>
         </div>
-        <div>
-          <span class="locator-label">Prompt Tokens</span>
-          <code class="locator-value">
-            {turn.usage.cacheReadTokens.toLocaleString()} read · {turn.usage.cacheWriteTokens.toLocaleString()} write · {turn.usage.inputTokens.toLocaleString()} uncached
+        <div class="figure">
+          <dt>{d.wastedUsd > 0 ? "Lost to this miss" : "Re-read"}</dt>
+          <dd class={d.wastedUsd > 0 || (d.wastedTokens ?? 0) > 0 ? "hot" : ""}>
+            {d.wastedUsd > 0
+              ? `$${d.wastedUsd.toFixed(4)}`
+              : (d.wastedTokens ?? 0) > 0
+                ? `${formatTokens(d.wastedTokens ?? 0)} tok${typeof d.wastedMs === "number" && d.wastedMs > 0 ? ` · ${formatSeconds(d.wastedMs)}` : ""}`
+                : "none"}
+          </dd>
+        </div>
+        <div class="figure">
+          <dt>JSONPath</dt>
+          <dd>{d.jsonPath ?? "n/a"}</dd>
+        </div>
+        <div class="figure">
+          <dt>Byte offset</dt>
+          <dd>{d.byteOffset !== null ? d.byteOffset.toLocaleString("en-US") : "n/a"}</dd>
+        </div>
+        <div class="figure">
+          <dt>Prompt tokens</dt>
+          <dd>
+            {formatTokens(turn.usage.cacheReadTokens)} read · {formatTokens(turn.usage.cacheWriteTokens)} write ·{" "}
+            {formatTokens(turn.usage.inputTokens)} uncached
             {typeof turn.usage.promptMs === "number" && turn.usage.promptMs > 0
-              ? ` · ${(turn.usage.promptMs / 1000).toFixed(1)} s prompt eval`
+              ? ` · ${(turn.usage.promptMs / 1000).toFixed(1)} s eval`
               : ""}
-          </code>
+          </dd>
         </div>
-      </div>
+      </dl>
 
       {turn.healChanges.length > 0 && (
-        <div class="heal-banner">
+        <p class="heal">
           <strong>--heal applied:</strong> {turn.healChanges.join(" · ")}
-        </div>
+        </p>
       )}
 
       {d.byteOffset !== null && (d.prevSnippet || d.currSnippet) && (
-        <div class="snippet-grid">
-          <div class="snippet-box">
-            <div class="snippet-title">Previous Turn ({prevTurnLabel})</div>
-            <pre class="snippet-code">
-              <span class="tok-same">{prevDiff.prefix}</span>
-              <span class="tok-del">{prevDiff.changed}</span>
-              <span class="tok-rest">{prevDiff.rest}</span>
+        <div class="snips">
+          <div>
+            <div class="snip-label">
+              <span>{prevTurnLabel} · before</span>
+              <span>removed</span>
+            </div>
+            <pre class="snip">
+              <span class="same">{prevDiff.prefix}</span>
+              <span class="del">{prevDiff.changed}</span>
+              <span>{prevDiff.rest}</span>
             </pre>
           </div>
-          <div class="snippet-box">
-            <div class="snippet-title">Current Turn (Turn #{turn.turnIndex}): First Divergent Byte</div>
-            <pre class="snippet-code">
-              <span class="tok-same">{currDiff.prefix}</span>
-              <span class="tok-ins">{currDiff.changed}</span>
-              <span class="tok-rest">{currDiff.rest}</span>
+          <div>
+            <div class="snip-label">
+              <span>Turn {turn.turnIndex} · first different byte</span>
+              <span>added</span>
+            </div>
+            <pre class="snip">
+              <span class="same">{currDiff.prefix}</span>
+              <span class="ins">{currDiff.changed}</span>
+              <span>{currDiff.rest}</span>
             </pre>
           </div>
         </div>

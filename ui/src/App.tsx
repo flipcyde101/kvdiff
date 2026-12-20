@@ -8,26 +8,9 @@ import {
   type TurnSummary,
 } from "./api.js";
 import { DiffInspector } from "./DiffInspector.js";
+import { KIND_LABEL, costLabel, formatSeconds, formatTokens, formatUsd, hitLabel, isBreakTurn } from "./labels.js";
 
-function formatUsd(n: number): string {
-  return `$${n.toFixed(n >= 1 ? 2 : 4)}`;
-}
-
-export function formatTokens(n: number): string {
-  return Math.round(n).toLocaleString("en-US");
-}
-
-export function formatSeconds(ms: number): string {
-  return ms >= 10_000 ? `${(ms / 1000).toFixed(0)} s` : `${(ms / 1000).toFixed(1)} s`;
-}
-
-function isBreakTurn(t: TurnSummary): boolean {
-  return (
-    t.diagnosis.kind !== "NONE" &&
-    t.diagnosis.kind !== "FIRST_TURN" &&
-    t.diagnosis.kind !== "USAGE_UNAVAILABLE"
-  );
-}
+export { formatSeconds, formatTokens };
 
 /** Worst break by dollars, then by re-read tokens (local models cost $0 but still burn time). */
 function pickWorstBreak(list: TurnSummary[]): TurnSummary | undefined {
@@ -40,16 +23,12 @@ function pickWorstBreak(list: TurnSummary[]): TurnSummary | undefined {
     )[0];
 }
 
-/** Waste column: dollars for paid APIs, re-read tokens and time for local servers, else latency. */
-function formatTurnWaste(t: TurnSummary): string {
-  const d = t.diagnosis;
-  if (d.wastedUsd > 0) return `-${formatUsd(d.wastedUsd)}`;
-  const tokens = d.wastedTokens ?? 0;
-  if (tokens > 0) {
-    const time = typeof d.wastedMs === "number" && d.wastedMs > 0 ? ` \u00b7 ${formatSeconds(d.wastedMs)}` : "";
-    return `-${formatTokens(tokens)} tok${time}`;
-  }
-  return `${t.latencyMs}ms`;
+function ago(ms: number): string {
+  const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
+  if (s < 5) return "just now";
+  if (s < 60) return `${s} s ago`;
+  const m = Math.round(s / 60);
+  return m < 60 ? `${m} min ago` : `${Math.round(m / 60)} h ago`;
 }
 
 export function App() {
@@ -62,8 +41,15 @@ export function App() {
   const [modelFilter, setModelFilter] = useState<string>("all");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [streamDisconnected, setStreamDisconnected] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [lastUpdate, setLastUpdate] = useState<number | null>(null);
+  const [, setTick] = useState(0);
+  const inspectorRef = useRef<HTMLElement | null>(null);
+  const streamWasDown = useRef(false);
 
   const loadAll = async (preserveSelection = true) => {
+    setRefreshing(true);
     try {
       const list = await fetchSessions();
       setErrorMsg(null);
@@ -78,31 +64,35 @@ export function App() {
       setActiveSessionId(targetId);
       if (!targetId) {
         setTurns([]);
-        return;
+      } else {
+        const tList = await fetchSessionTurns(targetId);
+        setTurns(tList);
+        setSelectedTurnId((prev) => {
+          if (preserveSelection && prev && tList.some((t) => t.id === prev)) return prev;
+          return pickWorstBreak(tList)?.id ?? tList[tList.length - 1]?.id ?? null;
+        });
       }
-      const tList = await fetchSessionTurns(targetId);
-      setTurns(tList);
-      setSelectedTurnId((prev) => {
-        if (preserveSelection && prev && tList.some((t) => t.id === prev)) return prev;
-        // Auto-focus the worst cache break turn for instant 5-second clarity
-        const worstBreak = pickWorstBreak(tList);
-        return worstBreak?.id ?? tList[tList.length - 1]?.id ?? null;
-      });
+      setLastUpdate(Date.now());
     } catch (err) {
-      setErrorMsg(`Unable to reach kvdiff proxy API (${(err as Error).message}).`);
+      // Keep the last good data on screen and say what failed.
+      setErrorMsg(`Can't reach the kvdiff proxy (${(err as Error).message}). Showing the last data received.`);
+    } finally {
+      setLoaded(true);
+      setRefreshing(false);
     }
   };
 
   useEffect(() => {
     void loadAll(false);
-    return subscribeEvents(
+    const timer = setInterval(() => setTick((n) => n + 1), 15_000);
+    const unsubscribe = subscribeEvents(
       (ev: TurnEventPayload) => {
         setErrorMsg(null);
+        setLastUpdate(Date.now());
         if (!ev.turn || !ev.session) {
           void loadAll(true);
           return;
         }
-
         const incomingSession = ev.session;
         const incomingTurn = ev.turn;
 
@@ -124,161 +114,236 @@ export function App() {
           setSelectedTurnId(incomingTurn.id);
           return;
         }
-
         if (currentActive === incomingTurn.sessionId) {
-          setTurns((prev) => {
-            if (prev.some((t) => t.id === incomingTurn.id)) return prev;
-            return [...prev, incomingTurn];
-          });
+          setTurns((prev) => (prev.some((t) => t.id === incomingTurn.id) ? prev : [...prev, incomingTurn]));
           setSelectedTurnId((prev) => prev ?? incomingTurn.id);
         }
       },
-      (connected) => setStreamDisconnected(!connected)
+      (connected) => {
+        setStreamDisconnected(!connected);
+        // The browser reconnects the stream by itself; reload once when it comes back so nothing is missed.
+        if (!connected) streamWasDown.current = true;
+        else if (streamWasDown.current) {
+          streamWasDown.current = false;
+          void loadAll(true);
+        }
+      }
     );
+    return () => {
+      clearInterval(timer);
+      unsubscribe();
+    };
   }, []);
 
   const selectSession = async (id: string) => {
     activeSessionIdRef.current = id;
     setActiveSessionId(id);
     setModelFilter("all");
+    setBreaksOnly(false);
     try {
       const tList = await fetchSessionTurns(id);
       setErrorMsg(null);
       setTurns(tList);
-      const worstBreak = pickWorstBreak(tList);
-      setSelectedTurnId(worstBreak?.id ?? tList[tList.length - 1]?.id ?? null);
+      setSelectedTurnId(pickWorstBreak(tList)?.id ?? tList[tList.length - 1]?.id ?? null);
     } catch (err) {
-      setErrorMsg(`Failed to load session turns (${(err as Error).message}).`);
+      setErrorMsg(`Couldn't load that session (${(err as Error).message}).`);
+    }
+  };
+
+  const selectTurn = (id: number) => {
+    setSelectedTurnId(id);
+    if (window.matchMedia("(max-width: 1080px)").matches) {
+      inspectorRef.current?.scrollIntoView({ block: "start" });
     }
   };
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
   const models = Array.from(new Set(turns.map((t) => t.model)));
+  const providers = Array.from(new Set(turns.map((t) => t.provider)));
+  const breakCount = turns.filter(isBreakTurn).length;
   const visibleTurns = turns.filter((t) => {
     if (breaksOnly && !isBreakTurn(t)) return false;
     if (modelFilter !== "all" && t.model !== modelFilter) return false;
     return true;
   });
+  const filtered = breaksOnly || modelFilter !== "all";
   const selectedTurn = turns.find((t) => t.id === selectedTurnId) ?? null;
   const maxPrompt = Math.max(1, ...visibleTurns.map((t) => t.usage.totalPromptTokens));
-  const displayHitRate = activeSession
-    ? (activeSession.weightedCacheHitRate ?? activeSession.avgCacheHitRate)
-    : 0;
+  const hitRate = activeSession ? (activeSession.weightedCacheHitRate ?? activeSession.avgCacheHitRate) : 0;
+  const stale = Boolean(errorMsg) || streamDisconnected;
+  const liveText = !loaded
+    ? "Connecting"
+    : stale
+      ? "Reconnecting"
+      : lastUpdate
+        ? `Live · ${ago(lastUpdate)}`
+        : "Live";
+
+  const wasted = activeSession
+    ? activeSession.totalWastedUsd > 0
+      ? formatUsd(activeSession.totalWastedUsd)
+      : (activeSession.totalWastedTokens ?? 0) > 0
+        ? `${formatTokens(activeSession.totalWastedTokens)} tok`
+        : "$0"
+    : "$0";
 
   return (
     <div class="shell">
-      <header class="topbar">
-        <div class="brand">
-          <span class="brand-dot" />
-          <h1>kvdiff</h1>
-          <span class="subtitle">Prompt-Cache Byte Diff &amp; Prefix Healer</span>
-        </div>
-        <div class="session-picker">
-          <label for="sess">Session:</label>
-          <select
-            id="sess"
-            value={activeSessionId ?? ""}
-            onChange={(e) => void selectSession((e.target as HTMLSelectElement).value)}
+      <header class="mast">
+        <div class="top">
+          <a class="wordmark" href="/" aria-label="kvdiff home">
+            <img src="/assets/brand/mark.svg" width="30" height="31" alt="" />
+            <span>kvdiff</span>
+          </a>
+          <span class="by">
+            by <b>CydeWork Labs</b>
+          </span>
+          <span class={`live ${stale || !loaded ? "stale" : ""}`} role="status">
+            {liveText}
+          </span>
+          <button
+            type="button"
+            class="icon-btn"
+            aria-label="Refresh sessions"
+            disabled={refreshing}
+            onClick={() => void loadAll(true)}
           >
-            {sessions.map((s) => (
-              <option key={s.id} value={s.id}>
-                {s.label} ({s.turnCount} turns)
-              </option>
-            ))}
-          </select>
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7" />
+            </svg>
+          </button>
         </div>
+
+        <div class="kicker">
+          Prompt cache{providers.length > 0 ? ` / ${providers.join(" + ")}` : ""}
+          {models.length === 1 ? ` / ${models[0]}` : models.length > 1 ? ` / ${models.length} models` : ""}
+        </div>
+        <h1 class="title">{activeSession ? activeSession.label : loaded ? "No sessions yet" : "Loading sessions"}</h1>
+        <p class="sub">
+          {activeSession ? (
+            <>
+              <strong>{activeSession.turnCount}</strong> turns ·{" "}
+              {activeSession.breakCount > 0 ? (
+                <span class="hot">
+                  {activeSession.breakCount} cache {activeSession.breakCount === 1 ? "break" : "breaks"}
+                </span>
+              ) : (
+                "no cache breaks"
+              )}
+              {activeSession.totalWastedUsd > 0 && <> · {formatUsd(activeSession.totalWastedUsd)} re-paid on misses</>}
+            </>
+          ) : loaded ? (
+            <>
+              Point an agent at this proxy to start recording. Run <code>kvdiff -- claude</code> or{" "}
+              <code>kvdiff --demo</code>.
+            </>
+          ) : (
+            "Reading the local session store…"
+          )}
+        </p>
+
+        {sessions.length > 1 && (
+          <div class="session-row">
+            <label class="field-label" for="sess">
+              Session
+            </label>
+            <select
+              id="sess"
+              class="field"
+              value={activeSessionId ?? ""}
+              onChange={(e) => void selectSession((e.target as HTMLSelectElement).value)}
+            >
+              {sessions.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.label} ({s.turnCount} turns)
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
       </header>
 
-      {(errorMsg || streamDisconnected) && (
-        <div class="error-banner" role="alert">
-          <span>{errorMsg ?? "Live SSE connection lost. Waiting to reconnect to kvdiff proxy..."}</span>
-          <button type="button" class="retry-btn" onClick={() => void loadAll(true)}>
-            Retry
+      {stale && loaded && (
+        <div class="notice" role="alert">
+          <span>{errorMsg ?? "Live updates paused: the connection to the kvdiff proxy dropped. Retrying."}</span>
+          <button type="button" class="text-btn" onClick={() => void loadAll(true)}>
+            Retry now
           </button>
         </div>
       )}
 
       {activeSession && (
-        <section class="kpis">
-          <div class="kpi-card">
-            <div class="kpi-label">Weighted Cache Hit</div>
-            <div class={`kpi-value ${displayHitRate >= 0.8 ? "text-green" : "text-amber"}`}>
-              {Math.round(displayHitRate * 100)}%
-            </div>
-            {Math.round(displayHitRate * 100) !== Math.round(activeSession.avgCacheHitRate * 100) && (
-              <div class="kpi-sub">Turn avg: {Math.round(activeSession.avgCacheHitRate * 100)}%</div>
-            )}
+        <section class="stats" aria-label="Session summary">
+          <div class="stat">
+            <span class="stat-label">Cache hit</span>
+            <span class="stat-value">{Math.round(hitRate * 100)}%</span>
+            <span class="stat-note">
+              Token-weighted
+              {Math.round(hitRate * 100) !== Math.round(activeSession.avgCacheHitRate * 100) &&
+                ` · turn average ${Math.round(activeSession.avgCacheHitRate * 100)}%`}
+            </span>
           </div>
-          <div class="kpi-card">
-            <div class="kpi-label">Cache Breaks</div>
-            <div class={`kpi-value ${activeSession.breakCount > 0 ? "text-red" : "text-green"}`}>
-              {activeSession.breakCount}
-            </div>
+          <div class={`stat ${activeSession.breakCount > 0 ? "hot" : ""}`}>
+            <span class="stat-label">Cache breaks</span>
+            <span class="stat-value">{activeSession.breakCount}</span>
+            <span class="stat-note">Turns that re-sent a cached prefix</span>
           </div>
-          <div class="kpi-card">
-            <div class="kpi-label">Total Session Spend</div>
-            <div class="kpi-value">{formatUsd(activeSession.totalCostUsd)}</div>
+          <div class="stat">
+            <span class="stat-label">Session spend</span>
+            <span class="stat-value">{formatUsd(activeSession.totalCostUsd)}</span>
             {((activeSession.cacheReadCostUsd ?? 0) > 0 || (activeSession.cacheWriteCostUsd ?? 0) > 0) && (
-              <div class="kpi-sub">
+              <span class="stat-note">
                 Read {formatUsd(activeSession.cacheReadCostUsd ?? 0)} · Write{" "}
                 {formatUsd(activeSession.cacheWriteCostUsd ?? 0)} · Uncached{" "}
                 {formatUsd(activeSession.uncachedInputCostUsd ?? 0)}
-              </div>
+              </span>
             )}
           </div>
-          <div class="kpi-card kpi-danger">
-            <div class="kpi-label">Wasted on Cache Misses</div>
-            <div class="kpi-value text-red">
-              {activeSession.totalWastedUsd > 0
-                ? `-${formatUsd(activeSession.totalWastedUsd)}`
-                : (activeSession.totalWastedTokens ?? 0) > 0
-                  ? `${formatTokens(activeSession.totalWastedTokens)} tok`
-                  : "$0.00"}
-            </div>
+          <div class={`stat ${activeSession.totalWastedUsd > 0 || (activeSession.totalWastedTokens ?? 0) > 0 ? "hot" : ""}`}>
+            <span class="stat-label">Lost to misses</span>
+            <span class="stat-value">{wasted}</span>
             {(activeSession.totalWastedTokens ?? 0) > 0 && (
-              <div class="kpi-sub">
+              <span class="stat-note">
                 {formatTokens(activeSession.totalWastedTokens)} tokens re-read
-                {(activeSession.totalWastedMs ?? 0) > 0 ? `, ${formatSeconds(activeSession.totalWastedMs)} of prompt processing` : ""}
-              </div>
+                {(activeSession.totalWastedMs ?? 0) > 0 ? ` · ${formatSeconds(activeSession.totalWastedMs)} of prompt processing` : ""}
+              </span>
             )}
           </div>
         </section>
       )}
 
       <main class="workspace">
-        <section class="waterfall-panel">
-          <div class="panel-header">
-            <h2>Turn Waterfall</h2>
-            <div class="legend">
-              <span><i class="swatch sw-green" /> Cache Read</span>
-              <span><i class="swatch sw-amber" /> Cache Write</span>
-              <span><i class="swatch sw-red" /> Uncached Input</span>
-            </div>
+        <section class="turns-col" aria-labelledby="turns-h">
+          <div class="section-head">
+            <h2 id="turns-h">Turns</h2>
+          </div>
+          <div class="legend" aria-hidden="true">
+            <span>
+              <i class="sw sw-read" /> Cache read
+            </span>
+            <span>
+              <i class="sw sw-write" /> Cache write
+            </span>
+            <span>
+              <i class="sw sw-uncached" /> Uncached input
+            </span>
           </div>
           {turns.length > 0 && (
-            <div class="filter-bar">
-              <button
-                type="button"
-                class={`filter-chip ${!breaksOnly ? "active" : ""}`}
-                onClick={() => setBreaksOnly(false)}
-              >
-                All ({turns.length})
+            <div class="filters">
+              <button type="button" class="chip" aria-pressed={!breaksOnly} onClick={() => setBreaksOnly(false)}>
+                All {turns.length}
               </button>
-              <button
-                type="button"
-                class={`filter-chip ${breaksOnly ? "active" : ""}`}
-                onClick={() => setBreaksOnly(true)}
-              >
-                Breaks ({turns.filter(isBreakTurn).length})
+              <button type="button" class="chip" aria-pressed={breaksOnly} onClick={() => setBreaksOnly(true)}>
+                Breaks {breakCount}
               </button>
               {models.length > 1 && (
                 <select
                   aria-label="Filter by model"
-                  class="filter-select"
+                  class="field"
                   value={modelFilter}
                   onChange={(e) => setModelFilter((e.target as HTMLSelectElement).value)}
                 >
-                  <option value="all">All models ({models.length})</option>
+                  <option value="all">All models</option>
                   {models.map((m) => (
                     <option key={m} value={m}>
                       {m}
@@ -286,71 +351,90 @@ export function App() {
                   ))}
                 </select>
               )}
+              <span class="count" aria-live="polite">
+                {visibleTurns.length === turns.length
+                  ? `${turns.length} turns`
+                  : `${visibleTurns.length} of ${turns.length} turns`}
+              </span>
+              {filtered && (
+                <button
+                  type="button"
+                  class="text-btn"
+                  onClick={() => {
+                    setBreaksOnly(false);
+                    setModelFilter("all");
+                  }}
+                >
+                  Clear filters
+                </button>
+              )}
             </div>
           )}
-          <div class="waterfall-list">
-            {visibleTurns.length === 0 ? (
-              <div class="empty-state">
-                {turns.length === 0 ? (
-                  <>Waiting for LLM API traffic on this proxy... Run <code>kvdiff -- claude</code> or <code>kvdiff --demo</code>.</>
-                ) : (
-                  <>No turns match the current filter.</>
-                )}
-              </div>
-            ) : (
-              visibleTurns.map((t) => {
+
+          {visibleTurns.length === 0 ? (
+            <p class="empty">
+              {turns.length === 0 ? (
+                <>
+                  Waiting for API traffic. Run <code>kvdiff -- claude</code>, or <code>kvdiff --demo</code> to see a
+                  recorded session.
+                </>
+              ) : (
+                <>No turns match these filters.</>
+              )}
+            </p>
+          ) : (
+            <ol class="turns">
+              {visibleTurns.map((t) => {
                 const isBreak = isBreakTurn(t);
-                const isUnavailable = t.diagnosis.kind === "USAGE_UNAVAILABLE";
                 const total = Math.max(1, t.usage.totalPromptTokens);
                 const scale = (total / maxPrompt) * 100;
-                const readPct = (t.usage.cacheReadTokens / total) * scale;
-                const writePct = (t.usage.cacheWriteTokens / total) * scale;
-                const uncachedPct = (t.usage.inputTokens / total) * scale;
-                const selected = t.id === selectedTurnId;
-
+                const hit = hitLabel(t);
                 return (
-                  <button
-                    key={t.id}
-                    type="button"
-                    class={`turn-row ${selected ? "selected" : ""} ${isBreak ? "row-break" : ""}`}
-                    onClick={() => setSelectedTurnId(t.id)}
-                  >
-                    <span class="col-turn">#{t.turnIndex}</span>
-                    <span class="col-bar">
-                      <span class="bar-track">
-                        <span class="bar-seg seg-green" style={{ width: `${readPct}%` }} />
-                        <span class="bar-seg seg-amber" style={{ width: `${writePct}%` }} />
-                        <span class="bar-seg seg-red" style={{ width: `${uncachedPct}%` }} />
+                  <li key={t.id}>
+                    <button
+                      type="button"
+                      class={`turn ${isBreak ? "break" : ""}`}
+                      aria-current={t.id === selectedTurnId}
+                      aria-label={`Turn ${t.turnIndex}: ${KIND_LABEL[t.diagnosis.kind]}, ${hit.tone === "muted" ? "no hit rate" : `${hit.text} cache hit`}, ${costLabel(t)}`}
+                      onClick={() => selectTurn(t.id)}
+                    >
+                      <span class="t-index">{t.turnIndex}</span>
+                      <span class="bar" aria-hidden="true">
+                        <i class="seg-read" style={{ width: `${(t.usage.cacheReadTokens / total) * scale}%` }} />
+                        <i class="seg-write" style={{ width: `${(t.usage.cacheWriteTokens / total) * scale}%` }} />
+                        <i class="seg-uncached" style={{ width: `${(t.usage.inputTokens / total) * scale}%` }} />
                       </span>
-                    </span>
-                    <span class={`col-hit ${isBreak ? "text-red" : isUnavailable ? "" : "text-green"}`}>
-                      {isUnavailable ? "n/a" : `${Math.round(t.diagnosis.cacheHitRate * 100)}%`}
-                    </span>
-                    <span class="col-status">
-                      {t.healed ? (
-                        <span class="pill pill-cyan">HEALED</span>
-                      ) : isBreak ? (
-                        <span class="pill pill-red">{t.diagnosis.kind}</span>
-                      ) : isUnavailable ? (
-                        <span class="pill pill-muted">NO USAGE</span>
+                      <span class={`t-hit ${hit.tone}`}>{hit.text}</span>
+                      {t.healed || t.diagnosis.kind !== "NONE" ? (
+                        <span class={`tag ${t.healed ? "healed" : isBreak ? "hot" : ""}`}>
+                          {t.healed ? "Healed" : KIND_LABEL[t.diagnosis.kind]}
+                        </span>
                       ) : (
-                        <span class="pill pill-muted">{t.diagnosis.kind === "FIRST_TURN" ? "WARM" : "HIT"}</span>
+                        <span class="tag-none" aria-hidden="true" />
                       )}
-                    </span>
-                    <span class="col-waste">
-                      {formatTurnWaste(t)}
-                    </span>
-                  </button>
+                      <span class="t-cost">{costLabel(t)}</span>
+                    </button>
+                  </li>
                 );
-              })
-            )}
-          </div>
+              })}
+            </ol>
+          )}
         </section>
 
-        <section class="inspector-panel">
+        <section class="inspector" aria-label="Turn details" ref={inspectorRef}>
           <DiffInspector turn={selectedTurn} />
         </section>
       </main>
+
+      <footer class="foot">
+        <span>kvdiff · local only, nothing leaves this machine except your own API traffic</span>
+        <a href="https://github.com/flipcyde101/kvdiff" target="_blank" rel="noopener noreferrer">
+          GitHub ↗
+        </a>
+        <a href="https://www.cydeworklabs.com/" target="_blank" rel="noopener noreferrer">
+          CydeWork Labs ↗
+        </a>
+      </footer>
     </div>
   );
 }

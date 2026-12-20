@@ -70,6 +70,10 @@ const MIME_TYPES: Record<string, string> = {
   ".json": "application/json; charset=utf-8",
   ".png": "image/png",
   ".ico": "image/x-icon",
+  ".webp": "image/webp",
+  ".ttf": "font/ttf",
+  ".woff2": "font/woff2",
+  ".txt": "text/plain; charset=utf-8",
 };
 
 const OPENAI_GENERATION_PATH_RE = /(?:^|\/)(?:chat\/completions|responses|completions|completion)$/i;
