@@ -1,0 +1,251 @@
+import { describe, it, expect, afterEach } from "vitest";
+import http from "node:http";
+import { DatabaseSync } from "node:sqlite";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { KvStore } from "../src/store.js";
+import { createProxyServer } from "../src/proxy/server.js";
+import { extractConversationFingerprint } from "../src/diff/thread.js";
+import type { ProviderKind, TurnRecord } from "../src/types.js";
+
+function startMockUpstream(handler: http.RequestListener): Promise<{ server: http.Server; url: string }> {
+  return new Promise((resolve) => {
+    const server = http.createServer(handler);
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      if (!addr || typeof addr === "string") throw new Error("bad addr");
+      resolve({ server, url: `http://127.0.0.1:${addr.port}` });
+    });
+  });
+}
+
+function closeServer(server: http.Server): Promise<void> {
+  return new Promise((resolve) => server.close(() => resolve()));
+}
+
+function readJson(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(Buffer.from(c)));
+    req.on("end", () => resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>));
+  });
+}
+
+/** Wait until the store holds `n` turns for the session (recording finishes after the client response). */
+async function waitForTurns(store: KvStore, sessionId: string, n: number, timeoutMs = 3000): Promise<TurnRecord[]> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const turns = store.getSessionTurns(sessionId);
+    if (turns.length >= n) return turns;
+    if (Date.now() > deadline) throw new Error(`expected ${n} turns, have ${turns.length}`);
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
+const chatUsage = {
+  prompt_tokens: 2_000,
+  prompt_tokens_details: { cached_tokens: 0 },
+  completion_tokens: 10,
+};
+
+function turnFor(store: KvStore, sessionId: string, marker: string): TurnRecord {
+  const t = store.getSessionTurns(sessionId).find((x) => x.rawRequestBody.includes(marker));
+  if (!t) throw new Error(`no turn with ${marker}`);
+  return t;
+}
+
+describe("H4: conversation isolation is independent of cache-routing keys", () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+  afterEach(async () => {
+    while (cleanups.length > 0) await cleanups.pop()!();
+  });
+
+  async function runInterleaved(healCacheKey: boolean): Promise<{ store: KvStore; session: string }> {
+    const upstream = await startMockUpstream(async (req, res) => {
+      await readJson(req);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ id: "chatcmpl-x", model: "gpt-5", usage: chatUsage }));
+    });
+    cleanups.push(() => closeServer(upstream.server));
+    const store = new KvStore(":memory:");
+    cleanups.push(() => store.close());
+    const session = `s-abA-${healCacheKey ? "key" : "nokey"}`;
+    const proxy = await createProxyServer({
+      store,
+      port: 0,
+      heal: false,
+      healCacheKey,
+      defaultSessionId: session,
+      upstreamOpenAi: upstream.url,
+    });
+    cleanups.push(() => proxy.close());
+    const post = (body: unknown) =>
+      fetch(`${proxy.url}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      }).then((r) => r.text());
+
+    // 1. Main conversation A starts.
+    await post({ model: "gpt-5", messages: [{ role: "system", content: "main" }, { role: "user", content: "A-first" }] });
+    await waitForTurns(store, session, 1);
+    // 2. Helper conversation B starts (same system prompt, different task).
+    await post({ model: "gpt-5", messages: [{ role: "system", content: "main" }, { role: "user", content: "B-first" }] });
+    await waitForTurns(store, session, 2);
+    // 3. Main conversation A continues.
+    await post({
+      model: "gpt-5",
+      messages: [
+        { role: "system", content: "main" },
+        { role: "user", content: "A-first" },
+        { role: "assistant", content: "ok" },
+        { role: "user", content: "A-third" },
+      ],
+    });
+    await waitForTurns(store, session, 3);
+    return { store, session };
+  }
+
+  it.each([false, true])("A, B, A picks A's turn 1 for A's turn 3 (heal-cache-key %s)", async (healCacheKey) => {
+    const { store, session } = await runInterleaved(healCacheKey);
+    const a3 = turnFor(store, session, "A-third");
+    expect(a3.diagnosis.prevTurnIndex).toBe(turnFor(store, session, "A-first").turnIndex);
+    if (healCacheKey) {
+      // The key really was injected upstream, but it is routing, not identity.
+      expect(a3.healChanges.some((c) => c.includes("prompt_cache_key"))).toBe(true);
+    }
+  });
+
+  it("never stores an injected cache key as the conversation's explicit key", async () => {
+    const { store, session } = await runInterleaved(true);
+    const keys = (store as unknown as { db: DatabaseSync }).db
+      .prepare("SELECT explicit_key FROM turns WHERE session_id = ?")
+      .all(session) as Array<{ explicit_key: string | null }>;
+    expect(keys.map((k) => k.explicit_key)).toEqual([null, null, null]);
+  });
+});
+
+function seed(
+  store: KvStore,
+  sessionId: string,
+  turnIndex: number,
+  provider: ProviderKind,
+  body: Record<string, unknown>,
+  timestampMs = 1_000 + turnIndex
+): TurnRecord {
+  const raw = JSON.stringify(body);
+  return store.recordTurn(
+    {
+      sessionId,
+      turnIndex,
+      timestampMs,
+      provider,
+      endpoint: provider === "anthropic" ? "/v1/messages" : "/v1/chat/completions",
+      model: String(body.model ?? "m"),
+      statusCode: 200,
+      latencyMs: 1,
+      healed: false,
+      healChanges: [],
+      usage: { inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 1, totalPromptTokens: 10 },
+      costUsd: 0,
+      diagnosis: {
+        kind: "FIRST_TURN",
+        byteOffset: null,
+        jsonPath: null,
+        prevSnippet: "",
+        currSnippet: "",
+        summary: "",
+        wastedUsd: 0,
+        cacheHitRate: 0,
+      },
+      rawRequestBody: raw,
+    },
+    extractConversationFingerprint(provider, Buffer.from(raw))
+  );
+}
+
+function fp(provider: ProviderKind, body: Record<string, unknown>) {
+  return extractConversationFingerprint(provider, Buffer.from(JSON.stringify(body)));
+}
+
+describe("H4: baseline candidates are constrained by provider, key and history continuity", () => {
+  it("does not match a turn from another provider with the same first message", () => {
+    const store = new KvStore(":memory:");
+    seed(store, "p", 1, "openai", { model: "gpt-5", messages: [{ role: "user", content: "same" }] });
+    const found = store.findBaselineTurn("p", "local-openai", fp("local-openai", {
+      model: "gpt-5",
+      messages: [{ role: "user", content: "same" }, { role: "assistant", content: "x" }, { role: "user", content: "y" }],
+    }));
+    expect(found).toBeNull();
+    store.close();
+  });
+
+  it("does not fall back from a client-supplied key to another key's turns", () => {
+    const store = new KvStore(":memory:");
+    seed(store, "k", 1, "openai", { model: "gpt-5", prompt_cache_key: "conv-1", messages: [{ role: "user", content: "hi" }] });
+    const other = fp("openai", {
+      model: "gpt-5",
+      prompt_cache_key: "conv-2",
+      messages: [{ role: "user", content: "hi" }, { role: "assistant", content: "x" }, { role: "user", content: "y" }],
+    });
+    expect(store.findBaselineTurn("k", "openai", other)).toBeNull();
+    const same = { ...other, explicitKey: "conv-1" };
+    expect(store.findBaselineTurn("k", "openai", same)?.turnIndex).toBe(1);
+    store.close();
+  });
+
+  it("uses a shared client key only for turns whose history continues", () => {
+    const store = new KvStore(":memory:");
+    // One client key shared by two conversations (e.g. a per-user key).
+    seed(store, "sk", 1, "openai", { model: "gpt-5", prompt_cache_key: "user-1", messages: [{ role: "user", content: "A" }] });
+    seed(store, "sk", 2, "openai", { model: "gpt-5", prompt_cache_key: "user-1", messages: [{ role: "user", content: "B" }] });
+    const a3 = fp("openai", {
+      model: "gpt-5",
+      prompt_cache_key: "user-1",
+      messages: [{ role: "user", content: "A" }, { role: "assistant", content: "x" }, { role: "user", content: "next" }],
+    });
+    expect(store.findBaselineTurn("sk", "openai", a3)?.turnIndex).toBe(1);
+    store.close();
+  });
+
+  it("drops injected keys that older builds stored as conversation keys when a database is opened", () => {
+    const dir = mkdtempSync(join(tmpdir(), "kvdiff-h4-"));
+    try {
+      const dbPath = join(dir, "kv.db");
+      const store = new KvStore(dbPath);
+      seed(store, "inj", 1, "openai", { model: "gpt-5", messages: [{ role: "user", content: "A" }] });
+      seed(store, "inj", 2, "openai", { model: "gpt-5", messages: [{ role: "user", content: "B" }] });
+      store.close();
+      // Simulate a database written by a build that recorded the injected key as identity.
+      const raw = new DatabaseSync(dbPath);
+      raw.exec("UPDATE turns SET explicit_key = 'kvdiff-inj', healed = 1; PRAGMA user_version = 0;");
+      raw.exec("UPDATE turns SET explicit_key = 'client-key' WHERE turn_index = 2;");
+      raw.close();
+      const reopened = new KvStore(dbPath);
+      const keys = reopened
+        .getSessionTurns("inj")
+        .map((t) => (reopened as unknown as { db: DatabaseSync }).db
+          .prepare("SELECT explicit_key FROM turns WHERE id = ?")
+          .get(t.id) as { explicit_key: string | null })
+        .map((r) => r.explicit_key);
+      expect(keys).toEqual([null, "client-key"]);
+      reopened.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a candidate with more messages than the request (not an ancestor)", () => {
+    const store = new KvStore(":memory:");
+    seed(store, "anc", 1, "anthropic", { model: "c", messages: [{ role: "user", content: "start" }] });
+    seed(store, "anc", 2, "anthropic", {
+      model: "c",
+      messages: [{ role: "user", content: "start" }, { role: "assistant", content: "a" }, { role: "user", content: "b" }],
+    });
+    // A retry of the very first request: its ancestor is turn 1, not the longer turn 2.
+    const retry = fp("anthropic", { model: "c", messages: [{ role: "user", content: "start" }] });
+    expect(store.findBaselineTurn("anc", "anthropic", retry)?.turnIndex).toBe(1);
+    store.close();
+  });
+});

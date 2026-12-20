@@ -701,6 +701,8 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
       let healed = false;
       let healChanges: string[] = [];
       let recordedReqBuf = inspectReqBuf;
+      // A prompt_cache_key kvdiff injected routes the cache; it never identifies the conversation.
+      let injectedCacheKey: string | null = null;
 
       const anyHealEnabled = Boolean(opts.heal || opts.healCacheKey || opts.healTimestamps);
       // Mutations apply only to supported generation calls; all other traffic is forwarded byte-for-byte
@@ -713,9 +715,10 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
             baselineBody = baselineTurn.rawRequestBody || ephemeralBodies.get(baselineTurn.id);
           }
         }
+        const cacheKey = opts.healCacheKey && acceptsPromptCacheKey(provider, pathname) ? `kvdiff-${sessionId}` : undefined;
         const healRes = healRequestPayload(provider, inspectReqBuf, {
           sortTools: opts.heal,
-          cacheKey: opts.healCacheKey && acceptsPromptCacheKey(provider, pathname) ? `kvdiff-${sessionId}` : undefined,
+          cacheKey,
           healTimestamps: Boolean(opts.healTimestamps),
           baselineBody,
         });
@@ -724,6 +727,9 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
           recordedReqBuf = healRes.body;
           healed = true;
           healChanges = healRes.changes;
+          if (cacheKey && healRes.changes.some((c) => c.startsWith("injected stable prompt_cache_key"))) {
+            injectedCacheKey = cacheKey;
+          }
         }
       }
 
@@ -842,7 +848,11 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
 
               const currObj = safeParseJsonObject(recordedReqBuf);
               const model = extractModelFromRequest(provider, normalized, currObj);
-              const fingerprint = extractConversationFingerprint(provider, recordedReqBuf, currObj);
+              const recordedFp = extractConversationFingerprint(provider, recordedReqBuf, currObj);
+              const fingerprint =
+                injectedCacheKey !== null && recordedFp.explicitKey === injectedCacheKey
+                  ? { ...recordedFp, explicitKey: null }
+                  : recordedFp;
               const ttl1h = provider === "anthropic" && cacheTtlMs(provider, currObj) === 60 * MINUTE_MS;
               const nowMs = Date.now();
               const rawBodyStr = recordedReqBuf.toString("utf8");

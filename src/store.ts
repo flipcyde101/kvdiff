@@ -222,6 +222,14 @@ export class KvStore {
         "UPDATE turns SET cost_status = CASE WHEN provider = 'local-openai' THEN 'local' ELSE 'legacy' END WHERE cost_status IS NULL;"
       );
     }
+    const version = Number((this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version);
+    if (version < 1) {
+      // Older builds stored the key --heal-cache-key injected (kvdiff-<session>) as the conversation's
+      // explicit key, which made every turn of the session one "conversation". Only client-supplied
+      // keys identify a conversation.
+      this.db.exec("UPDATE turns SET explicit_key = NULL WHERE healed = 1 AND explicit_key = 'kvdiff-' || session_id;");
+      this.db.exec("PRAGMA user_version = 1;");
+    }
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_turns_session_first_user
         ON turns (session_id, first_user_hash, turn_index DESC);
@@ -382,54 +390,49 @@ export class KvStore {
     provider: ProviderKind,
     fp: ConversationFingerprint
   ): TurnRecord | null {
+    // Every candidate: same session and provider, a successful measured turn, and the same client
+    // cache key (null-safe: a keyed request never matches another key's or an unkeyed turn, and
+    // back). Only client-supplied keys are stored; a key kvdiff injects is routing, not identity.
     const selectPrefix = `
       SELECT
         id, session_id, turn_index, timestamp_ms, provider, endpoint, model,
         status_code, latency_ms, healed, heal_changes_json, usage_json,
         cost_usd, cost_status, diagnosis_json, raw_request_body, raw_request_body_gz
       FROM turns
-      WHERE session_id = ? AND status_code >= 200 AND status_code < 300
+      WHERE session_id = ? AND provider = ? AND status_code >= 200 AND status_code < 300
         AND break_kind != 'USAGE_UNAVAILABLE'
+        AND explicit_key IS ?
     `;
+    const order = "ORDER BY turn_index DESC, id DESC LIMIT 1";
+    const base = [sessionId, provider, fp.explicitKey] as const;
+    const first = (where: string, ...params: Array<string | number>): TurnRecord | null => {
+      const row = this.db.prepare(`${selectPrefix} ${where} ${order}`).get(...base, ...params) as unknown as
+        | RawTurnRow
+        | undefined;
+      return row ? hydrateTurn(row) : null;
+    };
 
-    // 1. Explicit cache routing key (e.g. OpenAI prompt_cache_key)
-    if (fp.explicitKey) {
-      const row = this.db
-        .prepare(`${selectPrefix} AND explicit_key = ? ORDER BY turn_index DESC, id DESC LIMIT 1`)
-        .get(sessionId, fp.explicitKey) as unknown as RawTurnRow | undefined;
-      if (row) return hydrateTurn(row);
-    }
-
-    // 2. Matching first user message hash (links normal follow-ups, volatile system prompts, and model switches
-    //    while isolating concurrent subagents and background helper calls).
+    // 1. Same first user message, and the candidate is a prefix-compatible ancestor (no more
+    //    messages than this request). Links follow-ups, volatile system prompts and model switches
+    //    while isolating concurrent subagents and helper calls.
     if (fp.firstUserHash) {
-      const row = this.db
-        .prepare(`${selectPrefix} AND first_user_hash = ? ORDER BY turn_index DESC, id DESC LIMIT 1`)
-        .get(sessionId, fp.firstUserHash) as unknown as RawTurnRow | undefined;
-      if (row) return hydrateTurn(row);
+      const hit = first("AND first_user_hash = ? AND message_count <= ?", fp.firstUserHash, fp.messageCount);
+      if (hit) return hit;
     }
 
-    // 3. Empty-history requests (e.g. messages: [] or previous_response_id continuations)
+    // 2. Empty-history requests (e.g. messages: []).
     if (!fp.firstUserHash) {
       if (fp.systemHash) {
-        const row = this.db
-          .prepare(`${selectPrefix} AND provider = ? AND system_hash = ? ORDER BY turn_index DESC, id DESC LIMIT 1`)
-          .get(sessionId, provider, fp.systemHash) as unknown as RawTurnRow | undefined;
-        if (row) return hydrateTurn(row);
+        const hit = first("AND system_hash = ?", fp.systemHash);
+        if (hit) return hit;
       }
-      const row = this.db
-        .prepare(`${selectPrefix} AND provider = ? AND first_user_hash IS NULL ORDER BY turn_index DESC, id DESC LIMIT 1`)
-        .get(sessionId, provider) as unknown as RawTurnRow | undefined;
-      if (row) return hydrateTurn(row);
+      return first("AND first_user_hash IS NULL");
     }
 
-    // 4. Multi-turn continuation whose first message was compacted/rewritten while keeping the same system prompt.
+    // 3. Multi-turn continuation whose first message was compacted/rewritten while keeping the same system prompt.
     //    Single-message turns with a new firstUserHash are treated as fresh conversations (e.g. subagents).
-    if (fp.firstUserHash && fp.systemHash && fp.messageCount > 1) {
-      const row = this.db
-        .prepare(`${selectPrefix} AND provider = ? AND system_hash = ? ORDER BY turn_index DESC, id DESC LIMIT 1`)
-        .get(sessionId, provider, fp.systemHash) as unknown as RawTurnRow | undefined;
-      if (row) return hydrateTurn(row);
+    if (fp.systemHash && fp.messageCount > 1) {
+      return first("AND system_hash = ?", fp.systemHash);
     }
 
     return null;
