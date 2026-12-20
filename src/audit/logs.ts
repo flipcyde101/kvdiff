@@ -279,18 +279,41 @@ function optNum(v: unknown): number | undefined {
   return typeof v === "number" && Number.isFinite(v) ? v : undefined;
 }
 
-/** Rows parsed so far for one source, plus records that could not be measured. */
+/** Where a request without enough cache counters sat in its stream (it bounds the comparisons around it). */
+interface UnmeasuredMarker {
+  timestampMs: number;
+  streamKey: string;
+}
+
+/**
+ * Rows parsed so far for one source, plus records that could not be measured. A request is in at
+ * most one of the two maps: a measured record replaces an unmeasured copy of the same request in
+ * either arrival order, and an unmeasured copy never displaces a measured one (R12).
+ */
 interface SourceRows {
   rows: Map<string, NormalizedLogRow>;
-  unmeasured: Set<string>;
+  unmeasured: Map<string, UnmeasuredMarker>;
 }
 
 function newSourceRows(): SourceRows {
-  return { rows: new Map(), unmeasured: new Set() };
+  return { rows: new Map(), unmeasured: new Map() };
+}
+
+/** Record a measured copy of a request; it keeps the time the request was first seen. */
+function putMeasured(out: SourceRows, key: string, row: NormalizedLogRow): void {
+  const firstSeen = out.rows.get(key)?.timestampMs ?? out.unmeasured.get(key)?.timestampMs;
+  if (firstSeen !== undefined) row.timestampMs = firstSeen;
+  out.unmeasured.delete(key);
+  out.rows.set(key, row);
+}
+
+/** Record an unmeasured copy of a request, unless some copy of it is already known. */
+function putUnmeasured(out: SourceRows, key: string, marker: UnmeasuredMarker): void {
+  if (out.rows.has(key) || out.unmeasured.has(key)) return;
+  out.unmeasured.set(key, marker);
 }
 
 function parseClaudeFile(out: SourceRows, scan: ScanState, logFile: LogFile): void {
-  const seen = out.rows;
   {
     const { path: file, text } = logFile;
     const lines = text.split(/\r?\n/);
@@ -322,20 +345,25 @@ function parseClaudeFile(out: SourceRows, scan: ScanState, logFile: LogFile): vo
         ? `${String(msg.id ?? "")}::${String(d.requestId ?? "")}::${streamKey}`
         : `line::${file}::${lineNo}`;
 
-      // Without both cache counters the hit rate and any loss are unknown, not 0.
-      if (optNum(usage.cache_read_input_tokens) === undefined || optNum(usage.cache_creation_input_tokens) === undefined) {
-        if (num(usage.input_tokens) > 0) out.unmeasured.add(dedupeKey);
-        continue;
-      }
-      const cr = num(usage.cache_read_input_tokens);
-      const cw = num(usage.cache_creation_input_tokens);
-      const inp = num(usage.input_tokens);
-      const total = cr + cw + inp;
-      if (total === 0) continue;
-
+      // Same rule as the live parser: the write is measured by the aggregate, or by both TTL buckets
+      // when the aggregate is absent (M4).
       const cc = (usage.cache_creation as Record<string, unknown> | undefined) ?? {};
       const w5 = optNum(cc.ephemeral_5m_input_tokens);
       const w1 = optNum(cc.ephemeral_1h_input_tokens);
+      const aggregate = optNum(usage.cache_creation_input_tokens);
+      const writeMeasured = aggregate !== undefined || (w5 !== undefined && w1 !== undefined);
+      // Without both cache counters the hit rate and any loss are unknown, not 0. Any record with a
+      // token in it counts (zero ordinary input with many reads is still a request).
+      if (optNum(usage.cache_read_input_tokens) === undefined || !writeMeasured) {
+        const any = num(usage.input_tokens) + num(usage.cache_read_input_tokens) + num(aggregate) + num(w5) + num(w1);
+        if (any > 0) putUnmeasured(out, dedupeKey, { timestampMs: ts, streamKey });
+        continue;
+      }
+      const cr = num(usage.cache_read_input_tokens);
+      const cw = aggregate ?? (w5 ?? 0) + (w1 ?? 0);
+      const inp = num(usage.input_tokens);
+      const total = cr + cw + inp;
+      if (total === 0) continue;
 
       const row: NormalizedLogRow = {
         timestampMs: ts,
@@ -350,11 +378,7 @@ function parseClaudeFile(out: SourceRows, scan: ScanState, logFile: LogFile): vo
         totalPromptTokens: total,
       };
 
-      const prev = seen.get(dedupeKey);
-      if (prev) {
-        row.timestampMs = prev.timestampMs;
-      }
-      seen.set(dedupeKey, row);
+      putMeasured(out, dedupeKey, row);
     }
   }
 }
@@ -368,26 +392,23 @@ function parseCodexFile(out: SourceRows, scan: ScanState, logFile: LogFile): voi
     for (let lineNo = 0; lineNo < lines.length; lineNo++) {
       const line = lines[lineNo];
       const head = line.slice(0, 400);
-      if (head.includes('"turn_context"')) {
-        // A new context replaces the old one: when it names no usable model, the model is unknown
-        // from here on (the previous one is not carried over).
-        currentModel = "";
-        try {
-          const d = JSON.parse(line) as { payload?: { model?: string } };
-          if (typeof d.payload?.model === "string" && d.payload.model.trim()) {
-            currentModel = d.payload.model.trim();
-          }
-        } catch {
-          noteMalformed(scan, file, lineNo);
-        }
-        continue;
-      }
-      if (!head.includes('"token_count"')) continue;
+      const maybeContext = head.includes('"turn_context"');
+      if (!maybeContext && !head.includes('"token_count"')) continue;
       let d: Record<string, unknown>;
       try {
         d = JSON.parse(line) as Record<string, unknown>;
       } catch {
         noteMalformed(scan, file, lineNo);
+        // A context event that cannot be read still ends the previous context (conservative).
+        if (maybeContext) currentModel = "";
+        continue;
+      }
+      if (d.type === "turn_context") {
+        // A new context replaces the old one: when it names no usable model, the model is unknown
+        // from here on (the previous one is not carried over). Only the event's own type decides:
+        // other events may mention "turn_context" in their text (R14).
+        const model = (d.payload as { model?: unknown } | undefined)?.model;
+        currentModel = typeof model === "string" && model.trim() ? model.trim() : "";
         continue;
       }
       const payload = d.payload as Record<string, unknown> | undefined;
@@ -405,16 +426,16 @@ function parseCodexFile(out: SourceRows, scan: ScanState, logFile: LogFile): voi
       if (prompt === 0) continue;
 
       const dedupeKey = `${file}::${num(tot.input_tokens)}:${num(tot.cached_input_tokens)}:${num(tot.output_tokens)}:${num(tot.total_tokens)}`;
-      if (out.rows.has(dedupeKey) || out.unmeasured.has(dedupeKey)) continue;
+      if (out.rows.has(dedupeKey)) continue;
       if (optNum(last.cached_input_tokens) === undefined) {
         // No cache-read counter: the hit rate and any loss are unknown, not 0.
-        out.unmeasured.add(dedupeKey);
+        putUnmeasured(out, dedupeKey, { timestampMs: ts, streamKey: file });
         continue;
       }
 
       const cr = Math.min(prompt, num(last.cached_input_tokens));
       const cw = num(last.cache_write_input_tokens);
-      out.rows.set(dedupeKey, {
+      putMeasured(out, dedupeKey, {
         timestampMs: ts,
         model: currentModel,
         streamKey: file,
@@ -500,11 +521,25 @@ function summarizeSource(
   const byCause: Record<string, LogAuditCauseSummary> = {};
   const examples: LogAuditLossExample[] = [];
 
-  for (const list of streams.values()) {
+  // Each stream in request order, unmeasured requests included as gaps: a request whose counters
+  // are missing sits between its neighbours, so neither neighbour is compared across it (R05).
+  const sequences = new Map<string, Array<NormalizedLogRow | UnmeasuredMarker>>();
+  for (const [key, list] of streams) sequences.set(key, [...list]);
+  for (const m of parsed.unmeasured.values()) {
+    const list = sequences.get(m.streamKey) ?? [];
+    list.push(m);
+    sequences.set(m.streamKey, list);
+  }
+  const measured = (e: NormalizedLogRow | UnmeasuredMarker): e is NormalizedLogRow => "totalPromptTokens" in e;
+
+  for (const list of sequences.values()) {
     list.sort((a, b) => a.timestampMs - b.timestampMs);
     for (let i = 1; i < list.length; i++) {
-      const prev = list[i - 1];
-      const curr = list[i];
+      const prevEntry = list[i - 1];
+      const currEntry = list[i];
+      if (!measured(prevEntry) || !measured(currEntry)) continue;
+      const prev = prevEntry;
+      const curr = currEntry;
       if (prev.totalPromptTokens < minPromptTokens) continue;
       // Skip compaction / prompt shrinkage (>20% drop)
       if (curr.totalPromptTokens < 0.8 * prev.totalPromptTokens) continue;
