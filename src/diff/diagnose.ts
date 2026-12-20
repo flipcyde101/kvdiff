@@ -320,6 +320,37 @@ function usageUnavailableSummary(usage: TokenUsage): string {
   return `Provider response did not report ${names} token counts, so this turn's cache behaviour cannot be measured. ${advice}`;
 }
 
+/**
+ * Anthropic's proof that a compaction's kept part (tools, system prompt, kept messages) was served
+ * from cache in full, in tokens rather than bytes. Anthropic reads a cached prefix only up to a
+ * cache_control breakpoint (or a block boundary shortly before one) that a request cached, and
+ * always the longest one cached. When both the baseline and this request put a breakpoint on the
+ * last block of the kept part, the baseline cached (or refreshed) the prefix ending exactly there,
+ * and this request started within that breakpoint's lifetime of the baseline's start, that entry
+ * is still cached: any read reaches at least the end of the kept part. Required as well:
+ * - both request starts are recorded (no estimated cache age) and the baseline reported cache use;
+ * - the uncached tokens fit in this request's items after the kept part (a token spans at least one
+ *   byte, so more than their bytes uncached means part of the kept part was not served).
+ * Anything else gives no proof, and the byte bound alone decides.
+ */
+function servedAtAnthropicBreakpoint(
+  shape: CompactionShape,
+  prevTurn: TurnRecord,
+  currStartMs: number | undefined,
+  uncachedTokens: number
+): boolean {
+  const mark = shape.keptEndBreakpoint;
+  if (prevTurn.provider !== "anthropic" || mark === null) return false;
+  const prevStartMs = prevTurn.requestStartedMs;
+  if (typeof prevStartMs !== "number" || typeof currStartMs !== "number") return false;
+  const lifetimeMs = isAnthropic1hCacheControl(mark.prev) ? 60 * MINUTE_MS : 5 * MINUTE_MS;
+  const ageMs = currStartMs - prevStartMs;
+  if (!(ageMs >= 0 && ageMs <= lifetimeMs)) return false;
+  const prevUsage = prevTurn.usage;
+  if (prevUsage.cacheReadTokens + prevUsage.cacheWriteTokens <= 0) return false;
+  return uncachedTokens <= shape.newItemBytes + LOSS_FLOOR_TOKENS.anthropic;
+}
+
 /** Provider-specific advice for keeping the prefix in front of the history cached across compaction. */
 function compactionAdvice(provider: ProviderKind): string {
   if (provider === "anthropic") {
@@ -537,14 +568,19 @@ export function diagnoseCacheBreak(params: {
     // The prefix in front of the rewrite (tools, system prompt) was cached before. The exemption needs
     // it fully served now (R04): the reads reach what the baseline could have cached of it, the
     // smaller of the baseline's prompt and the kept part's bound (a token spans at least one byte),
-    // less the provider's fixed floor. Nothing estimates how a shortfall splits; any shortfall
-    // keeps ordinary accounting.
+    // less the provider's fixed floor. That bound counts bytes, and real text runs about four bytes
+    // per token, so on Anthropic the breakpoint proof (servedAtAnthropicBreakpoint) also shows it.
+    // Nothing estimates how a shortfall splits; any shortfall keeps ordinary accounting.
     const keptCachedBound = Math.min(expectedCacheable, compactionShape.keptPrefixBytes);
-    if (currUsage.cacheReadTokens === 0 || currUsage.cacheReadTokens + LOSS_FLOOR_TOKENS[provider] < keptCachedBound) {
-      gaps.push("prefix_not_served");
-    }
     // Served in full, every uncached token is the rewritten history's one-time re-cache.
     const uncachedTokens = Math.max(0, totalPrompt - currUsage.cacheReadTokens);
+    const servedWithinBound = currUsage.cacheReadTokens + LOSS_FLOOR_TOKENS[provider] >= keptCachedBound;
+    if (
+      currUsage.cacheReadTokens === 0 ||
+      !(servedWithinBound || servedAtAnthropicBreakpoint(compactionShape, prevTurn, params.currRequestStartMs, uncachedTokens))
+    ) {
+      gaps.push("prefix_not_served");
+    }
     const shapeFacts = {
       messagesBefore: compactionShape.messagesBefore,
       messagesAfter: compactionShape.messagesAfter,

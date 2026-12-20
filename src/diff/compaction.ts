@@ -46,6 +46,19 @@ export interface CompactionShape {
    * estimate of its size.
    */
   keptPrefixBytes: number;
+  /**
+   * Canonical bytes of this request's items from the first rewritten one on (the summary and what
+   * follows it). A token spans at least one byte, so they hold at most this many tokens: when more
+   * than that was uncached, part of the kept prefix was not served.
+   */
+  newItemBytes: number;
+  /**
+   * Anthropic only: the cache_control breakpoints both requests put on the last block of the kept
+   * part (the last kept message's last part, else the last system block, else the last tool when
+   * there is no system prompt). Null when either request has none there, or the system prompt is a
+   * plain string (which cannot carry one, so a breakpoint on a tool would not cover it).
+   */
+  keptEndBreakpoint: { prev: Record<string, unknown>; curr: Record<string, unknown> } | null;
 }
 
 const SURVIVOR_LIMIT = 0.5;
@@ -149,6 +162,29 @@ function contextKey(provider: ProviderKind, obj: Record<string, unknown>, ignore
   return canonical(parts, ignore);
 }
 
+/** The ephemeral cache_control breakpoint on an Anthropic block, or null. */
+function breakpointOf(block: unknown): Record<string, unknown> | null {
+  if (!isRecord(block) || !isRecord(block.cache_control)) return null;
+  const cc = block.cache_control;
+  return cc.type === undefined || cc.type === "ephemeral" ? cc : null;
+}
+
+/** The breakpoint on the last block of an Anthropic request's first `kept` items, tools and system prompt. */
+function anthropicKeptEndBreakpoint(obj: Record<string, unknown>, items: unknown[], kept: number): Record<string, unknown> | null {
+  if (kept > 0) {
+    const last = items[kept - 1];
+    const content = isRecord(last) ? last.content : undefined;
+    return Array.isArray(content) && content.length > 0 ? breakpointOf(content[content.length - 1]) : null;
+  }
+  const system = obj.system;
+  if (Array.isArray(system) && system.length > 0) return breakpointOf(system[system.length - 1]);
+  // A nonempty string system prompt (or any other non-list value) renders after the tools unmarked.
+  const noSystem = system === undefined || system === null || system === "" || (Array.isArray(system) && system.length === 0);
+  if (!noSystem) return null;
+  const tools = obj.tools;
+  return Array.isArray(tools) && tools.length > 0 ? breakpointOf(tools[tools.length - 1]) : null;
+}
+
 export function detectCompaction(
   provider: ProviderKind,
   prevObj: Record<string, unknown> | null,
@@ -196,6 +232,12 @@ export function detectCompaction(
   if (currTail.length - 1 > MAX_NEW_ITEMS) gaps.push("too_many_new_items");
 
   const bytes = (k: string): number => Buffer.byteLength(k, "utf8");
+  let keptEndBreakpoint: CompactionShape["keptEndBreakpoint"] = null;
+  if (provider === "anthropic") {
+    const prevMark = anthropicKeptEndBreakpoint(prevObj, prev, b);
+    const currMark = anthropicKeptEndBreakpoint(currObj, curr, b);
+    if (prevMark && currMark) keptEndBreakpoint = { prev: prevMark, curr: currMark };
+  }
   return {
     messagesBefore: prev.length,
     messagesAfter: curr.length,
@@ -203,5 +245,7 @@ export function detectCompaction(
     replacedMessages: replaced,
     gaps,
     keptPrefixBytes: bytes(currContext) + currKeys.slice(0, b).reduce((acc, k) => acc + bytes(k), 0),
+    newItemBytes: currTail.reduce((acc, k) => acc + bytes(k), 0),
+    keptEndBreakpoint,
   };
 }
