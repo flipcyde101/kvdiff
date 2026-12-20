@@ -7,6 +7,8 @@ All notable changes to kvdiff are recorded here. The format follows [Keep a Chan
 ### Security
 
 - The session API (`/__kvdiff/api/sessions`, `.../turns`, `/__kvdiff/api/events`) now requires a per-launch access token. `serve`, `ui` and `--demo` print `http://127.0.0.1:<port>/?token=<t>`; opening it sets an `HttpOnly; SameSite=Strict` cookie and redirects to `/`. Scripts send `Authorization: Bearer <t>` using `~/.kvdiff/ui-token` (`$KVDIFF_HOME/ui-token`), which is user-only and removed on clean shutdown. Missing or wrong tokens get HTTP 401 `{"error":{"code":"unauthorized"}}`. Before, any local process could read session metadata and diagnostic excerpts.
+- `--no-store-body` no longer keeps prompt excerpts. Diagnosis `prevSnippet`/`currSnippet` are dropped before a turn is saved, so no request text reaches SQLite, the session API, SSE or `report --json`; diagnoses carry `"excerptRedacted":"privacy"` and the UI says "Excerpt hidden (privacy mode)". Byte offset, JSON path, summary, token counts and model remain.
+- `kvdiff prune --bodies-only` also clears the excerpts cut from the bodies it clears, including the copy in the next turn that used the body as its baseline, reports `excerptsCleared`, and scrubs excerpts that older versions left in privacy-mode rows.
 - The Host/Origin check now accepts only the bound address and port (plus `localhost`, `127.0.0.1`, `[::1]` on loopback binds) and also applies to non-loopback binds, which previously allowed every Host.
 
 ### Fixed

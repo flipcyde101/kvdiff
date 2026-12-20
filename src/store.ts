@@ -63,6 +63,11 @@ export interface PruneSessionsResult {
 export interface PruneBodiesResult {
   dryRun: boolean;
   bodiesCleared: number;
+  /**
+   * Turns whose diagnosis excerpts (prevSnippet/currSnippet) were (or would be) cleared because a
+   * body they were cut from is no longer stored: the turn's own body or its baseline turn's body.
+   */
+  excerptsCleared: number;
   /** Turns whose stored body was (or, in a dry run, would be) cleared, grouped by session. */
   sessions: Array<{ sessionId: string; turnIndexes: number[] }>;
 }
@@ -213,6 +218,8 @@ export class KvStore {
       ttl1h: options?.ttl1h,
     });
     const persistBody = options?.storeBody !== false;
+    // Privacy mode: excerpts are cut from request text, so they are never written or returned.
+    const diagnosis = persistBody ? turn.diagnosis : redactDiagnosisExcerpts(turn.diagnosis, "privacy");
     const rawBuf = persistBody ? Buffer.from(turn.rawRequestBody, "utf8") : Buffer.alloc(0);
     const useGz = persistBody && rawBuf.length >= GZIP_MIN_BYTES;
     const storedPlain = !persistBody || useGz ? "" : turn.rawRequestBody;
@@ -242,10 +249,10 @@ export class KvStore {
       JSON.stringify(turn.healChanges),
       JSON.stringify(turn.usage),
       turn.costUsd,
-      turn.diagnosis.cacheHitRate,
-      turn.diagnosis.wastedUsd,
-      turn.diagnosis.kind,
-      JSON.stringify(turn.diagnosis),
+      diagnosis.cacheHitRate,
+      diagnosis.wastedUsd,
+      diagnosis.kind,
+      JSON.stringify(diagnosis),
       storedPlain,
       storedGz,
       fp.explicitKey,
@@ -260,6 +267,7 @@ export class KvStore {
     return {
       id: Number(res.lastInsertRowid),
       ...turn,
+      diagnosis,
     };
   }
 
@@ -531,6 +539,10 @@ export class KvStore {
    * never count toward `keepPerSession`. A body is cleared only when it is outside the newest
    * `keepPerSession` stored bodies of its session AND, if `cutoffMs` is given, its turn timestamp is
    * before `cutoffMs`. With `dryRun`, nothing is changed and the exact turns are listed.
+   *
+   * Diagnosis excerpts are cut from two bodies (the turn's own and its baseline's). After the bodies
+   * are cleared, every excerpt with a source body that is no longer stored is cleared too, which
+   * also scrubs excerpts left in body-less rows by older privacy-mode versions.
    */
   pruneBodies(opts: { keepPerSession: number; cutoffMs?: number; dryRun?: boolean }): PruneBodiesResult {
     const dryRun = opts.dryRun === true;
@@ -558,7 +570,8 @@ export class KvStore {
         bySession.set(r.session_id, list);
       }
       let bodiesCleared = rows.length;
-      if (!dryRun && rows.length > 0) {
+      // Dry runs execute the same statements inside the transaction and roll back, so the counts are exact.
+      if (rows.length > 0) {
         const res = this.db
           .prepare(
             "UPDATE turns SET raw_request_body = '', raw_request_body_gz = NULL WHERE id IN (SELECT value FROM json_each(?))"
@@ -566,10 +579,12 @@ export class KvStore {
           .run(JSON.stringify(rows.map((r) => Number(r.id))));
         bodiesCleared = Number(res.changes ?? 0);
       }
+      const excerptsCleared = this.clearOrphanedExcerpts();
       this.db.exec(dryRun ? "ROLLBACK" : "COMMIT");
       return {
         dryRun,
         bodiesCleared,
+        excerptsCleared,
         sessions: [...bySession].map(([sessionId, turnIndexes]) => ({ sessionId, turnIndexes })),
       };
     } catch (err) {
@@ -580,6 +595,35 @@ export class KvStore {
       }
       throw err;
     }
+  }
+
+  /** Clear diagnosis excerpts whose own or baseline body is no longer stored. Returns the rows changed. */
+  private clearOrphanedExcerpts(): number {
+    const res = this.db
+      .prepare(`
+        UPDATE turns
+        SET diagnosis_json = json_set(
+          diagnosis_json,
+          '$.prevSnippet', '',
+          '$.currSnippet', '',
+          '$.prevHighlightOffset', json('null'),
+          '$.currHighlightOffset', json('null'),
+          '$.excerptRedacted', COALESCE(json_extract(diagnosis_json, '$.excerptRedacted'), 'pruned')
+        )
+        WHERE (COALESCE(json_extract(diagnosis_json, '$.prevSnippet'), '') != ''
+               OR COALESCE(json_extract(diagnosis_json, '$.currSnippet'), '') != '')
+          AND (
+            (length(raw_request_body) = 0 AND COALESCE(length(raw_request_body_gz), 0) = 0)
+            OR EXISTS (
+              SELECT 1 FROM turns b
+              WHERE b.session_id = turns.session_id
+                AND b.turn_index = json_extract(turns.diagnosis_json, '$.prevTurnIndex')
+                AND length(b.raw_request_body) = 0 AND COALESCE(length(b.raw_request_body_gz), 0) = 0
+            )
+          )
+      `)
+      .run();
+    return Number(res.changes ?? 0);
   }
 
   /** Back-compat wrapper: keep the newest `keepPerSession` stored bodies per session, no age filter. */
@@ -601,6 +645,19 @@ export class KvStore {
   close(): void {
     this.db.close();
   }
+}
+
+/** Drop every excerpt of request text from a diagnosis, keeping offsets, path, summary and metrics. */
+export function redactDiagnosisExcerpts(d: CacheDiagnosis, reason: "privacy" | "pruned"): CacheDiagnosis {
+  if (!d.prevSnippet && !d.currSnippet && d.excerptRedacted) return d;
+  return {
+    ...d,
+    prevSnippet: "",
+    currSnippet: "",
+    prevHighlightOffset: null,
+    currHighlightOffset: null,
+    excerptRedacted: d.excerptRedacted ?? reason,
+  };
 }
 
 function hydrateSessionSummary(r: RawSessionAggRow): SessionSummary {

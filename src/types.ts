@@ -58,6 +58,12 @@ export interface CacheDiagnosis {
   fullReprocess?: boolean;
   /** False when the cloud model is not in the pricing table (costs shown as $0 are unknown, not free). */
   pricingKnown?: boolean;
+  /**
+   * Set when prevSnippet/currSnippet were removed: "privacy" under --no-store-body (excerpts are
+   * never stored or sent), "pruned" after `kvdiff prune --bodies-only` cleared a body they came from.
+   * Offsets, JSON path, summary, token counts and model stay.
+   */
+  excerptRedacted?: "privacy" | "pruned";
 }
 
 export interface TurnRecord {

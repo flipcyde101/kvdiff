@@ -111,7 +111,8 @@ Options:
   --heal                          Opt-in: reorder tool definitions by name (lossless)
   --heal-cache-key                Opt-in: inject stable prompt_cache_key (OpenAI chat/responses)
   --heal-timestamps               Opt-in: pin labeled clock fields (Current time: ...) in system prompts
-  --no-store-body                 Do not persist raw request bodies in SQLite (in-memory diffing)
+  --no-store-body                 Privacy mode: no request text in SQLite, the API or reports
+                                  (bodies and diff excerpts stay in memory; offsets/paths kept)
   --fail-on-break                 Wrap mode CI gate: exit 2 if any cache break occurs
   --min-hit-rate <pct>            Wrap mode CI gate: exit 2 if weighted hit rate < pct (0-100)
   --json                          Machine-readable JSON output (sessions, report, prune, audit-logs)
@@ -410,6 +411,7 @@ function runPrune(store: KvStore, args: ParsedArgs): void {
               cutoffMs: cutoffMs ?? null,
             },
             bodiesCleared: res.bodiesCleared,
+            excerptsCleared: res.excerptsCleared,
             sessions: res.sessions,
           },
           null,
@@ -421,7 +423,8 @@ function runPrune(store: KvStore, args: ParsedArgs): void {
     const age = cutoffMs !== undefined ? `, turns before ${new Date(cutoffMs).toISOString()}` : "";
     console.log(
       `${dryRun ? `${prefix} clear` : `${prefix} Cleared`} ${res.bodiesCleared} stored request bodies across ${res.sessions.length} sessions ` +
-        `(keeping the newest ${args.keepRecentBodies} stored per session${age}). ${tail}`
+        `(keeping the newest ${args.keepRecentBodies} stored per session${age}), and ${res.excerptsCleared} diagnosis excerpts ` +
+        `cut from bodies no longer stored. ${tail}`
     );
     for (const s of res.sessions) {
       console.log(`  - ${s.sessionId}: turns ${s.turnIndexes.join(", ")}`);

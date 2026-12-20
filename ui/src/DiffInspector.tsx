@@ -105,6 +105,14 @@ export function DiffInspector({ turn }: Props) {
         </p>
       )}
 
+      {d.excerptRedacted && !d.prevSnippet && !d.currSnippet && d.byteOffset !== null && (
+        <p class="snip-hidden">
+          {d.excerptRedacted === "privacy"
+            ? "Excerpt hidden (privacy mode). kvdiff ran with --no-store-body, so no request text is stored or sent; the byte offset and JSON path above still show where the prompt changed."
+            : "Excerpt removed by prune: the request body it came from was cleared. The byte offset and JSON path above still show where the prompt changed."}
+        </p>
+      )}
+
       {d.byteOffset !== null && (d.prevSnippet || d.currSnippet) && (
         <div class="snips">
           <div>

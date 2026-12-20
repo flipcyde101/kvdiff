@@ -196,6 +196,7 @@ h1, h2, h3, p { margin: 0; }
   margin: 0; padding: 12px 14px; background: var(--card); border: 1px solid var(--line); border-radius: 4px;
   font: 13px/1.6 var(--mono); letter-spacing: 0; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--muted);
 }
+.snip-hidden { margin-top: 18px; padding: 10px 12px; border: 1px dashed var(--line); border-radius: 4px; font-size: 13px; color: var(--muted); }
 .snip .same { color: var(--soft); }
 .snip .del { color: #ffd2ca; background: #ff4b3033; text-decoration: line-through; text-decoration-color: #ff4b30b0; border-radius: 2px; }
 .snip .ins { color: #120806; background: var(--hot); border-radius: 2px; font-weight: 600; }
