@@ -140,3 +140,27 @@ describe("R10: a valid ancestor behind more than 64 newer helper branches", () =
     expect(ext.diagnosis.baselineInferred).toBeUndefined();
   });
 });
+
+describe("Fractional same-millisecond request starts (proxy arrival order)", () => {
+  it("are stored exactly and order baselines within one millisecond", () => {
+    const store = newStore();
+    const t1 = recordBody(store, "anthropic", { model, system, messages: [u("same ms")] }, { startedAt: 70_000.001 });
+    const t2 = recordBody(store, "anthropic", { model, system, messages: [u("same ms"), a("ok"), u("next")] }, { startedAt: 70_000.002 });
+    const t3 = recordBody(
+      store,
+      "anthropic",
+      { model, system, messages: [u("same ms"), a("ok"), u("next"), a("ok"), u("third")] },
+      { startedAt: 70_000.003 }
+    );
+    expect(t3.diagnosis.prevTurnIndex).toBe(t2.turnIndex);
+    // A request that arrived between the two only sees the one that started before it.
+    const between = recordBody(
+      store,
+      "anthropic",
+      { model, system, messages: [u("same ms"), a("ok"), u("next"), a("ok"), u("other")] },
+      { startedAt: 70_000.0015 }
+    );
+    expect(between.diagnosis.prevTurnIndex).toBe(t1.turnIndex);
+    expect(store.getSessionTurns("s").map((t) => t.requestStartedMs)).toEqual([70_000.001, 70_000.002, 70_000.003, 70_000.0015]);
+  });
+});
