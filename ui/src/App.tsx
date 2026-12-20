@@ -28,9 +28,9 @@ import {
   formatSeconds,
   generationLabel,
   formatTokens,
-  formatUsd,
   hitLabel,
   isBreakTurn,
+  maxPromptTokens,
   sessionRepaidText,
   sessionSpendLabel,
   sessionWastedLabel,
@@ -109,6 +109,10 @@ export function App() {
           if (keepCurrent && prev && tList.some((t) => t.id === prev)) return prev;
           return pickWorstBreak(tList)?.id ?? tList[tList.length - 1]?.id ?? null;
         }),
+      resetFilters: () => {
+        setModelFilter("all");
+        setBreaksOnly(false);
+      },
       setErrorMsg,
       setAuthNeeded,
       setRefreshing,
@@ -249,10 +253,7 @@ export function App() {
   });
   const filtered = breaksOnly || modelFilter !== "all";
   const selectedTurn = turns.find((t) => t.id === selectedTurnId) ?? null;
-  const maxPrompt = Math.max(
-    1,
-    ...visibleTurns.filter((t) => usageBar(t.usage).known).map((t) => t.usage.totalPromptTokens)
-  );
+  const maxPrompt = maxPromptTokens(visibleTurns);
   const hitRate = activeSession ? activeSession.weightedCacheHitRate : null;
   const stale = Boolean(errorMsg) || streamDisconnected;
   const liveText = !loaded

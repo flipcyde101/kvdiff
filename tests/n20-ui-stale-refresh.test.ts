@@ -53,6 +53,7 @@ function screen() {
     setActiveSessionId: (id) => void (state.active = id),
     setSessions: (list) => void (state.sessions = list),
     selectTurn: (turns, keepCurrent) => void state.selected.push({ ids: turns.map((t) => t.id), keepCurrent }),
+    resetFilters: () => {},
     setErrorMsg: (message) => void (state.error = message),
     setAuthNeeded: (needed) => void (state.authNeeded = needed),
     setRefreshing: (on) => void (state.refreshing = on),

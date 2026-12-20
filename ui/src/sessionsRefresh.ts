@@ -11,6 +11,8 @@ export interface RefreshTarget {
   setSessions(sessions: SessionSummary[]): void;
   /** Choose the turn to show from a freshly loaded list; `keepCurrent`: the one on screen may stay. */
   selectTurn(turns: TurnSummary[], keepCurrent: boolean): void;
+  /** The refresh is moving the screen to another session: the turn filters chosen for the old one go (N37). */
+  resetFilters(): void;
   setErrorMsg(message: string | null): void;
   setAuthNeeded(needed: boolean): void;
   setRefreshing(refreshing: boolean): void;
@@ -71,6 +73,9 @@ export function createSessionsRefresher(t: RefreshTarget): SessionsRefresher {
           ? currentActive
           : list[0]?.id ?? null;
 
+      // N37: as when a session is chosen by hand. A model filter of the session that went away
+      // would hide every turn of this one.
+      if (targetId !== currentActive) t.resetFilters();
       t.setActiveSessionId(targetId);
       const view = await t.loadTurns(targetId);
       // Null: a newer selection or refresh replaced this load; its answer is dropped.

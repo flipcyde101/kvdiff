@@ -446,6 +446,19 @@ export function usageBar(u: Usage): { known: boolean; read: number; write: numbe
   return { known: true, read: u.cacheReadTokens / total, write: u.cacheWriteTokens / total, uncached: u.inputTokens / total };
 }
 
+/**
+ * The waterfall's scale: the largest prompt among the turns that have a bar, at least 1. N37: a
+ * loop, because Math.max(...list) passes every turn as an argument and a very long session
+ * (some 100,000 turns) overflows the call stack.
+ */
+export function maxPromptTokens(turns: TurnSummary[]): number {
+  let max = 1;
+  for (const t of turns) {
+    if (t.usage.totalPromptTokens > max && usageBar(t.usage).known) max = t.usage.totalPromptTokens;
+  }
+  return max;
+}
+
 /** Inspector loss figure: dollars, re-read tokens, "none" for a measured zero, else "unknown". */
 export function turnLossLabel(t: TurnSummary): string {
   const figure = lossFigure(t);
