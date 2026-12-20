@@ -990,10 +990,15 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
     done: Promise<void>;
   }
   const pendingBySession = new Map<string, Set<PendingEntry>>();
-  const pendingByResponseId = new Map<string, Promise<void>>();
+  // M6: keyed by session, provider AND response ID, and every registration is kept: two contexts
+  // that produce the same ID (compatible providers do not promise global uniqueness) never replace
+  // each other, and a continuation only considers entries that arrived before it.
+  const pendingByResponseId = new Map<string, Set<PendingEntry>>();
+  const responseKey = (sessionId: string, provider: ProviderKind, id: string) => `${sessionId}\u0000${provider}\u0000${id}`;
   let pendingSeq = 0;
   const trackPendingRecording = (
-    sessionId: string
+    sessionId: string,
+    provider: ProviderKind
   ): { seq: number; settle: () => void; registerResponseId: (id: string | null) => void } => {
     let finish!: () => void;
     const pending = new Promise<void>((r) => (finish = r));
@@ -1002,14 +1007,16 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
     const sessionSet = pendingBySession.get(sessionId) ?? new Set<PendingEntry>();
     sessionSet.add(entry);
     pendingBySession.set(sessionId, sessionSet);
-    let responseId: string | null = null;
+    let key: string | null = null;
     let settled = false;
     return {
       seq: entry.seq,
       registerResponseId: (id) => {
-        if (settled || responseId !== null || !id) return;
-        responseId = id;
-        pendingByResponseId.set(id, pending);
+        if (settled || key !== null || !id) return;
+        key = responseKey(sessionId, provider, id);
+        const set = pendingByResponseId.get(key) ?? new Set<PendingEntry>();
+        set.add(entry);
+        pendingByResponseId.set(key, set);
       },
       settle: () => {
         if (settled) return;
@@ -1017,18 +1024,24 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
         pendingRecordings.delete(pending);
         sessionSet.delete(entry);
         if (sessionSet.size === 0) pendingBySession.delete(sessionId);
-        if (responseId !== null && pendingByResponseId.get(responseId) === pending) pendingByResponseId.delete(responseId);
+        if (key !== null) {
+          const set = pendingByResponseId.get(key);
+          set?.delete(entry);
+          if (set && set.size === 0) pendingByResponseId.delete(key);
+        }
         finish();
       },
     };
   };
 
   /**
-   * Wait (bounded) until the parent of a Responses API continuation is recorded. The parent is
-   * the pending recording that revealed that response ID; when no pending stream has revealed it
-   * and it is not stored yet (a buffered response's ID is read only after it ends), the session's
-   * recordings that arrived before this request. Later requests are never awaited, so two
-   * continuations cannot wait on each other. Returns false when the wait timed out.
+   * Wait (bounded) until the parent of a Responses API continuation is recorded. Candidates are
+   * the earlier pending recordings of the same session and provider that revealed that response
+   * ID; when none has (a buffered response's ID is read only after it ends), the session's earlier
+   * recordings. Later requests are never awaited, so two continuations cannot wait on each other.
+   * A08: the stored parent is checked again every time a candidate settles, so the wait ends as
+   * soon as the parent is available, however long an unrelated earlier stream stays open.
+   * Returns false when the wait timed out with the parent still unavailable.
    */
   const waitForParentRecording = async (
     sessionId: string,
@@ -1038,29 +1051,33 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
     timeoutMs: number
   ): Promise<boolean> => {
     if (!previousResponseId) return true;
-    let waitOn: Array<Promise<void>>;
-    const byId = pendingByResponseId.get(previousResponseId);
-    if (byId) {
-      waitOn = [byId];
-    } else {
-      const stored = opts.store.findBaselineTurn(sessionId, provider, {
+    const deadline = Date.now() + timeoutMs;
+    const parentStored = () =>
+      opts.store.findBaselineTurn(sessionId, provider, {
         explicitKey: null,
         firstUserHash: null,
         systemHash: null,
         messageCount: 1,
         previousResponseId,
-      });
-      if (stored) return true;
-      waitOn = [...(pendingBySession.get(sessionId) ?? [])].filter((e) => e.seq < selfSeq).map((e) => e.done);
+      }) !== null;
+    const key = responseKey(sessionId, provider, previousResponseId);
+    for (;;) {
+      if (parentStored()) return true;
+      const earlier = (set: Set<PendingEntry> | undefined) => [...(set ?? [])].filter((e) => e.seq < selfSeq);
+      const named = earlier(pendingByResponseId.get(key));
+      const candidates = named.length > 0 ? named : earlier(pendingBySession.get(sessionId));
+      // Nothing earlier can still produce the parent: it is unknown here, not late.
+      if (candidates.length === 0) return true;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return false;
+      let timer: NodeJS.Timeout | undefined;
+      const progressed = await Promise.race([
+        Promise.race(candidates.map((e) => e.done)).then(() => true),
+        new Promise<boolean>((r) => (timer = setTimeout(() => r(false), remaining))),
+      ]);
+      clearTimeout(timer);
+      if (!progressed) return parentStored();
     }
-    if (waitOn.length === 0) return true;
-    let timer: NodeJS.Timeout | undefined;
-    const settled = await Promise.race([
-      Promise.all(waitOn).then(() => true),
-      new Promise<boolean>((r) => (timer = setTimeout(() => r(false), timeoutMs))),
-    ]);
-    clearTimeout(timer);
-    return settled;
   };
   // A05: request start is the real wall-clock millisecond. Requests that arrive in the SAME
   // millisecond get an arrival fraction below 1 ms (x.001, x.002, ...) so baseline ordering by
@@ -1278,7 +1295,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
       if (isGeneration) {
         // A06: a pending recording from the moment the request is identified, before any await
         // (upstream verification included), so a drain can never miss it. Settled on every path.
-        const pending = trackPendingRecording(sessionId);
+        const pending = trackPendingRecording(sessionId, provider);
         settleRecording = pending.settle;
         registerResponseId = pending.registerResponseId;
         recordingSeq = pending.seq;
@@ -1337,10 +1354,11 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
           const preFp = extractConversationFingerprint(provider, inspectReqBuf);
           // A continuation pins against its parent's body, which may still be being recorded.
           const parentReady = await waitForParentRecording(sessionId, provider, preFp.previousResponseId, recordingSeq, PARENT_HEAL_WAIT_MS);
-          if (!parentReady) {
+          const baselineTurn = opts.store.findBaselineTurn(sessionId, provider, preFp, { startedAtMs: startedAt });
+          // A08: the message follows the baseline actually selected, not the wait alone.
+          if (!parentReady && !baselineTurn) {
             logParentWait(pathname, PARENT_HEAL_WAIT_MS, "timestamps are not pinned for this request");
           }
-          const baselineTurn = opts.store.findBaselineTurn(sessionId, provider, preFp, { startedAtMs: startedAt });
           if (baselineTurn) {
             baselineBody = baselineTurn.rawRequestBody || ephemeralBodies.get(baselineTurn.id);
           }
@@ -1532,17 +1550,21 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
               const rawBodyStr = recordedReqBuf.toString("utf8");
               // A continuation is compared with its parent: wait (bounded) if that is still being
               // recorded. The wait never delays the client, whose response has already ended.
-              if (
-                !(await waitForParentRecording(sessionId, provider, recordedFp.previousResponseId, recordingSeq, PARENT_RECORDING_WAIT_MS))
-              ) {
-                logParentWait(pathname, PARENT_RECORDING_WAIT_MS, "recorded without its parent as baseline");
-              }
+              const parentWaitTimedOut = !(await waitForParentRecording(
+                sessionId,
+                provider,
+                recordedFp.previousResponseId,
+                recordingSeq,
+                PARENT_RECORDING_WAIT_MS
+              ));
+              let comparedWith: TurnRecord | null = null;
 
               const turn = opts.store.recordTurnAtomic(
                 sessionId,
                 provider,
                 fingerprint,
                 (rawPrevTurn, turnIndex) => {
+                  comparedWith = rawPrevTurn;
                   const prevTurn =
                     rawPrevTurn && !rawPrevTurn.rawRequestBody && ephemeralBodies.has(rawPrevTurn.id)
                       ? { ...rawPrevTurn, rawRequestBody: ephemeralBodies.get(rawPrevTurn.id)! }
@@ -1586,6 +1608,11 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
                 },
                 { storeBody: !opts.noStoreBody, ttl1h, requestStartedMs: startedAt }
               );
+
+              // A08: warn only when the turn really was compared without its parent.
+              if (parentWaitTimedOut && (comparedWith as TurnRecord | null)?.responseId !== recordedFp.previousResponseId) {
+                logParentWait(pathname, PARENT_RECORDING_WAIT_MS, "recorded without its parent as baseline");
+              }
 
               if (opts.noStoreBody) {
                 firstEphemeralTurnId ??= turn.id;
