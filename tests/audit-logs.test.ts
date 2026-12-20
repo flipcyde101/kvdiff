@@ -90,7 +90,7 @@ describe("offline auditor keeps measurements honest (M14)", () => {
     expect(codex.requests).toBe(1);
     expect(codex.unpricedRequests).toBe(1);
     expect(codex.unpricedModels).toEqual(["(unknown)"]);
-    expect(codex.estimatedInputCostUsd).toBe(0);
+    expect(codex.estimatedInputCostUsd).toBeNull();
     expect(JSON.stringify(report)).not.toContain("gpt-5-codex");
     expect(formatLogAuditReport(report)).toContain("1 request(s) without a verified price");
   });
@@ -138,7 +138,7 @@ describe("offline auditor keeps measurements honest (M14)", () => {
       "utf8"
     );
     const report = auditLocalLogs({ path: dir });
-    expect(report.schemaVersion).toBe(2);
+    expect(report.schemaVersion).toBe(3);
     expect(report.scan.filesFound).toBe(2);
     expect(report.scan.filesRead).toBe(1);
     expect(report.scan.filesSkipped).toBe(1);
@@ -159,7 +159,7 @@ describe("offline auditor keeps measurements honest (M14)", () => {
     const res = spawnSync(process.execPath, [cliPath, "audit-logs", "--path", missing, "--json"], { encoding: "utf8" });
     expect(res.status).toBe(1);
     const body = JSON.parse(res.stdout) as { schemaVersion: number; error: { code: string; path: string; message: string } };
-    expect(body.schemaVersion).toBe(2);
+    expect(body.schemaVersion).toBe(3);
     expect(body.error.code).toBe("AUDIT_PATH_NOT_FOUND");
     expect(body.error.path).toBe(missing);
 

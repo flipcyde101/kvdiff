@@ -25,7 +25,10 @@ export interface LogAuditCauseSummary {
   events: number;
   /** Previously cached prefix tokens that were not read back: max(0, min(prev, curr) - cacheReads). */
   lostTokens: number;
-  estimatedWastedUsd: number;
+  /** Dollars over this cause's priced events; null when none of them has a verified price. */
+  estimatedWastedUsd: number | null;
+  /** Events of this cause on a model without a verified price (their tokens are still counted). */
+  unpricedEvents: number;
 }
 
 export interface LogAuditLossExample {
@@ -57,14 +60,22 @@ export interface LogAuditSourceReport {
   uncachedInputTokens: number;
   outputTokens: number;
   weightedCacheHitRate: number;
-  estimatedInputCostUsd: number;
-  estimatedCacheReadCostUsd: number;
-  estimatedCacheWriteCostUsd: number;
-  estimatedUncachedInputCostUsd: number;
+  /**
+   * Known input spend over the priced requests (null when none is priced). With unpriced requests
+   * this is a partial figure: read it with pricedRequests, unpricedRequests and priceCoverage.
+   */
+  estimatedInputCostUsd: number | null;
+  estimatedCacheReadCostUsd: number | null;
+  estimatedCacheWriteCostUsd: number | null;
+  estimatedUncachedInputCostUsd: number | null;
   /** Requests whose cost rests on an assumption (e.g. an inferred cache-write TTL split). */
   costUncertainRequests: number;
-  /** Requests with no verified price; their cost is excluded from (counted as $0 in) the estimates. */
+  /** Requests with a verified price; only these are in the dollar estimates. */
+  pricedRequests: number;
+  /** Requests with no verified price; they are left out of the dollar estimates (not counted as $0). */
   unpricedRequests: number;
+  /** pricedRequests / requests; null when the source has no requests. */
+  priceCoverage: number | null;
   /** Distinct models without a verified price ("(unknown)" when the log names no model). */
   unpricedModels: string[];
   followupsChecked: number;
@@ -73,13 +84,21 @@ export interface LogAuditSourceReport {
   lostTokens: number;
   /** Total uncached prompt tokens on the loss events, new content included (reported separately). */
   lostEventUncachedInputTokens: number;
-  estimatedWastedUsd: number;
+  /** Dollars over the priced loss events; null when there are loss events and none is priced. */
+  estimatedWastedUsd: number | null;
+  /** Loss events on a model without a verified price. */
+  unpricedLossEvents: number;
   byCause: Record<string, LogAuditCauseSummary>;
   worstLosses: LogAuditLossExample[];
 }
 
-/** Version 2: lostTokens counts only the previously cached prefix; adds scan, unpriced and uncertainty fields. */
-export const LOG_AUDIT_SCHEMA_VERSION = 2 as const;
+/**
+ * Version 2: lostTokens counts only the previously cached prefix; adds scan, unpriced and uncertainty fields.
+ * Version 3: unknown prices are null, never $0. The estimated*CostUsd fields are null when no request is
+ * priced; adds pricedRequests, priceCoverage and unpricedLossEvents; estimatedWastedUsd (also per cause,
+ * with unpricedEvents) is null when every loss event is unpriced.
+ */
+export const LOG_AUDIT_SCHEMA_VERSION = 3 as const;
 
 export interface LogAuditScanSummary {
   /** JSONL files found under the scanned paths. */
@@ -395,10 +414,15 @@ function summarizeSource(
   let estimatedCacheWriteCostUsd = 0;
   let estimatedUncachedInputCostUsd = 0;
   let costUncertainRequests = 0;
+  let pricedRequests = 0;
   let unpricedRequests = 0;
   const unpricedModels = new Set<string>();
 
   for (const r of rows) {
+    const list = streams.get(r.streamKey) ?? [];
+    list.push(r);
+    streams.set(r.streamKey, list);
+
     totalPromptTokens += r.totalPromptTokens;
     cacheReadTokens += r.cacheReadTokens;
     cacheWriteTokens += r.cacheWriteTokens;
@@ -408,18 +432,16 @@ function summarizeSource(
     const est = estimateCost(r.model, rowUsage(r), 0, { provider, atMs: r.timestampMs });
     cacheWrite5mTokens += est.billedCacheWrite5mTokens;
     cacheWrite1hTokens += est.billedCacheWrite1hTokens;
-    if (est.uncertain) costUncertainRequests++;
+    if (est.uncertain && est.pricingKnown) costUncertainRequests++;
     if (!est.pricingKnown) {
       unpricedRequests++;
       unpricedModels.add(r.model || "(unknown)");
+      continue;
     }
+    pricedRequests++;
     estimatedCacheReadCostUsd += est.cacheReadCostUsd;
     estimatedCacheWriteCostUsd += est.cacheWriteCostUsd;
     estimatedUncachedInputCostUsd += est.inputCostUsd;
-
-    const list = streams.get(r.streamKey) ?? [];
-    list.push(r);
-    streams.set(r.streamKey, list);
   }
 
   let followupsChecked = 0;
@@ -427,6 +449,7 @@ function summarizeSource(
   let lostTokens = 0;
   let lostEventUncachedInputTokens = 0;
   let estimatedWastedUsd = 0;
+  let unpricedLossEvents = 0;
   const byCause: Record<string, LogAuditCauseSummary> = {};
   const examples: LogAuditLossExample[] = [];
 
@@ -462,11 +485,16 @@ function summarizeSource(
         lostEvents++;
         lostTokens += lost;
         lostEventUncachedInputTokens += uncached;
-        estimatedWastedUsd += lossEst.wastedUsd;
-        const entry = byCause[cause] ?? { events: 0, lostTokens: 0, estimatedWastedUsd: 0 };
+        const entry = byCause[cause] ?? { events: 0, lostTokens: 0, estimatedWastedUsd: null, unpricedEvents: 0 };
         entry.events += 1;
         entry.lostTokens += lost;
-        entry.estimatedWastedUsd += lossEst.wastedUsd;
+        if (lossEst.pricingKnown) {
+          estimatedWastedUsd += lossEst.wastedUsd;
+          entry.estimatedWastedUsd = (entry.estimatedWastedUsd ?? 0) + lossEst.wastedUsd;
+        } else {
+          unpricedLossEvents++;
+          entry.unpricedEvents += 1;
+        }
         byCause[cause] = entry;
 
         examples.push({
@@ -485,6 +513,7 @@ function summarizeSource(
   }
 
   examples.sort((a, b) => b.lostPrefixTokens - a.lostPrefixTokens);
+  const priced = <T,>(v: T): T | null => (pricedRequests > 0 ? v : null);
 
   return {
     source,
@@ -499,18 +528,21 @@ function summarizeSource(
     uncachedInputTokens,
     outputTokens,
     weightedCacheHitRate: totalPromptTokens > 0 ? cacheReadTokens / totalPromptTokens : 0,
-    estimatedInputCostUsd: estimatedCacheReadCostUsd + estimatedCacheWriteCostUsd + estimatedUncachedInputCostUsd,
-    estimatedCacheReadCostUsd,
-    estimatedCacheWriteCostUsd,
-    estimatedUncachedInputCostUsd,
+    estimatedInputCostUsd: priced(estimatedCacheReadCostUsd + estimatedCacheWriteCostUsd + estimatedUncachedInputCostUsd),
+    estimatedCacheReadCostUsd: priced(estimatedCacheReadCostUsd),
+    estimatedCacheWriteCostUsd: priced(estimatedCacheWriteCostUsd),
+    estimatedUncachedInputCostUsd: priced(estimatedUncachedInputCostUsd),
     costUncertainRequests,
+    pricedRequests,
     unpricedRequests,
+    priceCoverage: rows.length > 0 ? pricedRequests / rows.length : null,
     unpricedModels: [...unpricedModels].sort(),
     followupsChecked,
     lostEvents,
     lostTokens,
     lostEventUncachedInputTokens,
-    estimatedWastedUsd,
+    estimatedWastedUsd: lostEvents > 0 && unpricedLossEvents === lostEvents ? null : estimatedWastedUsd,
+    unpricedLossEvents,
     byCause,
     worstLosses: examples.slice(0, 5),
   };
@@ -576,6 +608,12 @@ export function auditLocalLogs(options: AuditLogsOptions = {}): LogAuditReport {
   };
 }
 
+/** "-$1.23", "-$1.23 known + 2 unpriced", or "price unknown". */
+function formatWasted(usd: number | null, unpriced: number): string {
+  if (usd === null) return "price unknown";
+  return `-$${usd.toFixed(2)}${unpriced > 0 ? ` known + ${unpriced} unpriced` : ""}`;
+}
+
 export function formatLogAuditReport(report: LogAuditReport): string {
   const scanNote =
     report.scan.filesSkipped > 0 || report.scan.malformedLines > 0
@@ -604,15 +642,23 @@ export function formatLogAuditReport(report: LogAuditReport): string {
     lines.push(
       `  Prompt tokens: ${s.totalPromptTokens.toLocaleString("en-US")} | Cache hit: ${hitPct}% | Cache write: ${s.cacheWriteTokens.toLocaleString("en-US")} tok`
     );
+    if (s.estimatedInputCostUsd === null) {
+      lines.push(`  Est. input spend: price unknown (${s.unpricedRequests} requests without a verified price)`);
+    } else {
+      const coverage =
+        s.unpricedRequests > 0 && s.priceCoverage !== null
+          ? ` for ${s.pricedRequests} of ${s.requests} requests (${Math.round(s.priceCoverage * 100)}% priced)`
+          : "";
+      lines.push(
+        `  Est. input spend: $${s.estimatedInputCostUsd.toFixed(2)}${coverage} (read $${(s.estimatedCacheReadCostUsd ?? 0).toFixed(2)}, write $${(s.estimatedCacheWriteCostUsd ?? 0).toFixed(2)}, uncached $${(s.estimatedUncachedInputCostUsd ?? 0).toFixed(2)})`
+      );
+    }
     lines.push(
-      `  Est. input spend: $${s.estimatedInputCostUsd.toFixed(2)} (read $${s.estimatedCacheReadCostUsd.toFixed(2)}, write $${s.estimatedCacheWriteCostUsd.toFixed(2)}, uncached $${s.estimatedUncachedInputCostUsd.toFixed(2)})`
-    );
-    lines.push(
-      `  Prefix losses: ${s.lostEvents} of ${s.followupsChecked} follow-ups (${s.lostTokens.toLocaleString("en-US")} lost prefix tok, ${s.lostEventUncachedInputTokens.toLocaleString("en-US")} uncached input tok, est. -$${s.estimatedWastedUsd.toFixed(2)})`
+      `  Prefix losses: ${s.lostEvents} of ${s.followupsChecked} follow-ups (${s.lostTokens.toLocaleString("en-US")} lost prefix tok, ${s.lostEventUncachedInputTokens.toLocaleString("en-US")} uncached input tok, est. ${formatWasted(s.estimatedWastedUsd, s.unpricedLossEvents)})`
     );
     if (s.unpricedRequests > 0) {
       lines.push(
-        `  Note: ${s.unpricedRequests} request(s) without a verified price (${s.unpricedModels.join(", ")}) are left out of the $ estimates.`
+        `  Note: ${s.unpricedRequests} request(s) without a verified price (${s.unpricedModels.join(", ")}) are left out of the $ estimates, not counted as $0.`
       );
     }
     if (s.costUncertainRequests > 0) {
@@ -621,7 +667,7 @@ export function formatLogAuditReport(report: LogAuditReport): string {
     const causeEntries = Object.entries(s.byCause).sort((a, b) => b[1].lostTokens - a[1].lostTokens);
     for (const [cause, info] of causeEntries) {
       lines.push(
-        `    - ${cause}: ${info.events} events, ${info.lostTokens.toLocaleString("en-US")} tok (est. -$${info.estimatedWastedUsd.toFixed(2)})`
+        `    - ${cause}: ${info.events} events, ${info.lostTokens.toLocaleString("en-US")} tok (est. ${formatWasted(info.estimatedWastedUsd, info.unpricedEvents)})`
       );
     }
     if (s.byCause.RAPID_SAME_MODEL_MISS?.events) {
