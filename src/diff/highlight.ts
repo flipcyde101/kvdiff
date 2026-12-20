@@ -39,6 +39,17 @@ function resync(a: string, ai: number, b: string, bi: number): { a: number; b: n
 }
 
 /**
+ * resync() for the pair, independent of which side asks: the search runs with the two snippets in
+ * one fixed order and the result is swapped back, so both sides of one comparison highlight one
+ * consistent pair of spans (a tie such as ABABA / BABAB is broken the same way from either side).
+ */
+function pairedResync(a: string, ai: number, b: string, bi: number): { a: number; b: number } | null {
+  if (a < b || (a === b && ai <= bi)) return resync(a, ai, b, bi);
+  const step = resync(b, bi, a, ai);
+  return step ? { a: step.b, b: step.a } : null;
+}
+
+/**
  * Split a snippet into the unchanged prefix, the changed part at the first divergence, and the rest.
  *
  * The changed part is what differs from the other snippet: the characters from the divergence up
@@ -72,7 +83,7 @@ export function highlightSnippetAt(
   if (otherIdx !== null && splitsPair(otherSnippet, otherIdx)) otherIdx--;
 
   let end: number;
-  const step = otherIdx !== null ? resync(snippet, idx, otherSnippet, otherIdx) : null;
+  const step = otherIdx !== null ? pairedResync(snippet, idx, otherSnippet, otherIdx) : null;
   if (step) {
     end = idx + step.a;
   } else {

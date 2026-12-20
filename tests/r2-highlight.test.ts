@@ -33,3 +33,13 @@ describe("L1: highlight only what changed", () => {
     expect(p.changed.length).toBeGreaterThan(0);
   });
 });
+
+describe("R15: both sides of a repetitive change get one consistent pair", () => {
+  it("ABABA against BABAB highlights one insertion, the same pair from either side", () => {
+    const left = highlightSnippetAt("ABABA", "BABAB");
+    const right = highlightSnippetAt("BABAB", "ABABA");
+    expect(left.changed + right.changed).not.toBe("");
+    expect(left).toEqual({ prefix: "", changed: "", rest: "ABABA" });
+    expect(right).toEqual({ prefix: "", changed: "B", rest: "ABAB" });
+  });
+});
