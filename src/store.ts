@@ -1537,17 +1537,18 @@ function hydrateTurnSummary(row: RawTurnSummaryRow): TurnSummary {
 }
 
 /**
- * Among several earlier turns that share this request's opener (newest first), the baseline:
- * - the newest, when it is a proven ancestor (its stored history is a prefix of this request);
+ * Among the earlier turns that share this request's opener (newest first), the baseline and how it
+ * relates to the request (see BaselineRelation):
+ * - the newest, when it is a proven ancestor (its stored history is a prefix of this request): ancestor;
  * - else a turn that shares more leading messages with this request than the longest proven
- *   ancestor holds: the turn whose later message was edited (HISTORY_MUTATED), when exactly one
- *   such turn, or one chain of them, shares the most;
- * - else the longest proven ancestor;
+ *   ancestor holds, when exactly one such turn, or one chain of them, shares the most: edited (an
+ *   inferred edit; a concurrent branch would look the same);
+ * - else the longest proven ancestor: ancestor;
  * - null (no reliable comparison) when no candidate is a proven ancestor, or the closest turns are
  *   unrelated branches.
- * A single candidate is the baseline whatever its history. When nothing can be proven either way
- * (no candidate or this request has comparable history, e.g. rows without bodies from 0.1.x), the
- * newest is kept as before.
+ * A single candidate is the baseline: ancestor when proven, else edited (or unproven without a
+ * comparable history). When nothing can be compared (rows without bodies from 0.1.x), the newest is
+ * kept, unproven. Only an ancestor is a definitive comparison; the diagnosis marks the others.
  */
 function chooseAncestor(
   candidates: Array<{ id: number; history_hashes: string | null }>,

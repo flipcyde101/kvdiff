@@ -1,0 +1,115 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { KvStore } from "../src/store.js";
+import { diagnoseCacheBreak } from "../src/diff/diagnose.js";
+import { extractConversationFingerprint } from "../src/diff/thread.js";
+import type { ProviderKind, TurnRecord } from "../src/types.js";
+
+/**
+ * H4, R09, R10 (third review): the ancestry proof applies in every path that decides a break or a
+ * loss. A comparison that is not proven is marked inferred; an explicit parent always wins; a valid
+ * ancestor is found behind many newer helper branches.
+ */
+
+const cleanups: Array<() => void> = [];
+afterEach(() => {
+  while (cleanups.length > 0) cleanups.pop()!();
+});
+
+const model = "claude-sonnet-4-5";
+const system = "You are Claude Code.";
+const u = (t: string) => ({ role: "user", content: t });
+const a = (t: string) => ({ role: "assistant", content: t });
+
+let clock = 1_766_000_000_000;
+function recordBody(
+  store: KvStore,
+  provider: ProviderKind,
+  body: Record<string, unknown>,
+  opts: { startedAt?: number; responseId?: string; endpoint?: string } = {}
+): TurnRecord {
+  const raw = Buffer.from(JSON.stringify(body), "utf8");
+  const fp = extractConversationFingerprint(provider, raw);
+  clock += 10_000;
+  const startedAt = opts.startedAt ?? clock;
+  const usage = { inputTokens: 100, cacheReadTokens: 2_000, cacheWriteTokens: 100, outputTokens: 50, totalPromptTokens: 2_200 };
+  const m = typeof body.model === "string" ? body.model : model;
+  return store.recordTurnAtomic(
+    "s",
+    provider,
+    fp,
+    (prev, turnIndex) => ({
+      sessionId: "s",
+      turnIndex,
+      timestampMs: startedAt + 100,
+      requestStartedMs: startedAt,
+      responseId: opts.responseId ?? null,
+      provider,
+      endpoint: opts.endpoint ?? "/v1/messages",
+      model: m,
+      statusCode: 200,
+      latencyMs: 100,
+      healed: false,
+      healChanges: [],
+      usage,
+      diagnosis: diagnoseCacheBreak({
+        provider,
+        prevTurn: prev,
+        currBody: raw,
+        currModel: m,
+        currTimestampMs: startedAt + 100,
+        currRequestStartMs: startedAt,
+        currUsage: usage,
+      }),
+      rawRequestBody: raw.toString("utf8"),
+    }),
+    { requestStartedMs: startedAt }
+  );
+}
+const record = (store: KvStore, messages: unknown[]) => recordBody(store, "anthropic", { model, system, messages });
+
+function newStore(): KvStore {
+  const store = new KvStore(":memory:");
+  cleanups.push(() => store.close());
+  store.createSession({ id: "s", label: "s", healed: false });
+  return store;
+}
+
+describe("H4: a sole divergent candidate is an uncertain comparison", () => {
+  it("two independently started helper branches: compared, counted, but marked inferred", () => {
+    const store = newStore();
+    const t1 = record(store, [u("fix the bug"), a("looking"), u("helper branch B")]);
+    const t2 = record(store, [u("fix the bug"), a("looking"), u("helper branch C"), a("x"), u("y")]);
+    expect(t2.diagnosis.prevTurnIndex).toBe(t1.turnIndex);
+    expect(t2.diagnosis.kind).toBe("HISTORY_MUTATED");
+    expect(t2.diagnosis.baselineInferred).toBe(true);
+    expect(t2.diagnosis.summary).toMatch(/uncertain comparison/i);
+    // Still a break with a loss: the miss is measured, only its cause is inferred.
+    expect(store.getSessionSummary("s")!.breakCount).toBe(1);
+  });
+
+  it("a proven ancestor is not marked", () => {
+    const store = newStore();
+    record(store, [u("fix the bug")]);
+    const t2 = record(store, [u("fix the bug"), a("looking"), u("go")]);
+    expect(t2.diagnosis.baselineInferred).toBeUndefined();
+  });
+
+  it("an edit chosen over a proven ancestor is marked inferred", () => {
+    const store = newStore();
+    record(store, [u("fix the bug")]);
+    record(store, [u("fix the bug"), a("looking"), u("continue")]);
+    const t3 = record(store, [u("fix the bug"), a("looking"), u("continue"), a("done"), u("now tests")]);
+    const t4 = record(store, [u("fix the bug"), a("looking"), u("continue EDITED"), a("done"), u("now tests"), a("ok"), u("more")]);
+    expect(t4.diagnosis.prevTurnIndex).toBe(t3.turnIndex);
+    expect(t4.diagnosis.kind).toBe("HISTORY_MUTATED");
+    expect(t4.diagnosis.baselineInferred).toBe(true);
+  });
+
+  it("a first message rewritten (system-prompt match) is marked inferred", () => {
+    const store = newStore();
+    record(store, [u("<reminder>today is Monday</reminder> fix the bug"), a("looking"), u("go")]);
+    const t2 = record(store, [u("<reminder>today is Tuesday</reminder> fix the bug"), a("looking"), u("go"), a("x"), u("y")]);
+    expect(t2.diagnosis.kind).toBe("HISTORY_MUTATED");
+    expect(t2.diagnosis.baselineInferred).toBe(true);
+  });
+});

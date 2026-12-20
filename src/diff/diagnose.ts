@@ -372,6 +372,10 @@ const GAP_TEXT: Record<CompactionEvidenceGap, string> = {
   prefix_not_served: "the unchanged prefix in front of the rewrite was not read from cache, so part of the miss has another cause",
 };
 
+const INFERRED_TEXT =
+  " Uncertain comparison: the baseline is not a proven ancestor of this request (it was matched by a shared opening or " +
+  "system prompt), so a separate branch of the conversation would look the same.";
+
 /** Note on a miss whose history is shaped like a compaction but whose evidence is incomplete. */
 function possibleCompactionNote(facts: CompactionFacts): string {
   const gaps = (facts.evidenceGaps ?? []).map((g) => GAP_TEXT[g]).join("; ");
@@ -585,8 +589,15 @@ export function diagnoseCacheBreak(params: {
       };
     }
   }
-  const notes = possibleCompaction ? possibleCompactionNote(possibleCompaction) : "";
-  const extras = possibleCompaction ? { compaction: possibleCompaction } : {};
+  // A baseline matched by opener or system prompt, not proven an ancestor: the byte-level cause is
+  // inferred (H4). The miss is still counted; only a caller-chosen baseline (no relation) is trusted.
+  const relation = prevTurn.baselineRelation;
+  const inferred = relation === "edited" || relation === "unproven" || relation === "predecessor";
+  const notes = (possibleCompaction ? possibleCompactionNote(possibleCompaction) : "") + (inferred ? INFERRED_TEXT : "");
+  const extras = {
+    ...(possibleCompaction ? { compaction: possibleCompaction } : {}),
+    ...(inferred ? { baselineInferred: true as const } : {}),
+  };
 
   if (isHealthyHit) {
     const reuse = isLocal
