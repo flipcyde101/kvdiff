@@ -5,9 +5,9 @@ import { createProxyServer } from "../src/proxy/server.js";
 import type { TurnRecord } from "../src/types.js";
 
 /**
- * --heal-timestamps pins a compacted request's clock against the long turn it compacts. The store's
- * ordinary baseline for a one-message continuation is none (its opener is new), so the heal must use
- * the provisional compaction comparison (selectBaseline().compactionCandidate) when there is one.
+ * Round 6 (6A01): --heal-timestamps never pins a compaction. The long turn it compacts is only a
+ * provisional comparison (the recording may reject it), so a request with a possible compaction
+ * comparison, or no ordinary baseline, is forwarded with its own clock.
  */
 
 const bigTools = [{ name: "bash_exec", description: "Execute a shell command. " + "x".repeat(15_000), input_schema: { type: "object" } }];
@@ -69,14 +69,14 @@ async function setup() {
   return { seen, recorded, post };
 }
 
-describe("--heal-timestamps pins a compaction against its predecessor", () => {
-  it("a Claude Code continuation gets the long turn's clock", async () => {
+describe("--heal-timestamps forwards a compaction as sent", () => {
+  it("a Claude Code continuation keeps its own clock", async () => {
     const { seen, recorded, post } = await setup();
     await post({ model: "claude-sonnet-4-5", system: sys("09:00:00"), tools: bigTools, messages: history(20) });
     await post({ model: "claude-sonnet-4-5", system: sys("09:40:00"), tools: bigTools, messages: [{ role: "user", content: CC_SUMMARY }] });
     expect(seen).toHaveLength(2);
-    expect(seen[1].system[0].text).toContain("Current time: 09:00:00");
-    expect(recorded[1].healChanges).toContain("pinned volatile system timestamp to baseline");
+    expect(seen[1].system[0].text).toContain("Current time: 09:40:00");
+    expect(recorded[1].healed).toBe(false);
   });
 
   it("a request whose system prompt differs beyond its clock is not pinned to the newest turn", async () => {

@@ -1411,32 +1411,6 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
   // First turn this proxy kept in memory: an older privacy-mode turn was recorded by an earlier run.
   let firstEphemeralTurnId: number | null = null;
 
-  /**
-   * --heal-timestamps: the turn a compaction should be pinned against when its clock moved. The store
-   * links a compaction to the turn it compacts by an identical system prompt, which a changed clock
-   * line breaks before the heal can pin it. So the request's clock is pinned to the session's newest
-   * turn on trial and the selection repeated: only when that turn is then the compaction comparison
-   * is it the baseline. Nothing is recorded or forwarded here.
-   */
-  const clockShiftedCompaction = (
-    sessionId: string,
-    provider: ProviderKind,
-    operation: HealOperation,
-    body: Buffer,
-    startedAtMs: number,
-    selectedId: number | null
-  ): TurnRecord | null => {
-    const newest = opts.store.getLastTurn(sessionId);
-    if (!newest || newest.provider !== provider || newest.id === selectedId) return null;
-    const newestBody = newest.rawRequestBody || ephemeralBodies.get(newest.id);
-    if (!newestBody) return null;
-    const trial = healRequestPayload(provider, body, { operation, sortTools: false, healTimestamps: true, baselineBody: newestBody });
-    if (trial.changes.length === 0) return null;
-    const fp = extractConversationFingerprint(provider, trial.body);
-    const candidate = opts.store.selectBaseline(sessionId, provider, fp, { startedAtMs }).compactionCandidate;
-    return candidate?.id === newest.id ? candidate : null;
-  };
-
   const broadcastEvent = (payload: unknown): void => {
     const msg = `data: ${JSON.stringify(payload)}\n\n`;
     for (const client of sseClients) {
@@ -1668,14 +1642,12 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
           const preFp = extractConversationFingerprint(provider, inspectReqBuf);
           // A continuation pins against its parent's body, which may still be being recorded.
           const parentReady = await waitForParentRecording(sessionId, provider, preFp.previousResponseId, recordingSeq, PARENT_HEAL_WAIT_MS);
-          // A compaction pins against the long turn it compacts: that turn is only a provisional
-          // comparison (the store's ordinary baseline for a new opener is none), so take it first.
+          // 6A01: pin only against the store's ordinary baseline, and only when no compaction
+          // comparison is possible. A compaction comparison is provisional (the recording may still
+          // reject it and compare with another turn), so it never supplies the live clock: such a
+          // request is forwarded as sent.
           const selection = opts.store.selectBaseline(sessionId, provider, preFp, { startedAtMs: startedAt });
-          let baselineTurn = selection.compactionCandidate ?? selection.turn;
-          if (!selection.compactionCandidate && operation !== null) {
-            baselineTurn =
-              clockShiftedCompaction(sessionId, provider, operation, inspectReqBuf, startedAt, baselineTurn?.id ?? null) ?? baselineTurn;
-          }
+          const baselineTurn = selection.compactionCandidate ? null : selection.turn;
           // A08: the message follows the baseline actually selected, not the wait alone.
           if (!parentReady && !baselineTurn) {
             logParentWait(pathname, PARENT_HEAL_WAIT_MS, "timestamps are not pinned for this request");
