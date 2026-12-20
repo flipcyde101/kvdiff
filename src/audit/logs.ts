@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { estimateCost } from "../pricing.js";
+import type { TokenUsage } from "../types.js";
 
 export type LogSourceKind = "claude" | "codex";
 
@@ -12,8 +13,10 @@ interface NormalizedLogRow {
   inputTokens: number;
   cacheReadTokens: number;
   cacheWriteTokens: number;
-  cacheWrite5mTokens: number;
-  cacheWrite1hTokens: number;
+  /** Undefined when the log line carries no 5m bucket (as opposed to a reported 0). */
+  cacheWrite5mTokens?: number;
+  /** Undefined when the log line carries no 1h bucket. */
+  cacheWrite1hTokens?: number;
   outputTokens: number;
   totalPromptTokens: number;
 }
@@ -43,7 +46,9 @@ export interface LogAuditSourceReport {
   totalPromptTokens: number;
   cacheReadTokens: number;
   cacheWriteTokens: number;
+  /** Cache-write tokens billed at the 5m rate after reconciling the TTL split with the total. */
   cacheWrite5mTokens: number;
+  /** Cache-write tokens billed at the 1h rate after reconciling the TTL split with the total. */
   cacheWrite1hTokens: number;
   uncachedInputTokens: number;
   outputTokens: number;
@@ -52,6 +57,8 @@ export interface LogAuditSourceReport {
   estimatedCacheReadCostUsd: number;
   estimatedCacheWriteCostUsd: number;
   estimatedUncachedInputCostUsd: number;
+  /** Requests whose cost rests on an assumption (e.g. an inferred cache-write TTL split). */
+  costUncertainRequests: number;
   followupsChecked: number;
   lostEvents: number;
   lostTokens: number;
@@ -110,6 +117,10 @@ function num(v: unknown): number {
   return typeof v === "number" && Number.isFinite(v) ? v : 0;
 }
 
+function optNum(v: unknown): number | undefined {
+  return typeof v === "number" && Number.isFinite(v) ? v : undefined;
+}
+
 function parseClaudeLogs(files: string[]): NormalizedLogRow[] {
   const seen = new Map<string, NormalizedLogRow>();
 
@@ -145,8 +156,8 @@ function parseClaudeLogs(files: string[]): NormalizedLogRow[] {
       if (total === 0) continue;
 
       const cc = (usage.cache_creation as Record<string, unknown> | undefined) ?? {};
-      const w5 = num(cc.ephemeral_5m_input_tokens);
-      const w1 = num(cc.ephemeral_1h_input_tokens);
+      const w5 = optNum(cc.ephemeral_5m_input_tokens);
+      const w1 = optNum(cc.ephemeral_1h_input_tokens);
       const streamKey = `${file}::${String(d.agentId ?? "")}::${Boolean(d.isSidechain)}`;
       const dedupeKey = `${String(msg.id ?? "")}::${String(d.requestId ?? "")}::${streamKey}`;
 
@@ -233,8 +244,6 @@ function parseCodexLogs(files: string[]): NormalizedLogRow[] {
         inputTokens: Math.max(0, prompt - cr),
         cacheReadTokens: cr,
         cacheWriteTokens: cw,
-        cacheWrite5mTokens: 0,
-        cacheWrite1hTokens: 0,
         outputTokens: num(last.output_tokens),
         totalPromptTokens: prompt,
       });
@@ -242,6 +251,18 @@ function parseCodexLogs(files: string[]): NormalizedLogRow[] {
   }
 
   return rows;
+}
+
+function rowUsage(r: NormalizedLogRow): TokenUsage {
+  return {
+    inputTokens: r.inputTokens,
+    cacheReadTokens: r.cacheReadTokens,
+    cacheWriteTokens: r.cacheWriteTokens,
+    cacheWrite5mTokens: r.cacheWrite5mTokens,
+    cacheWrite1hTokens: r.cacheWrite1hTokens,
+    outputTokens: r.outputTokens,
+    totalPromptTokens: r.totalPromptTokens,
+  };
 }
 
 function summarizeSource(
@@ -263,30 +284,19 @@ function summarizeSource(
   let estimatedCacheReadCostUsd = 0;
   let estimatedCacheWriteCostUsd = 0;
   let estimatedUncachedInputCostUsd = 0;
+  let costUncertainRequests = 0;
 
   for (const r of rows) {
     totalPromptTokens += r.totalPromptTokens;
     cacheReadTokens += r.cacheReadTokens;
     cacheWriteTokens += r.cacheWriteTokens;
-    cacheWrite5mTokens += r.cacheWrite5mTokens;
-    cacheWrite1hTokens += r.cacheWrite1hTokens;
     uncachedInputTokens += r.inputTokens;
     outputTokens += r.outputTokens;
 
-    const est = estimateCost(
-      r.model,
-      {
-        inputTokens: r.inputTokens,
-        cacheReadTokens: r.cacheReadTokens,
-        cacheWriteTokens: r.cacheWriteTokens,
-        cacheWrite5mTokens: r.cacheWrite5mTokens || r.cacheWrite1hTokens ? r.cacheWrite5mTokens : undefined,
-        cacheWrite1hTokens: r.cacheWrite5mTokens || r.cacheWrite1hTokens ? r.cacheWrite1hTokens : undefined,
-        outputTokens: r.outputTokens,
-        totalPromptTokens: r.totalPromptTokens,
-      },
-      0,
-      { provider }
-    );
+    const est = estimateCost(r.model, rowUsage(r), 0, { provider, atMs: r.timestampMs });
+    cacheWrite5mTokens += est.billedCacheWrite5mTokens;
+    cacheWrite1hTokens += est.billedCacheWrite1hTokens;
+    if (est.uncertain) costUncertainRequests++;
     estimatedCacheReadCostUsd += est.cacheReadCostUsd;
     estimatedCacheWriteCostUsd += est.cacheWriteCostUsd;
     estimatedUncachedInputCostUsd += est.inputCostUsd;
@@ -325,20 +335,10 @@ function summarizeSource(
                 ? "IDLE_5M_TO_60M"
                 : "RAPID_SAME_MODEL_MISS";
 
-        const lossEst = estimateCost(
-          curr.model,
-          {
-            inputTokens: curr.inputTokens,
-            cacheReadTokens: curr.cacheReadTokens,
-            cacheWriteTokens: curr.cacheWriteTokens,
-            cacheWrite5mTokens: curr.cacheWrite5mTokens || curr.cacheWrite1hTokens ? curr.cacheWrite5mTokens : undefined,
-            cacheWrite1hTokens: curr.cacheWrite5mTokens || curr.cacheWrite1hTokens ? curr.cacheWrite1hTokens : undefined,
-            outputTokens: 0,
-            totalPromptTokens: curr.totalPromptTokens,
-          },
-          prev.totalPromptTokens,
-          { provider }
-        );
+        const lossEst = estimateCost(curr.model, { ...rowUsage(curr), outputTokens: 0 }, prev.totalPromptTokens, {
+          provider,
+          atMs: curr.timestampMs,
+        });
 
         lostEvents++;
         lostTokens += lost;
@@ -382,6 +382,7 @@ function summarizeSource(
     estimatedCacheReadCostUsd,
     estimatedCacheWriteCostUsd,
     estimatedUncachedInputCostUsd,
+    costUncertainRequests,
     followupsChecked,
     lostEvents,
     lostTokens,

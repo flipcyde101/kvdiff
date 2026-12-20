@@ -329,6 +329,47 @@ export function lookupModelPricing(model: string, provider?: ProviderKind, optio
   return lookupModelPricingInfo(model, provider, options).rates;
 }
 
+/** Stable codes for assumptions an estimate had to make. */
+export type CostUncertaintyReason =
+  /** Only one of the 5m / 1h buckets was reported; the other was taken as the rest of the total. */
+  | "CACHE_WRITE_SPLIT_INFERRED"
+  /** Both buckets were reported but add up to less than the total; the rest is billed at the request's TTL rate. */
+  | "CACHE_WRITE_SPLIT_BELOW_TOTAL"
+  /** The buckets add up to more than the reported total; the buckets are billed. */
+  | "CACHE_WRITE_SPLIT_ABOVE_TOTAL";
+
+/**
+ * Reconcile Anthropic's per-TTL cache-write split with the aggregate creation count so no billed
+ * token is dropped in either direction. `defaultTo1h` bills unexplained tokens at the 1h rate
+ * (the request asked for `ttl: "1h"`); otherwise they use the 5m default.
+ */
+export function reconcileCacheWriteSplit(
+  usage: Pick<TokenUsage, "cacheWriteTokens" | "cacheWrite5mTokens" | "cacheWrite1hTokens">,
+  defaultTo1h = false
+): { write5mTokens: number; write1hTokens: number; reasons: CostUncertaintyReason[] } {
+  const total = Math.max(0, usage.cacheWriteTokens || 0);
+  const has5m = usage.cacheWrite5mTokens !== undefined;
+  const has1h = usage.cacheWrite1hTokens !== undefined;
+  if (!has5m && !has1h) {
+    return defaultTo1h
+      ? { write5mTokens: 0, write1hTokens: total, reasons: [] }
+      : { write5mTokens: total, write1hTokens: 0, reasons: [] };
+  }
+  const w5 = Math.max(0, usage.cacheWrite5mTokens ?? 0);
+  const w1 = Math.max(0, usage.cacheWrite1hTokens ?? 0);
+  const sum = w5 + w1;
+  if (sum > total) {
+    return { write5mTokens: w5, write1hTokens: w1, reasons: ["CACHE_WRITE_SPLIT_ABOVE_TOTAL"] };
+  }
+  const rest = total - sum;
+  if (rest === 0) return { write5mTokens: w5, write1hTokens: w1, reasons: [] };
+  if (!has1h) return { write5mTokens: w5, write1hTokens: rest, reasons: ["CACHE_WRITE_SPLIT_INFERRED"] };
+  if (!has5m) return { write5mTokens: rest, write1hTokens: w1, reasons: ["CACHE_WRITE_SPLIT_INFERRED"] };
+  return defaultTo1h
+    ? { write5mTokens: w5, write1hTokens: w1 + rest, reasons: ["CACHE_WRITE_SPLIT_BELOW_TOTAL"] }
+    : { write5mTokens: w5 + rest, write1hTokens: w1, reasons: ["CACHE_WRITE_SPLIT_BELOW_TOTAL"] };
+}
+
 export interface CostEstimate {
   costUsd: number;
   wastedUsd: number;
@@ -340,7 +381,11 @@ export interface CostEstimate {
   pricingAsOf: string;
   /** True when the estimate rests on an assumption (see uncertainReasons). */
   uncertain: boolean;
-  uncertainReasons: string[];
+  uncertainReasons: CostUncertaintyReason[];
+  /** Cache-write tokens billed at the 5-minute (default TTL) rate after reconciliation. */
+  billedCacheWrite5mTokens: number;
+  /** Cache-write tokens billed at the 1-hour rate after reconciliation. */
+  billedCacheWrite1hTokens: number;
   inputCostUsd: number;
   cacheReadCostUsd: number;
   cacheWriteCostUsd: number;
@@ -362,27 +407,16 @@ export function estimateCost(
     atMs: options?.atMs,
   });
   const { rates, known: pricingKnown } = pricing;
-  const uncertainReasons: string[] = [];
+  const uncertainReasons: CostUncertaintyReason[] = [];
 
   const cacheHitRate = totalPrompt > 0 ? Math.min(1, Math.max(0, usage.cacheReadTokens / totalPrompt)) : 0;
 
-  // Split Anthropic 1h (2.0x) vs 5m (1.25x) cache writes when reported or requested via ttl: "1h"
   const write1hRate = rates.cacheWrite1hPer1M ?? rates.cacheWritePer1M;
-  let write1hTokens = 0;
-  let write5mTokens = 0;
-  if (usage.cacheWrite1hTokens !== undefined || usage.cacheWrite5mTokens !== undefined) {
-    write1hTokens = Math.max(0, usage.cacheWrite1hTokens ?? 0);
-    write5mTokens = Math.max(
-      0,
-      usage.cacheWrite5mTokens !== undefined
-        ? usage.cacheWrite5mTokens
-        : Math.max(0, usage.cacheWriteTokens - write1hTokens)
-    );
-  } else if (options?.ttl1h && rates.cacheWrite1hPer1M !== undefined) {
-    write1hTokens = usage.cacheWriteTokens;
-  } else {
-    write5mTokens = usage.cacheWriteTokens;
-  }
+  const { write5mTokens, write1hTokens, reasons: splitReasons } = reconcileCacheWriteSplit(
+    usage,
+    Boolean(options?.ttl1h && rates.cacheWrite1hPer1M !== undefined)
+  );
+  uncertainReasons.push(...splitReasons);
 
   const inputCostUsd = (usage.inputTokens * rates.inputPer1M) / 1_000_000;
   const cacheReadCostUsd = (usage.cacheReadTokens * rates.cacheReadPer1M) / 1_000_000;
@@ -414,6 +448,8 @@ export function estimateCost(
     pricingAsOf: pricing.asOf,
     uncertain: uncertainReasons.length > 0,
     uncertainReasons,
+    billedCacheWrite5mTokens: write5mTokens,
+    billedCacheWrite1hTokens: write1hTokens,
     inputCostUsd: Number.isFinite(inputCostUsd) ? inputCostUsd : 0,
     cacheReadCostUsd: Number.isFinite(cacheReadCostUsd) ? cacheReadCostUsd : 0,
     cacheWriteCostUsd: Number.isFinite(cacheWriteCostUsd) ? cacheWriteCostUsd : 0,

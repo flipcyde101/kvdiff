@@ -236,3 +236,78 @@ describe("estimateCost with dated rates", () => {
     expect(info.rates.inputPer1M).toBe(0);
   });
 });
+
+describe("cache-write TTL split reconciliation (M11)", () => {
+  // Claude Sonnet 4.5: $3.75 5m write, $6.00 1h write
+  const base = { inputTokens: 1_000, cacheReadTokens: 0, outputTokens: 0, totalPromptTokens: 101_000 };
+
+  it("bills the unreported bucket when only the 5m split is given", () => {
+    const res = estimateCost("claude-sonnet-4-5", { ...base, cacheWriteTokens: 100_000, cacheWrite5mTokens: 20_000 });
+    expect(res.billedCacheWrite5mTokens).toBe(20_000);
+    expect(res.billedCacheWrite1hTokens).toBe(80_000);
+    // 20k x 3.75 + 80k x 6.00
+    expect(res.cacheWriteCostUsd).toBeCloseTo(0.555, 10);
+    expect(res.uncertain).toBe(true);
+    expect(res.uncertainReasons).toContain("CACHE_WRITE_SPLIT_INFERRED");
+  });
+
+  it("bills the unreported bucket when only the 1h split is given", () => {
+    const res = estimateCost("claude-sonnet-4-5", { ...base, cacheWriteTokens: 100_000, cacheWrite1hTokens: 80_000 });
+    expect(res.billedCacheWrite5mTokens).toBe(20_000);
+    expect(res.billedCacheWrite1hTokens).toBe(80_000);
+    expect(res.cacheWriteCostUsd).toBeCloseTo(0.555, 10);
+    expect(res.uncertainReasons).toContain("CACHE_WRITE_SPLIT_INFERRED");
+  });
+
+  it("bills tokens the split does not explain at the 5m rate and marks them uncertain", () => {
+    const res = estimateCost("claude-sonnet-4-5", {
+      ...base,
+      cacheWriteTokens: 100_000,
+      cacheWrite5mTokens: 20_000,
+      cacheWrite1hTokens: 30_000,
+    });
+    expect(res.billedCacheWrite5mTokens).toBe(70_000);
+    expect(res.billedCacheWrite1hTokens).toBe(30_000);
+    // 70k x 3.75 + 30k x 6.00
+    expect(res.cacheWriteCostUsd).toBeCloseTo(0.4425, 10);
+    expect(res.uncertainReasons).toContain("CACHE_WRITE_SPLIT_BELOW_TOTAL");
+  });
+
+  it("bills unexplained tokens at the 1h rate when the request asked for a 1h TTL", () => {
+    const res = estimateCost(
+      "claude-sonnet-4-5",
+      { ...base, cacheWriteTokens: 100_000, cacheWrite5mTokens: 20_000, cacheWrite1hTokens: 30_000 },
+      0,
+      { ttl1h: true }
+    );
+    expect(res.billedCacheWrite5mTokens).toBe(20_000);
+    expect(res.billedCacheWrite1hTokens).toBe(80_000);
+    expect(res.cacheWriteCostUsd).toBeCloseTo(0.555, 10);
+    expect(res.uncertain).toBe(true);
+  });
+
+  it("never drops split tokens that exceed the reported total", () => {
+    const res = estimateCost("claude-sonnet-4-5", {
+      ...base,
+      cacheWriteTokens: 60_000,
+      cacheWrite5mTokens: 20_000,
+      cacheWrite1hTokens: 80_000,
+    });
+    expect(res.billedCacheWrite5mTokens).toBe(20_000);
+    expect(res.billedCacheWrite1hTokens).toBe(80_000);
+    expect(res.cacheWriteCostUsd).toBeCloseTo(0.555, 10);
+    expect(res.uncertainReasons).toContain("CACHE_WRITE_SPLIT_ABOVE_TOTAL");
+  });
+
+  it("is certain when the split adds up to the total", () => {
+    const res = estimateCost("claude-sonnet-4-5", {
+      ...base,
+      cacheWriteTokens: 100_000,
+      cacheWrite5mTokens: 20_000,
+      cacheWrite1hTokens: 80_000,
+    });
+    expect(res.cacheWriteCostUsd).toBeCloseTo(0.555, 10);
+    expect(res.uncertain).toBe(false);
+    expect(res.uncertainReasons).toEqual([]);
+  });
+});

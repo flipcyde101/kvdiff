@@ -327,6 +327,34 @@ describe("Phase 3: Agentic CLI, CI Gates, Expanded --heal, and Offline Log Audit
     expect(formatted).toContain("RAPID_SAME_MODEL_MISS");
   });
 
+  it("bills every cache-write token when a Claude log reports only one TTL bucket (M11)", () => {
+    const dir = mkdtempSync(join(tmpdir(), "kvdiff-audit-split-"));
+    cleanups.push(async () => rmSync(dir, { recursive: true, force: true }));
+    const line = JSON.stringify({
+      type: "assistant",
+      timestamp: "2026-12-17T10:00:00Z",
+      requestId: "r1",
+      message: {
+        id: "m1",
+        model: "claude-sonnet-4-5",
+        usage: {
+          input_tokens: 1_000,
+          cache_read_input_tokens: 0,
+          cache_creation_input_tokens: 100_000,
+          cache_creation: { ephemeral_5m_input_tokens: 20_000 },
+          output_tokens: 0,
+        },
+      },
+    });
+    writeFileSync(join(dir, "split.jsonl"), line, "utf8");
+    const claude = auditLocalLogs({ path: dir }).sources.find((s) => s.source === "claude")!;
+    // 20k at $3.75 (5m) + the unreported 80k at $6.00 (1h)
+    expect(claude.estimatedCacheWriteCostUsd).toBeCloseTo(0.555, 10);
+    expect(claude.cacheWrite5mTokens).toBe(20_000);
+    expect(claude.cacheWrite1hTokens).toBe(80_000);
+    expect(claude.costUncertainRequests).toBe(1);
+  });
+
   it("runs built dist/cli.js --version, sessions --json, report --json, and prune --json end-to-end", () => {
     const dir = mkdtempSync(join(tmpdir(), "kvdiff-cli-p3-"));
     cleanups.push(async () => rmSync(dir, { recursive: true, force: true }));
