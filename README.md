@@ -35,7 +35,7 @@ npx @drod915/kvdiff --demo
 
 Prints a link such as `http://127.0.0.1:4318/?token=...` and serves two simulated sessions there. Open that exact link: the token signs this browser in to the local session API (see [Session API access](#session-api-access)). The cache hit rates and dollar amounts are illustrative figures from the demo fixture. Actual cache reuse depends on the provider and whether the matching prefix is still warm.
 
-1. **Claude Code + 15 MCP Tools (16 turns):** The first request starts at 0% in the simulation, followed by turns with a seeded 94% cache hit rate. On **Turn 14**, a simulated `mcp-github` reconnect changes the tool order. `kvdiff` highlights the differing byte and shows an estimated cost from the fixture. **Turn 15** illustrates `--heal` restoring tool order and displays a seeded 97% cache hit rate.
+1. **Claude Code + 15 MCP Tools (17 turns):** The first request starts at 0% in the simulation, followed by turns with a seeded 94% cache hit rate. On **Turn 14**, a simulated `mcp-github` reconnect changes the tool order. `kvdiff` highlights the differing byte and shows an estimated cost from the fixture. **Turn 15** illustrates `--heal` restoring tool order and displays a seeded 97% cache hit rate. **Turn 17** is a `/compact`: 16 messages become a summary plus the next request, the tools and system prompt (78,000 tokens) are still read from cache, and the 4,800 rewritten tokens are cached once more, reported as `COMPACTED` with its one-time cost.
 2. **Antigravity / Gemini 2.5 Pro (5 turns):** Catches a volatile timestamp injected into `$.systemInstruction.parts[0].text` on Turn 4.
 
 
@@ -186,12 +186,17 @@ kvdiff compares the cache-relevant parts of each request in the order the provid
 | `TOOL_REORDER` | MCP servers reconnected or registered tools in non-deterministic order | Pass `--heal` to reorder `tools[]` (and Gemini `functionDeclarations[]`) by name, losslessly |
 | `TOOL_MUTATED` | A dynamic tool description or schema field changed mid-session | Pin static tool descriptions outside the cached prefix |
 | `VOLATILE_SYSTEM` | A timestamp, UUID, or mutable status string landed inside `$.system` / `$.systemInstruction` | Move dynamic metadata into the trailing user turn |
-| `HISTORY_MUTATED` | An earlier message was edited, dropped or compacted | Append new turns instead of rewriting old ones |
+| `HISTORY_MUTATED` | An earlier message was edited in place, or the tail was dropped (rewind) | Append new turns instead of rewriting old ones |
+| `COMPACTED` | The agent compacted its context (Claude Code `/compact` or auto-compact, Codex, Gemini CLI): earlier messages were replaced by a summary while tools and system prompt stayed identical. Shows messages before → after, tokens still cached, tokens re-cached and the one-time cost | Expected once per compaction, not a break. Keep the system prompt and tools byte-stable so they stay cached across it; on Anthropic put a `cache_control` breakpoint at the end of the system prompt. Only repeated misses after a compaction need fixing |
 | `TTL_EXPIRED` | Bytes matched 100%, but the provider's cache lifetime passed (Anthropic 5m, or 1h with `ttl: "1h"`; OpenAI 5m, or 24h with `prompt_cache_retention`) | Keep interactive sessions warm or opt into extended TTL |
 | `LOOKBACK_MISS` | Anthropic: bytes matched but less of the prompt was read from cache than before | Put a `cache_control` breakpoint on the last message (lookback is 20 blocks) |
 | `SLOT_EVICTED` | Local server: bytes matched but almost nothing was reused (local servers have no TTL) | Another request took the KV slot; pin `id_slot` or add `--parallel` slots |
 | `MODEL_CHANGED` | Model name switched mid-session | Keep one model per cache prefix |
 | `PREFIX_TOO_SHORT` | Prompt fell under OpenAI (`1,024`) or Gemini (`1,024`/`2,048`) implicit-cache floor | Expected until context grows past threshold |
+
+`COMPACTED` is detected from structure, not wording: the first change is in the conversation history (tools and system prompt byte-identical), at most half of the earlier messages from that point survive, the history got shorter, and the replacement starts the history (or, when an agent keeps context items in front, reads like a summary). An in-place edit or a rewind stays `HISTORY_MUTATED`. The turn still counts in the weighted hit rate with its real cache reads.
+
+**CI gates (wrap mode):** `--fail-on-break` exits 2 on any break but ignores `COMPACTED`, because a compaction is expected. Add `--fail-on-compaction` to fail when the agent compacted at all, and `--min-hit-rate <pct>` to catch repeated misses. See also the [FAQ](./docs/faq.md).
 
 ---
 
