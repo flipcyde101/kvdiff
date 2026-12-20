@@ -708,21 +708,24 @@ export class KvStore {
     const parsedUsage = parseLegacyUsage(r.usage_json);
     // Older OpenAI and Gemini usage has no write-count provenance: a zero there means "not
     // reported" (writes billed inside input), never an exact zero write (N06).
-    const usage =
-      parsedUsage &&
+    const writeInferred =
+      parsedUsage !== null &&
       (provider === "openai" || provider === "gemini") &&
       parsedUsage.cacheWriteImplied === undefined &&
       parsedUsage.cacheWriteTokens === 0 &&
-      parsedUsage.reported?.cacheWrite !== true
-        ? { ...parsedUsage, cacheWriteImplied: true }
-        : parsedUsage;
+      parsedUsage.reported?.cacheWrite !== true;
+    const usage = parsedUsage && writeInferred ? { ...parsedUsage, cacheWriteImplied: true } : parsedUsage;
+    // A total rebuilt from four counters, with no record of which ones the provider reported, is not
+    // a measured prompt: it backs the hit rate, but not a price (M15).
+    const totalSynthesized = usage !== null && !hasCount(r.usage_json, "totalPromptTokens");
+    const priceable = usage !== null && (!totalSynthesized || usage.reported !== undefined);
     const diagnosis = (parseObject(r.diagnosis_json) ?? {}) as Partial<CacheDiagnosis>;
     const complete = generationStatusOf(r) === "complete";
     let status: CostStatus;
     let est: ReturnType<typeof estimateCost> | null = null;
     let ttl1h = false;
     const atMs = Number(r.request_started_ms ?? r.timestamp_ms);
-    if (!usage || model.length === 0) {
+    if (!usage || model.length === 0 || (!priceable && provider !== "local-openai" && r.cost_status !== "local")) {
       const unavailable = parseObject(r.usage_json)?.usageAvailable === false;
       status = r.cost_status === "local" || provider === "local-openai" ? "local" : unavailable ? "unmeasured" : "legacy";
     } else {
@@ -777,20 +780,29 @@ export class KvStore {
       wastedUsd = null;
     }
 
-    // Persist a prompt total rebuilt from the four counters (R08) and the effective size (N05). The row
-    // was read inside this transaction and usage is never pruned, so the rewrite loses nothing.
-    const totalSynthesized = usage !== null && !hasCount(r.usage_json, "totalPromptTokens");
+    // Persist a prompt total rebuilt from the four counters (R08), the effective size (N05) and an
+    // inferred unreported write (N06). The row was read inside this transaction and usage is never
+    // pruned, so the rewrite loses nothing.
     const effective = usage ? withEffectivePrompt(usage).effectivePromptTokens : undefined;
     const usagePatch =
-      usage && (totalSynthesized || effective !== undefined)
+      usage && (totalSynthesized || effective !== undefined || writeInferred)
         ? JSON.stringify({
             ...parseObject(r.usage_json),
             ...(totalSynthesized ? { totalPromptTokens: usage.totalPromptTokens } : {}),
             ...(effective !== undefined ? { effectivePromptTokens: effective } : {}),
+            ...(writeInferred ? { cacheWriteImplied: true } : {}),
           })
         : null;
+    // The hit rate is the share of the effective prompt read from cache: a larger reconciled prompt
+    // lowers the stored per-turn rate (N05).
+    const hitRate =
+      usage && effective !== undefined && cacheMeasured(usage) ? Math.min(1, usage.cacheReadTokens / effective) : null;
     const sets: string[] = ["'$.wastedUsd', ?"];
     const params: Array<string | number | null> = [wastedUsd];
+    if (hitRate !== null) {
+      sets.push("'$.cacheHitRate', ?");
+      params.push(hitRate);
+    }
     if (explicitZero) sets.push("'$.wastedTokens', 0");
     let diagnosisExpr = "diagnosis_json";
     if (downgrade) {
@@ -824,6 +836,7 @@ export class KvStore {
         UPDATE turns SET cost_status = ?, cost_usd = ?, cache_read_cost_usd = ?, cache_write_cost_usd = ?,
           uncached_input_cost_usd = ?, wasted_usd = ?, cost_uncertain = ?, cost_version = ${COST_VERSION},
           break_kind = CASE WHEN ? = 1 THEN 'HISTORY_MUTATED' ELSE break_kind END,
+          cache_hit_rate = COALESCE(?, cache_hit_rate),
           usage_json = COALESCE(?, usage_json),
           diagnosis_json = json_set(${diagnosisExpr}, ${sets.join(", ")})
         WHERE id = ? AND cost_version IS NULL
@@ -837,6 +850,7 @@ export class KvStore {
         known ? (wastedUsd ?? 0) : 0,
         known && est && est.uncertainReasons.length > 0 ? JSON.stringify(est.uncertainReasons) : null,
         downgrade ? 1 : 0,
+        hitRate,
         usagePatch,
         ...params,
         r.id

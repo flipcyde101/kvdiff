@@ -109,7 +109,8 @@ describe("previous-build rows already marked priced are re-evaluated once", () =
     expect(turns[4].diagnosis.compaction).toMatchObject({ confidence: "possible", expected: false });
     expect(turns[4].diagnosis.summary).toMatch(/earlier kvdiff build/i);
     expect(turns[5].usage.totalPromptTokens).toBe(10_000);
-    expect(turns[5].costStatus).toBe("priced");
+    // A rebuilt total with no record of which counters were reported backs the hit rate, not a price (M15, fourth review).
+    expect(turns[5].costStatus).toBe("legacy");
 
     const s = store.getSessionSummary("p")!;
     // The failed generation's $0.08 and the alias's $0.50 are no longer spend.

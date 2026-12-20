@@ -143,3 +143,69 @@ describe("D02: an old compaction estimate never becomes an unsupported ordinary 
     expect(store.getLiveSessionSummary("p")).toEqual(s);
   });
 });
+
+describe("N04: a historical HTTP failure without a generation status is not a complete measurement", () => {
+  it("HTTP 500, numeric counters, no generation status", () => {
+    const path = previousBuildDb([{ kind: "NONE" }, { kind: "HISTORY_MUTATED", status: 500, cost: 0.4, diagnosis: diag("HISTORY_MUTATED", { wastedUsd: 0.1, wastedTokens: 5_000 }) }]);
+    const store = open(path);
+    const [, failed] = store.getSessionTurnSummaries("p");
+    expect(failed.generationStatus).not.toBe("complete");
+    expect(failed.costStatus).toBe("unmeasured");
+    expect(failed.costUsd).toBeNull();
+    expect(failed.diagnosis.wastedUsd).toBeNull();
+    const s = store.getSessionSummary("p")!;
+    expect(s.hitRateTurnCount).toBe(1);
+    expect(s.breakCount).toBe(0);
+    expect(s.totalWastedTokens).toBe(0);
+    expect(store.getLiveSessionSummary("p")).toEqual(s);
+  });
+
+  it("a live turn recorded with an HTTP error and no generation status is not complete either", () => {
+    const store = new KvStore(":memory:");
+    cleanups.push(() => store.close());
+    const t = store.recordTurn({
+      sessionId: "l", turnIndex: 1, timestampMs: T0, provider: "anthropic", endpoint: "/v1/messages", model: "claude-sonnet-4-5",
+      statusCode: 529, latencyMs: 10, healed: false, healChanges: [], usage: full,
+      diagnosis: { kind: "NONE", byteOffset: null, jsonPath: null, prevSnippet: "", currSnippet: "", summary: "", wastedUsd: 0, wastedTokens: 0, cacheHitRate: 0.9 },
+      rawRequestBody: "{}",
+    });
+    expect(t.generationStatus).not.toBe("complete");
+    expect(t.costStatus).toBe("unmeasured");
+    expect(store.getSessionSummary("l")!.hitRateTurnCount).toBe(0);
+  });
+});
+
+describe("N05: a reconciled prompt corrects the stored per-turn hit rate", () => {
+  it("14.08% stored, 9.01% after the write split raises the prompt to 111,000", () => {
+    const usage = { inputTokens: 1_000, cacheReadTokens: 10_000, cacheWriteTokens: 60_000, cacheWrite5mTokens: 100_000, outputTokens: 50, totalPromptTokens: 71_000 };
+    const path = previousBuildDb([{ kind: "NONE", usage, hitRate: 10_000 / 71_000, diagnosis: diag("NONE", { cacheHitRate: 10_000 / 71_000, wastedTokens: 0 }) }]);
+    const store = open(path);
+    const [t] = store.getSessionTurnSummaries("p");
+    expect(t.diagnosis.cacheHitRate).toBeCloseTo(10_000 / 111_000, 10);
+    const s = store.getSessionSummary("p")!;
+    expect(s.avgCacheHitRate).toBeCloseTo(10_000 / 111_000, 10);
+    expect(s.weightedCacheHitRate).toBeCloseTo(10_000 / 111_000, 10);
+    expect(store.getLiveSessionSummary("p")).toEqual(s);
+  });
+});
+
+describe("N06: an inferred unreported write is persisted with the usage", () => {
+  it("legacy OpenAI usage without write provenance keeps cacheWriteImplied after the migration", () => {
+    const path = previousBuildDb([
+      { provider: "openai", model: "gpt-6.3-astra", costStatus: "legacy", usage: { inputTokens: 5_000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 10, totalPromptTokens: 5_000 } },
+    ]);
+    const store = open(path);
+    expect(store.getSessionTurnSummaries("p")[0].usage.cacheWriteImplied).toBe(true);
+  });
+});
+
+describe("M15: four counters without a stored prompt total are not a priced measurement", () => {
+  it("the rebuilt total is kept for the hit rate, the price is unavailable", () => {
+    const path = previousBuildDb([{ usage: { inputTokens: 1_000, cacheReadTokens: 9_000, cacheWriteTokens: 0, outputTokens: 50 }, costStatus: "priced" }]);
+    const store = open(path);
+    const [t] = store.getSessionTurnSummaries("p");
+    expect(t.usage.totalPromptTokens).toBe(10_000);
+    expect(t.costStatus).toBe("legacy");
+    expect(t.costUsd).toBeNull();
+  });
+});
