@@ -236,7 +236,7 @@ export function renderHtml(m: ShareModel): string {
       : "";
   const heal =
     m.healNotes.length > 0
-      ? `<section><h2>Healed requests (--heal)</h2><ul class="heal">${m.healNotes
+      ? `<section><h2>Request healing (--heal)</h2><ul class="heal">${m.healNotes
           .map((h) => `<li>Turn ${h.turn}: ${e(h.notes.join(", "))}</li>`)
           .join("")}</ul></section>`
       : "";

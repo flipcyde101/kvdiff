@@ -1,0 +1,106 @@
+import { describe, expect, it } from "vitest";
+import { buildShareModel, renderHtml, renderMarkdown } from "../src/report/share.js";
+import { splitHealNotes } from "../src/report/measure-labels.js";
+import type { CacheDiagnosis, SessionSummary, TurnSummary } from "../src/types.js";
+
+function session(over: Partial<SessionSummary> = {}): SessionSummary {
+  return {
+    id: "s",
+    label: "s",
+    command: null,
+    healed: false,
+    createdAtMs: Date.UTC(2026, 11, 18),
+    turnCount: 3,
+    avgCacheHitRate: 0.9,
+    weightedCacheHitRate: 0.9,
+    hitRateTurnCount: 2,
+    totalCostUsd: 1,
+    knownCostUsd: 1,
+    pricedTurnCount: 3,
+    localTurnCount: 0,
+    unpricedTurnCount: 0,
+    unpricedByReason: { unpriced: 0, unmeasured: 0, legacy: 0 },
+    priceCoverage: 1,
+    totalWastedUsd: 0.04,
+    knownWastedUsd: 0.04,
+    unpricedWasteTurnCount: 0,
+    totalWastedTokens: 4_000,
+    totalWastedMs: 0,
+    breakCount: 1,
+    compactionCount: 0,
+    compactionRecacheUsd: 0,
+    compactionRecacheTokens: 0,
+    cacheReadCostUsd: null,
+    cacheWriteCostUsd: null,
+    uncachedInputCostUsd: null,
+    ...over,
+  };
+}
+
+function turn(turnIndex: number, d: Partial<CacheDiagnosis>, over: Partial<TurnSummary> = {}): TurnSummary {
+  return {
+    id: turnIndex,
+    sessionId: "s",
+    turnIndex,
+    timestampMs: Date.UTC(2026, 11, 18) + turnIndex * 60_000,
+    provider: "anthropic",
+    endpoint: "/v1/messages",
+    model: "claude-sonnet-5-5",
+    statusCode: 200,
+    latencyMs: 100,
+    healed: false,
+    healChanges: [],
+    usage: { inputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 1, totalPromptTokens: 1 },
+    costUsd: 0.01,
+    costStatus: "priced",
+    ...over,
+    diagnosis: {
+      kind: "NONE",
+      byteOffset: null,
+      jsonPath: null,
+      prevSnippet: "",
+      currSnippet: "",
+      summary: "",
+      wastedUsd: 0,
+      cacheHitRate: 0.9,
+      ...d,
+    },
+  };
+}
+
+const build = (s: SessionSummary, turns: TurnSummary[], includeExcerpts = false) =>
+  buildShareModel({ session: s, turns }, { includeExcerpts, version: "9.9.9" });
+
+const all = (m: ReturnType<typeof build>) => `${renderMarkdown(m)}\n${renderHtml(m)}`;
+
+describe("H8: a skipped heal is reported as skipped, never as applied", () => {
+  it("splits applied changes from skip notes", () => {
+    expect(splitHealNotes(["reordered 2 tool definitions by name", "heal skipped: messages[0].content is missing"])).toEqual({
+      applied: ["reordered 2 tool definitions by name"],
+      skipped: ["messages[0].content is missing"],
+    });
+  });
+
+  it("the share names a skipped heal without its schema detail", () => {
+    const m = build(session(), [
+      turn(1, { kind: "FIRST_TURN", cacheHitRate: 0 }),
+      turn(2, { kind: "NONE" }, { healChanges: ["heal skipped: messages[0].content is missing"] }),
+      turn(3, { kind: "NONE" }, { healed: true, healChanges: ["reordered 2 tool definitions by name"] }),
+    ]);
+    expect(m.healNotes).toEqual([
+      { turn: 2, notes: ["heal skipped: request shape not recognised"] },
+      { turn: 3, notes: ["reordered 2 tool definitions by name"] },
+    ]);
+    const text = all(m);
+    expect(text).not.toContain("messages[0]");
+    expect(text).not.toMatch(/Healed requests|\*\*Healed \(--heal\)/);
+  });
+});
+
+describe("H8: heal-skip prefix is shared by the healer and the presenters", () => {
+  it("uses one prefix", async () => {
+    const { HEAL_SKIPPED_PREFIX } = await import("../src/heal/canonicalize.js");
+    const { HEAL_SKIPPED_NOTE_PREFIX } = await import("../src/report/measure-labels.js");
+    expect(HEAL_SKIPPED_PREFIX).toBe(HEAL_SKIPPED_NOTE_PREFIX);
+  });
+});

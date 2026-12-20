@@ -19,6 +19,7 @@ import {
   messageCountsText,
   possibleCompactionFacts,
   sessionWastedLabel,
+  splitHealNotes,
   usageConflictLines,
 } from "./measure-labels.js";
 
@@ -154,6 +155,8 @@ export function redactJsonPath(path: string | null | undefined): string | null {
 
 /** Heal notes kvdiff writes, with any value they carry dropped. Unknown notes are not repeated. */
 function redactHealNote(note: string): string {
+  // H8: a skipped heal names the reason by schema path in the UI; a share keeps only the fact.
+  if (splitHealNotes([note]).skipped.length > 0) return "heal skipped: request shape not recognised";
   const reorder = /^reordered (\d+) (tool definitions|Gemini function declarations) by name$/.exec(note);
   if (reorder) return `reordered ${reorder[1]} ${reorder[2]} by name`;
   if (note === "pinned volatile system timestamp to baseline") return note;
@@ -704,7 +707,7 @@ export function renderMarkdown(m: ShareModel): string {
     lines.push("");
     const heal = m.healNotes.slice(0, 5).map((h) => `turn ${h.turn}: ${h.notes.map(mdText).join(", ")}`);
     const more = m.healNotes.length > 5 ? ` · and ${m.healNotes.length - 5} more turns` : "";
-    lines.push(`**Healed (--heal):** ${heal.join(" · ")}${more}`);
+    lines.push(`**Request healing (--heal):** ${heal.join(" · ")}${more}`);
   }
 
   lines.push("");

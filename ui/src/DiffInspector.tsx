@@ -16,6 +16,7 @@ import {
   snippetSourceLabel,
   turnCostLabel,
   turnLossLabel,
+  splitHealNotes,
   usageConflictNote,
 } from "./labels.js";
 
@@ -37,6 +38,7 @@ export function DiffInspector({ turn }: Props) {
   }
 
   const d = turn.diagnosis;
+  const healNotes = splitHealNotes(turn.healChanges);
   const isBreak = isBreakTurn(turn);
   const { prev: prevDiff, curr: currDiff } = snippetDiffs(d);
   const prevTurnLabel = snippetSourceLabel(turn);
@@ -178,9 +180,15 @@ export function DiffInspector({ turn }: Props) {
         </div>
       )}
 
-      {turn.healChanges.length > 0 && (
+      {healNotes.applied.length > 0 && (
         <p class="heal">
-          <strong>--heal applied:</strong> {turn.healChanges.join(" · ")}
+          <strong>--heal applied:</strong> {healNotes.applied.join(" · ")}
+        </p>
+      )}
+
+      {healNotes.skipped.length > 0 && (
+        <p class="heal">
+          <strong>--heal skipped, request forwarded unchanged:</strong> {healNotes.skipped.join(" · ")}
         </p>
       )}
 

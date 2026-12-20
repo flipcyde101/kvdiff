@@ -11,11 +11,12 @@ import {
   messageCountsText,
   possibleCompactionFacts,
   sessionWastedLabel,
+  splitHealNotes,
   usageConflictLines,
 } from "../../src/report/measure-labels.js";
 
 // One formatter per figure, shared with the share reports (src/report/measure-labels.ts).
-export { BASELINE_INFERRED_LABEL, COST_UNCERTAIN_LABEL, formatTokens, formatUsd, possibleCompactionFacts, sessionWastedLabel };
+export { BASELINE_INFERRED_LABEL, COST_UNCERTAIN_LABEL, formatTokens, formatUsd, possibleCompactionFacts, sessionWastedLabel, splitHealNotes };
 
 type Kind = TurnSummary["diagnosis"]["kind"];
 

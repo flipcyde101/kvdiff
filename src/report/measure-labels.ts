@@ -49,6 +49,20 @@ export function generationStatusText(status: GenerationStatus | undefined): stri
   return null;
 }
 
+/** Prefix of a turn's heal note when --heal left its request alone (src/heal/canonicalize.ts). */
+export const HEAL_SKIPPED_NOTE_PREFIX = "heal skipped: ";
+
+/** A turn's heal notes split into changes --heal made and reasons it left the request alone (H8). */
+export function splitHealNotes(changes: readonly string[]): { applied: string[]; skipped: string[] } {
+  const applied: string[] = [];
+  const skipped: string[] = [];
+  for (const c of changes) {
+    if (c.startsWith(HEAL_SKIPPED_NOTE_PREFIX)) skipped.push(c.slice(HEAL_SKIPPED_NOTE_PREFIX.length));
+    else applied.push(c);
+  }
+  return { applied, skipped };
+}
+
 /**
  * Lost to misses: known dollars (plus unpriced misses), re-read tokens when no dollar figure exists,
  * "Price unknown" when misses have no figure at all, and "n/a" when no turn has a loss figure.
