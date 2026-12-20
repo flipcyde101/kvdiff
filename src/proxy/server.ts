@@ -1701,60 +1701,73 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
       const anyHealEnabled = Boolean(opts.heal || opts.healCacheKey || opts.healTimestamps);
       // Mutations apply only to supported generation calls; all other traffic is forwarded byte-for-byte
       if (anyHealEnabled && inspectReqBuf.length > 0) {
-        let baselineBody: string | undefined;
-        const operation = healOperationForRoute(provider, generationPath(pathname, opts.routePrefix));
-        if (opts.healTimestamps) {
-          const preFp = extractConversationFingerprint(provider, inspectReqBuf);
-          // A continuation pins against its parent's body, which may still be being recorded.
-          const parentReady = await waitForParentRecording(sessionId, provider, preFp.previousResponseId, recordingSeq, PARENT_HEAL_WAIT_MS);
-          // 6A01: pin only against the store's ordinary baseline, and only when no compaction
-          // comparison is possible. A compaction comparison is provisional (the recording may still
-          // reject it and compare with another turn), so it never supplies the live clock: such a
-          // request is forwarded as sent.
-          const selection = opts.store.selectBaseline(sessionId, provider, preFp, { startedAtMs: startedAt });
-          const candidate = selection.compactionCandidate ? null : selection.turn;
-          // N03: the clock comes only from this request's own past: a proven ancestor (not an
-          // inferred "edited" or "unproven" comparison, which a concurrent branch sharing the
-          // opener also gets), recorded on the same operation, so the baseline's system text is
-          // read from the fields that operation defines. Anything else forwards the clock as sent.
-          const baselineTurn =
-            candidate !== null &&
-            candidate.baselineRelation === "ancestor" &&
-            operation !== null &&
-            healOperationForRoute(provider, generationPath(candidate.endpoint, opts.routePrefix)) === operation
-              ? candidate
-              : null;
-          // A08: the message follows the baseline actually selected, not the wait alone.
-          if (!parentReady && !baselineTurn) {
-            logParentWait(pathname, PARENT_HEAL_WAIT_MS, "timestamps are not pinned for this request");
+        // N22: healing looks at the request before it is forwarded. If that look fails (a valid
+        // body nested deeper than a walker follows, a store error), the request is not kvdiff's to
+        // refuse: it is forwarded exactly as sent, and the turn says healing was skipped.
+        try {
+          let baselineBody: string | undefined;
+          const operation = healOperationForRoute(provider, generationPath(pathname, opts.routePrefix));
+          if (opts.healTimestamps) {
+            const preFp = extractConversationFingerprint(provider, inspectReqBuf);
+            // A continuation pins against its parent's body, which may still be being recorded.
+            const parentReady = await waitForParentRecording(sessionId, provider, preFp.previousResponseId, recordingSeq, PARENT_HEAL_WAIT_MS);
+            // 6A01: pin only against the store's ordinary baseline, and only when no compaction
+            // comparison is possible. A compaction comparison is provisional (the recording may still
+            // reject it and compare with another turn), so it never supplies the live clock: such a
+            // request is forwarded as sent.
+            const selection = opts.store.selectBaseline(sessionId, provider, preFp, { startedAtMs: startedAt });
+            const candidate = selection.compactionCandidate ? null : selection.turn;
+            // N03: the clock comes only from this request's own past: a proven ancestor (not an
+            // inferred "edited" or "unproven" comparison, which a concurrent branch sharing the
+            // opener also gets), recorded on the same operation, so the baseline's system text is
+            // read from the fields that operation defines. Anything else forwards the clock as sent.
+            const baselineTurn =
+              candidate !== null &&
+              candidate.baselineRelation === "ancestor" &&
+              operation !== null &&
+              healOperationForRoute(provider, generationPath(candidate.endpoint, opts.routePrefix)) === operation
+                ? candidate
+                : null;
+            // A08: the message follows the baseline actually selected, not the wait alone.
+            if (!parentReady && !baselineTurn) {
+              logParentWait(pathname, PARENT_HEAL_WAIT_MS, "timestamps are not pinned for this request");
+            }
+            if (baselineTurn) {
+              baselineBody = baselineTurn.rawRequestBody || ephemeralBodies.get(baselineTurn.id);
+            }
           }
-          if (baselineTurn) {
-            baselineBody = baselineTurn.rawRequestBody || ephemeralBodies.get(baselineTurn.id);
+          const cacheKey = opts.healCacheKey && acceptsPromptCacheKey(provider, pathname) ? `kvdiff-${sessionId}` : undefined;
+          const healRes: { body: Buffer; changes: string[]; skipped?: string } =
+            operation === null
+              ? { body: inspectReqBuf, changes: [], skipped: "this route has no supported healing" }
+              : healRequestPayload(provider, inspectReqBuf, {
+                  operation,
+                  // Explicit: the helper's own default sorts tools, which only --heal may enable.
+                  sortTools: Boolean(opts.heal),
+                  cacheKey,
+                  healTimestamps: Boolean(opts.healTimestamps),
+                  baselineBody,
+                });
+          if (healRes.changes.length > 0) {
+            forwardReqBuf = healRes.body;
+            recordedReqBuf = healRes.body;
+            healed = true;
+            healChanges = healRes.changes;
+            if (cacheKey && healRes.changes.some((c) => c.startsWith("injected stable prompt_cache_key"))) {
+              injectedCacheKey = cacheKey;
+            }
+          } else if (healRes.skipped) {
+            // H8: forwarded byte-for-byte; the turn says why (fixed schema words and indexes only).
+            healChanges = [`${HEAL_SKIPPED_PREFIX}${healRes.skipped}`];
           }
-        }
-        const cacheKey = opts.healCacheKey && acceptsPromptCacheKey(provider, pathname) ? `kvdiff-${sessionId}` : undefined;
-        const healRes: { body: Buffer; changes: string[]; skipped?: string } =
-          operation === null
-            ? { body: inspectReqBuf, changes: [], skipped: "this route has no supported healing" }
-            : healRequestPayload(provider, inspectReqBuf, {
-                operation,
-                // Explicit: the helper's own default sorts tools, which only --heal may enable.
-                sortTools: Boolean(opts.heal),
-                cacheKey,
-                healTimestamps: Boolean(opts.healTimestamps),
-                baselineBody,
-              });
-        if (healRes.changes.length > 0) {
-          forwardReqBuf = healRes.body;
-          recordedReqBuf = healRes.body;
-          healed = true;
-          healChanges = healRes.changes;
-          if (cacheKey && healRes.changes.some((c) => c.startsWith("injected stable prompt_cache_key"))) {
-            injectedCacheKey = cacheKey;
-          }
-        } else if (healRes.skipped) {
-          // H8: forwarded byte-for-byte; the turn says why (fixed schema words and indexes only).
-          healChanges = [`${HEAL_SKIPPED_PREFIX}${healRes.skipped}`];
+        } catch (healErr) {
+          forwardReqBuf = rawReqBuf;
+          recordedReqBuf = inspectReqBuf;
+          healed = false;
+          injectedCacheKey = null;
+          healChanges = [`${HEAL_SKIPPED_PREFIX}the request could not be inspected`];
+          // The error's kind only: its message can quote the request.
+          logSkippedInspection(`${req.method} ${pathname}`, "heal_inspection_failed", healErr instanceof Error ? healErr.name : "error");
         }
       }
 
