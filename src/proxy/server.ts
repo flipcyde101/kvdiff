@@ -832,6 +832,34 @@ function generationStatusOf(outcome: StreamOutcome): GenerationStatus {
   return outcome.terminal ? "complete" : "unterminated";
 }
 
+/** Largest backward clock step (ms) the arrival clock rides out instead of following. */
+const ARRIVAL_BACKSTEP_LIMIT_MS = 1_000;
+
+/**
+ * A05 / B05: request-start times that are strictly increasing in arrival order and stay on the real
+ * clock. A request whose millisecond is new gets that millisecond exactly. One that arrives in the
+ * same millisecond as the previous request, or after a small backward clock step (at most
+ * ARRIVAL_BACKSTEP_LIMIT_MS, e.g. T, T+1, T), gets the previous value plus the smallest step a
+ * double can still tell apart (2^-12 ms near today's clock), so 4,096 arrivals fit inside one
+ * real millisecond and the calendar day, the price schedule and latency stay the real clock's.
+ * Only beyond that (or after a small backward step) does a value run ahead of the clock, by a
+ * fraction of a millisecond per extra arrival. A larger backward adjustment is followed: ordering
+ * across it falls back to the store's turn order.
+ */
+export function createArrivalClock(now: () => number): () => number {
+  let last = Number.NEGATIVE_INFINITY;
+  return () => {
+    const t = now();
+    if (t > last || t < last - ARRIVAL_BACKSTEP_LIMIT_MS) {
+      last = t;
+      return t;
+    }
+    const ulp = 2 ** (Math.floor(Math.log2(Math.abs(last) || 1)) - 52);
+    last += Math.max(2 ** -12, ulp);
+    return last;
+  };
+}
+
 function resolveDefaultUiDir(): string {
   const here = fileURLToPath(new URL(".", import.meta.url));
   const candidateA = join(here, "ui");
@@ -1258,23 +1286,8 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
       if (waiters.size === 0) parentWaiters.delete(sessionId);
     }
   };
-  // A05: request start is the real wall-clock millisecond. Requests that arrive in the SAME
-  // millisecond get an arrival fraction below 1 ms (x.001, x.002, ...) so baseline ordering by
-  // request start still follows arrival, while the calendar day, the price schedule and latency
-  // stay those of the real clock: the value never reaches the next millisecond. The clock is never
-  // pushed forward, so a burst or a backward clock adjustment cannot move a request into the future.
-  let lastStartMs = Number.NaN;
-  let sameMsArrivals = 0;
-  const nextStartedAt = (): number => {
-    const now = Date.now();
-    if (now === lastStartMs) {
-      sameMsArrivals = Math.min(sameMsArrivals + 1, 999);
-    } else {
-      lastStartMs = now;
-      sameMsArrivals = 0;
-    }
-    return sameMsArrivals === 0 ? now : now + sameMsArrivals / 1000;
-  };
+  // A05 / B05: see createArrivalClock.
+  const nextStartedAt = createArrivalClock(() => Date.now());
   // Failed recordings and unreadable responses, in total and per session (A07).
   const outcomeCounts = { failed: 0, unreadable: 0 };
   const outcomeBySession = new Map<string, { failed: number; unreadable: number }>();
