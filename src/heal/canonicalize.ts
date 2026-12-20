@@ -886,6 +886,8 @@ function timestampEdits(
     const pins = clockPins(readString(base, bSpan), currText);
     if (!pins || pins.length === 0 || currText === undefined) continue;
     const offsets = stringUnitOffsets(curr, cSpan);
+    // One offset per decoded code unit, or the pins (decoded positions) cannot be placed (N04).
+    if (offsets.length !== currText.length + 1) continue;
     const fieldEdits: ByteEdit[] = [];
     for (const { span, value } of pins) {
       const start = offsets[span[0]];
@@ -902,6 +904,9 @@ function timestampEdits(
   return edits;
 }
 
+/** Throws on any malformed sequence; a byte order mark stays in the text, where JSON refuses it. */
+const STRICT_UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
 export function healRequestPayload(
   provider: ProviderKind,
   rawBody: Buffer,
@@ -909,9 +914,18 @@ export function healRequestPayload(
 ): { body: Buffer; changes: string[]; skipped?: string } {
   const unchanged = { body: rawBody, changes: [] as string[] };
   const skip = (reason: string) => ({ ...unchanged, skipped: reason });
+  // N04: every edit is placed by walking the body's bytes beside its decoded text. Bytes that are
+  // not UTF-8 decode to replacement characters, the two walks part, and an edit would land on other
+  // bytes than the ones compared. Such a body is forwarded as sent.
+  let text: string;
+  try {
+    text = STRICT_UTF8.decode(rawBody);
+  } catch {
+    return skip("body is not valid UTF-8");
+  }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(rawBody.toString("utf8"));
+    parsed = JSON.parse(text);
   } catch {
     return skip("body is not JSON");
   }

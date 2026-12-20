@@ -174,10 +174,33 @@ export function isStringAt(buf: Buffer, span: JsonSpan): boolean {
 }
 
 /**
+ * Length in bytes of the well-formed UTF-8 sequence that starts at `i` and ends before `end`, or 0
+ * when the bytes there are not one (Unicode 15, table 3-7: no overlong forms, no surrogates,
+ * nothing past U+10FFFF). A decoder turns each malformed byte into a replacement character of its
+ * own, so a walk that trusted the lead byte would count fewer characters than the decoded text has.
+ */
+function utf8SequenceLength(buf: Buffer, i: number, end: number): number {
+  const b = buf[i];
+  const cont = (at: number, lo = 0x80, hi = 0xbf): boolean => at < end && buf[at] >= lo && buf[at] <= hi;
+  if (b >= 0xc2 && b <= 0xdf) return cont(i + 1) ? 2 : 0;
+  if (b >= 0xe0 && b <= 0xef) {
+    const second = b === 0xe0 ? cont(i + 1, 0xa0) : b === 0xed ? cont(i + 1, 0x80, 0x9f) : cont(i + 1);
+    return second && cont(i + 2) ? 3 : 0;
+  }
+  if (b >= 0xf0 && b <= 0xf4) {
+    const second = b === 0xf0 ? cont(i + 1, 0x90) : b === 0xf4 ? cont(i + 1, 0x80, 0x8f) : cont(i + 1);
+    return second && cont(i + 2) && cont(i + 3) ? 4 : 0;
+  }
+  return 0;
+}
+
+/**
  * Raw byte offsets of a JSON string's decoded UTF-16 positions: `offsets[i]` is where decoded
  * code unit `i` starts inside `buf`, and `offsets[length]` is the closing quote. Linear in the
  * string's bytes. An escape (`\n`, `\u00e9`) maps to its whole escape sequence; a surrogate pair
- * written raw as 4 UTF-8 bytes gives both of its code units the same start offset.
+ * written raw as 4 UTF-8 bytes gives both of its code units the same start offset. Throws
+ * `JsonSpanError` when the string's bytes are not well-formed UTF-8 (N04): the offsets would not
+ * line up with the decoded text, and an edit placed by them would land on other bytes.
  */
 export function stringUnitOffsets(buf: Buffer, span: JsonSpan): number[] {
   const offsets: number[] = [];
@@ -191,14 +214,15 @@ export function stringUnitOffsets(buf: Buffer, span: JsonSpan): number[] {
     } else if (b < 0x80) {
       offsets.push(i);
       i += 1;
-    } else if (b >= 0xf0) {
-      offsets.push(i, i); // astral code point: two UTF-16 code units
-      i += 4;
     } else {
+      const length = utf8SequenceLength(buf, i, end);
+      if (length === 0) throw new JsonSpanError(`malformed UTF-8 at ${i}`);
       offsets.push(i);
-      i += b >= 0xe0 ? 3 : 2;
+      if (length === 4) offsets.push(i); // astral code point: two UTF-16 code units
+      i += length;
     }
   }
+  if (i !== end) throw new JsonSpanError(`escape runs past the string at ${end}`);
   offsets.push(end);
   return offsets;
 }
