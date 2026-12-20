@@ -143,3 +143,62 @@ describe("R03: a shorter proven ancestor does not hide the compaction's predeces
     expect(t3.diagnosis.baselineInferred).toBeUndefined();
   });
 });
+
+describe("R10/M6: the ancestor search returns the best supported comparison", () => {
+  const u = (t: string) => ({ role: "user", content: t });
+  const a = (t: string) => ({ role: "assistant", content: t });
+  const usage = { inputTokens: 100, cacheReadTokens: 2_000, cacheWriteTokens: 100, outputTokens: 50, totalPromptTokens: 2_200 };
+  /** A stored turn without running a baseline search (fast fixture rows). */
+  function put(store: KvStore, messages: unknown[], startedAt: number): TurnRecord {
+    const body = JSON.stringify({ model: claude, system: "sys", messages });
+    return store.recordTurn({
+      sessionId: "s",
+      turnIndex: store.getNextTurnIndex("s"),
+      timestampMs: startedAt + 100,
+      requestStartedMs: startedAt,
+      provider: "anthropic",
+      endpoint: "/v1/messages",
+      model: claude,
+      statusCode: 200,
+      latencyMs: 100,
+      healed: false,
+      healChanges: [],
+      usage,
+      diagnosis: { kind: "NONE", byteOffset: null, jsonPath: null, prevSnippet: "", currSnippet: "", summary: "", wastedUsd: 0, wastedTokens: 0, cacheHitRate: 0.9 },
+      rawRequestBody: body,
+    });
+  }
+  const fpOf = (messages: unknown[]) =>
+    extractConversationFingerprint("anthropic", Buffer.from(JSON.stringify({ model: claude, system: "sys", messages }), "utf8"));
+  const target = [u("U"), a("A"), u("B"), a("C")];
+
+  it("a stronger ancestor on page two behind a weaker ancestor and a closer sibling on page one", () => {
+    const store = newStore();
+    const strong = put(store, [u("U"), a("A"), u("B")], 1_000);
+    put(store, [u("U")], 2_000);
+    for (let i = 0; i < 62; i++) put(store, [u("U"), a(`helper ${i}`)], 3_000 + i);
+    put(store, [u("U"), a("A"), u("X")], 5_000);
+    const found = store.findBaselineTurn("s", "anthropic", fpOf(target), { startedAtMs: 9_000 });
+    expect(found?.id).toBe(strong.id);
+    expect(found?.baselineRelation).toBe("ancestor");
+  });
+
+  it("two ancestors with the same request start: the longer one, not the later recording", () => {
+    const store = newStore();
+    const longer = put(store, [u("U"), a("A"), u("B")], 1_000);
+    put(store, [u("U")], 1_000);
+    const found = store.findBaselineTurn("s", "anthropic", fpOf(target), { startedAtMs: 9_000 });
+    expect(found?.id).toBe(longer.id);
+  });
+
+  it("a search that reaches its bound is reported as uncertain, never as a proven best ancestor", () => {
+    const store = newStore();
+    // The strong ancestor sits beyond the bound; a weak one is seen on the first page.
+    put(store, [u("U"), a("A"), u("B")], 1_000);
+    for (let i = 0; i < 32 * 64 + 10; i++) put(store, [u("U"), a(`helper ${i}`)], 3_000 + i);
+    put(store, [u("U")], 10_000);
+    put(store, [u("U"), a("newest helper")], 10_001);
+    const sel = store.selectBaseline("s", "anthropic", fpOf(target), { startedAtMs: 1e9 });
+    expect(sel.turn?.baselineRelation === "ancestor").toBe(false);
+  });
+});

@@ -1102,27 +1102,38 @@ export class KvStore {
 
 
     if (fp.firstUserHash) {
-      // Newest first, a page at a time, until a page holds a proven ancestor: a valid ancestor behind
-      // many newer helper branches is still found (R10). The search is bounded; a search that ends at
-      // the bound without an ancestor is no reliable comparison, never a claim that none exists.
+      // Newest first, a page at a time (R10). The search stops early only when the newest candidate is
+      // a proven ancestor with no other candidate sharing its start (nothing older can change the
+      // choice, see chooseAncestor); otherwise every candidate is read, since an older one can be a
+      // longer ancestor or a closer edit. The search is bounded: one that ends at the bound gives no
+      // proven best comparison (relation "unproven"), never a claim that none exists.
       const page = this.db.prepare(`
           SELECT id, history_hashes, ${STARTED} AS started FROM turns
           WHERE session_id = ? AND first_user_hash = ? AND explicit_key IS ? AND message_count <= ? ${filters}
             AND (? IS NULL OR ${STARTED} < ? OR (${STARTED} = ? AND id < ?))
           ${order} LIMIT ${ANCESTRY_CANDIDATES}
         `);
-      const candidates: Array<{ id: number; history_hashes: string | null }> = [];
+      const candidates: AncestryCandidate[] = [];
       let cursor: { started: number; id: number } | null = null;
-      for (let pages = 0; pages < ANCESTRY_MAX_PAGES; pages++) {
-        const rows = page.all(
+      let truncated = false;
+      for (let pages = 0; ; pages++) {
+        if (pages === ANCESTRY_MAX_PAGES) {
+          truncated = true;
+          break;
+        }
+        const rows: AncestryCandidate[] = (page.all(
           sessionId, fp.firstUserHash, fp.explicitKey, fp.messageCount, provider, ...startParams,
           cursor?.started ?? null, cursor?.started ?? null, cursor?.started ?? null, cursor?.id ?? null
-        ) as Array<{ id: number; history_hashes: string | null; started: number }>;
+        ) as Array<{ id: number; history_hashes: string | null; started: number }>).map((r) => ({
+          id: Number(r.id),
+          history_hashes: r.history_hashes,
+          started: Number(r.started),
+        }));
         candidates.push(...rows);
         if (rows.length < ANCESTRY_CANDIDATES) break;
-        if (rows.some((r) => compareHistory(r.history_hashes, fp.history)?.ancestor)) break;
-        const last = rows[rows.length - 1];
-        cursor = { started: Number(last.started), id: Number(last.id) };
+        if (newestDecides(candidates, fp)) break;
+        const last: AncestryCandidate = rows[rows.length - 1];
+        cursor = { started: Number(last.started), id: last.id };
       }
       const chosen = candidates.length > 0 ? chooseAncestor(candidates, fp) : null;
       // A compaction keeps the opener (Codex keeps its context items) but is longer before than after,
@@ -1133,7 +1144,10 @@ export class KvStore {
         const t = byId(pick.id);
         compactionCandidate = t ? { ...t, baselineRelation: "predecessor" } : null;
       }
-      if (chosen?.relation === "ancestor") return found(byId(chosen.id), "ancestor");
+      if (chosen?.relation === "ancestor") {
+        // A truncated search proves this turn is an ancestor, not that it is the best comparison.
+        return found(byId(chosen.id), truncated && !newestDecides(candidates, fp) ? "unproven" : "ancestor");
+      }
       if (candidates.length > 0) {
         if (chosen === null) return { turn: null, unreliableCandidates: candidates.length, compactionCandidate };
         return found(byId(chosen.id), chosen.relation);
@@ -1745,7 +1759,8 @@ function hydrateTurnSummary(row: RawTurnSummaryRow): TurnSummary {
 /**
  * Among the earlier turns that share this request's opener (newest first), the baseline and how it
  * relates to the request (see BaselineRelation):
- * - the newest, when it is a proven ancestor (its stored history is a prefix of this request): ancestor;
+ * - the newest, when it is a proven ancestor (its stored history is a prefix of this request) and no
+ *   other candidate started at the same time: ancestor;
  * - else a turn that shares more leading messages with this request than the longest proven
  *   ancestor holds, when exactly one such turn, or one chain of them, shares the most: edited (an
  *   inferred edit; a concurrent branch would look the same);
@@ -1756,16 +1771,29 @@ function hydrateTurnSummary(row: RawTurnSummaryRow): TurnSummary {
  * comparable history). When nothing can be compared (rows without bodies from 0.1.x), the newest is
  * kept, unproven. Only an ancestor is a definitive comparison; the diagnosis marks the others.
  */
-function chooseAncestor(
-  candidates: Array<{ id: number; history_hashes: string | null }>,
-  fp: ConversationFingerprint
-): { id: number; relation: BaselineRelation } | null {
+interface AncestryCandidate {
+  id: number;
+  history_hashes: string | null;
+  /** Request start (or completion time on older rows). */
+  started?: number;
+}
+
+/**
+ * The newest candidate is a proven ancestor and no other candidate shares its start: it is the
+ * comparison whatever older candidates hold (a tie is no proof of which request came later, M6).
+ */
+function newestDecides(candidates: AncestryCandidate[], fp: ConversationFingerprint): boolean {
+  if (candidates.length === 0 || !compareHistory(candidates[0].history_hashes, fp.history)?.ancestor) return false;
+  return candidates.length === 1 || candidates[1].started === undefined || candidates[1].started !== candidates[0].started;
+}
+
+function chooseAncestor(candidates: AncestryCandidate[], fp: ConversationFingerprint): { id: number; relation: BaselineRelation } | null {
   const compared = candidates.map((c) => ({ id: Number(c.id), stored: c.history_hashes, cmp: compareHistory(c.history_hashes, fp.history) }));
   if (compared.length === 1) {
     const only = compared[0];
     return { id: only.id, relation: only.cmp?.ancestor ? "ancestor" : only.cmp ? "edited" : "unproven" };
   }
-  if (compared[0].cmp?.ancestor) return { id: compared[0].id, relation: "ancestor" };
+  if (newestDecides(candidates, fp)) return { id: compared[0].id, relation: "ancestor" };
   const known = compared.filter((c) => c.cmp !== null);
   if (known.length === 0) return { id: compared[0].id, relation: "unproven" };
   const ancestors = known.filter((c) => c.cmp!.ancestor);
