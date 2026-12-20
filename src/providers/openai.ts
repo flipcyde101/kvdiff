@@ -22,7 +22,10 @@ export function createOpenAiUsageAccumulator(): UsageAccumulator {
   let reasoningTokens: number | undefined;
   let promptMs: number | undefined;
   let promptEvalTokens: number | undefined;
-  let sawUsage = false;
+  let cacheN: number | undefined;
+  let sawPrompt = false;
+  let sawCacheRead = false;
+  let sawOutput = false;
 
   const inspectObject = (obj: Record<string, unknown> | null): void => {
     if (!obj) return;
@@ -32,23 +35,22 @@ export function createOpenAiUsageAccumulator(): UsageAccumulator {
 
     if (usage) {
       if (isFiniteNum(usage.prompt_tokens) || isFiniteNum(usage.input_tokens)) {
-        sawUsage = true;
+        sawPrompt = true;
+        const prompt = num(usage.prompt_tokens) || num(usage.input_tokens);
+        if (prompt > 0) totalPrompt = prompt;
       }
-      const prompt = num(usage.prompt_tokens) || num(usage.input_tokens);
-      if (prompt > 0) totalPrompt = prompt;
 
       if (isFiniteNum(usage.completion_tokens) || isFiniteNum(usage.output_tokens)) {
-        sawUsage = true;
+        sawOutput = true;
+        const out = num(usage.completion_tokens) || num(usage.output_tokens);
+        if (out > 0) outputTokens = Math.max(outputTokens, out);
       }
-      const out = num(usage.completion_tokens) || num(usage.output_tokens);
-      if (out > 0) outputTokens = Math.max(outputTokens, out);
 
       const promptDetails = asRecord(usage.prompt_tokens_details) ?? asRecord(usage.input_tokens_details);
       if (promptDetails && isFiniteNum(promptDetails.cached_tokens)) {
-        sawUsage = true;
+        sawCacheRead = true;
+        if (promptDetails.cached_tokens > 0) cacheRead = promptDetails.cached_tokens;
       }
-      const cached = num(promptDetails?.cached_tokens);
-      if (cached > 0) cacheRead = cached;
 
       const outDetails = asRecord(usage.completion_tokens_details) ?? asRecord(usage.output_tokens_details);
       if (outDetails && isFiniteNum(outDetails.reasoning_tokens)) {
@@ -57,18 +59,18 @@ export function createOpenAiUsageAccumulator(): UsageAccumulator {
     }
 
     if (timings) {
-      // llama.cpp: prompt_n tokens were evaluated (not cached) in prompt_ms milliseconds.
+      // llama.cpp: prompt_n tokens were evaluated (not cached) in prompt_ms milliseconds;
+      // cache_n tokens were reused from the KV cache.
       if (isFiniteNum(timings.prompt_ms)) promptMs = timings.prompt_ms;
-      if (isFiniteNum(timings.prompt_n)) {
-        promptEvalTokens = timings.prompt_n;
-        sawUsage = true;
-      }
+      if (isFiniteNum(timings.prompt_n)) promptEvalTokens = timings.prompt_n;
       if (isFiniteNum(timings.cache_n)) {
-        sawUsage = true;
+        sawCacheRead = true;
+        cacheN = timings.cache_n;
         cacheRead = Math.max(cacheRead, timings.cache_n);
-        if (totalPrompt === 0 && isFiniteNum(timings.prompt_n)) {
-          totalPrompt = cacheRead + timings.prompt_n;
-        }
+      }
+      if (isFiniteNum(timings.predicted_n) && !sawOutput) {
+        sawOutput = true;
+        outputTokens = Math.max(outputTokens, timings.predicted_n);
       }
     }
   };
@@ -78,14 +80,22 @@ export function createOpenAiUsageAccumulator(): UsageAccumulator {
       inspectObject(asRecord(ev));
     },
     finish(): TokenUsage {
+      // llama.cpp without a usage block: the prompt is known only when both halves were reported.
+      if (!sawPrompt && cacheN !== undefined && promptEvalTokens !== undefined) {
+        sawPrompt = true;
+        totalPrompt = cacheN + promptEvalTokens;
+      }
       const inputTokens = Math.max(0, totalPrompt - cacheRead);
+      // OpenAI-style usage has no separate cache-write counter; writes are implied, never a gap.
+      const reported = { prompt: sawPrompt, cacheRead: sawCacheRead, cacheWrite: true, output: sawOutput };
       const result: TokenUsage = {
         inputTokens,
         cacheReadTokens: cacheRead,
         cacheWriteTokens: 0,
         outputTokens,
         totalPromptTokens: totalPrompt,
-        usageAvailable: sawUsage,
+        usageAvailable: reported.prompt && reported.cacheRead,
+        reported,
       };
       if (reasoningTokens !== undefined) result.reasoningTokens = reasoningTokens;
       if (promptMs !== undefined) result.promptMs = promptMs;

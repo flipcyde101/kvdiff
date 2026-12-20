@@ -26,7 +26,12 @@ export function DiffInspector({ turn }: Props) {
   const currDiff = highlightSnippetAt(d.currSnippet, d.prevSnippet, d.currHighlightOffset);
   const prevTurnLabel = typeof d.prevTurnIndex === "number" ? `Turn ${d.prevTurnIndex}` : `Turn ${turn.turnIndex - 1}`;
   const hit =
-    d.kind === "USAGE_UNAVAILABLE" ? "n/a" : d.kind === "FIRST_TURN" ? "warm-up" : `${Math.round(d.cacheHitRate * 100)}%`;
+    d.kind === "USAGE_UNAVAILABLE" || d.cacheHitRate === null
+      ? "n/a"
+      : d.kind === "FIRST_TURN"
+        ? "warm-up"
+        : `${Math.round(d.cacheHitRate * 100)}%`;
+  const wastedUsd = d.wastedUsd ?? 0;
 
   const copyJsonReport = async () => {
     try {
@@ -70,10 +75,10 @@ export function DiffInspector({ turn }: Props) {
           </dd>
         </div>
         <div class="figure">
-          <dt>{d.wastedUsd > 0 ? "Lost to this miss" : "Re-read"}</dt>
-          <dd class={d.wastedUsd > 0 || (d.wastedTokens ?? 0) > 0 ? "hot" : ""}>
-            {d.wastedUsd > 0
-              ? `$${d.wastedUsd.toFixed(4)}`
+          <dt>{wastedUsd > 0 ? "Lost to this miss" : "Re-read"}</dt>
+          <dd class={wastedUsd > 0 || (d.wastedTokens ?? 0) > 0 ? "hot" : ""}>
+            {wastedUsd > 0
+              ? `$${wastedUsd.toFixed(4)}`
               : (d.wastedTokens ?? 0) > 0
                 ? `${formatTokens(d.wastedTokens ?? 0)} tok${typeof d.wastedMs === "number" && d.wastedMs > 0 ? ` · ${formatSeconds(d.wastedMs)}` : ""}`
                 : "none"}

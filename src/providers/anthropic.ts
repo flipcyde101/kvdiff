@@ -31,31 +31,34 @@ export function createAnthropicUsageAccumulator(): UsageAccumulator {
   let cacheWrite5mTokens: number | undefined;
   let cacheWrite1hTokens: number | undefined;
   let outputTokens = 0;
-  let sawUsage = false;
+  let sawInput = false;
+  let sawCacheRead = false;
+  let sawCacheWrite = false;
+  let sawOutput = false;
 
   const applyUsage = (u: AnthropicUsageShape | null | undefined): void => {
     if (!u) return;
     if (typeof u.input_tokens === "number") {
       inputTokens = u.input_tokens;
-      sawUsage = true;
+      sawInput = true;
     }
     if (typeof u.cache_read_input_tokens === "number") {
       cacheReadTokens = u.cache_read_input_tokens;
-      sawUsage = true;
+      sawCacheRead = true;
     }
     if (typeof u.cache_creation_input_tokens === "number") {
       cacheWriteTokens = u.cache_creation_input_tokens;
-      sawUsage = true;
+      sawCacheWrite = true;
     }
     const cc = asRecord(u.cache_creation) as AnthropicCacheCreationShape | null;
     if (cc) {
       if (typeof cc.ephemeral_5m_input_tokens === "number") {
         cacheWrite5mTokens = cc.ephemeral_5m_input_tokens;
-        sawUsage = true;
+        sawCacheWrite = true;
       }
       if (typeof cc.ephemeral_1h_input_tokens === "number") {
         cacheWrite1hTokens = cc.ephemeral_1h_input_tokens;
-        sawUsage = true;
+        sawCacheWrite = true;
       }
       if (cacheWriteTokens === 0 && (cacheWrite5mTokens !== undefined || cacheWrite1hTokens !== undefined)) {
         cacheWriteTokens = (cacheWrite5mTokens ?? 0) + (cacheWrite1hTokens ?? 0);
@@ -63,7 +66,7 @@ export function createAnthropicUsageAccumulator(): UsageAccumulator {
     }
     if (typeof u.output_tokens === "number") {
       outputTokens = Math.max(outputTokens, u.output_tokens);
-      sawUsage = true;
+      sawOutput = true;
     }
   };
 
@@ -81,13 +84,16 @@ export function createAnthropicUsageAccumulator(): UsageAccumulator {
       }
     },
     finish(): TokenUsage {
+      // The prompt is input + cache reads + cache writes; the cache is measured only when all three were reported.
+      const reported = { prompt: sawInput, cacheRead: sawCacheRead, cacheWrite: sawCacheWrite, output: sawOutput };
       const result: TokenUsage = {
         inputTokens,
         cacheReadTokens,
         cacheWriteTokens,
         outputTokens,
         totalPromptTokens: inputTokens + cacheReadTokens + cacheWriteTokens,
-        usageAvailable: sawUsage,
+        usageAvailable: sawInput && sawCacheRead && sawCacheWrite,
+        reported,
       };
       if (cacheWrite5mTokens !== undefined) result.cacheWrite5mTokens = cacheWrite5mTokens;
       if (cacheWrite1hTokens !== undefined) result.cacheWrite1hTokens = cacheWrite1hTokens;

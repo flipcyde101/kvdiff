@@ -19,7 +19,7 @@ function pickWorstBreak(list: TurnSummary[]): TurnSummary | undefined {
     .filter(isBreakTurn)
     .sort(
       (a, b) =>
-        b.diagnosis.wastedUsd - a.diagnosis.wastedUsd ||
+        (b.diagnosis.wastedUsd ?? 0) - (a.diagnosis.wastedUsd ?? 0) ||
         (b.diagnosis.wastedTokens ?? 0) - (a.diagnosis.wastedTokens ?? 0)
     )[0];
 }

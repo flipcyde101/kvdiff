@@ -15,14 +15,35 @@ export type CacheBreakKind =
   | "USAGE_UNAVAILABLE"
   | "UNKNOWN";
 
+/**
+ * Which usage counters the provider reported for a turn. A counter the provider's format implies
+ * (OpenAI and Gemini have no separate cache-write count; Gemini omits a zero cached count) counts
+ * as reported. Missing counters are never read as zero.
+ */
+export interface UsageCounters {
+  /** Prompt size (input tokens, or llama.cpp prompt_n + cache_n). */
+  prompt: boolean;
+  /** Tokens served from cache. */
+  cacheRead: boolean;
+  /** Tokens written to cache (Anthropic cache_creation_input_tokens). */
+  cacheWrite: boolean;
+  /** Output (completion) tokens. */
+  output: boolean;
+}
+
 export interface TokenUsage {
   inputTokens: number;
   cacheReadTokens: number;
   cacheWriteTokens: number;
   outputTokens: number;
   totalPromptTokens: number;
-  /** False when the upstream response returned no usage counters (e.g. OpenAI stream without include_usage). */
+  /**
+   * False when the response lacked the counters needed to measure the cache (prompt, cache read,
+   * cache write), e.g. an OpenAI stream without include_usage or output-only usage.
+   */
   usageAvailable?: boolean;
+  /** Per-counter availability. Absent on usage recorded before kvdiff 0.2 (then all follow usageAvailable). */
+  reported?: UsageCounters;
   /** Anthropic 5-minute ephemeral cache creation tokens (1.25x input rate). */
   cacheWrite5mTokens?: number;
   /** Anthropic 1-hour ephemeral cache creation tokens (2.0x input rate). */
@@ -48,8 +69,10 @@ export interface CacheDiagnosis {
   /** Turn index of the baseline turn this turn was compared against (null for FIRST_TURN). */
   prevTurnIndex?: number | null;
   summary: string;
-  wastedUsd: number;
-  cacheHitRate: number;
+  /** Dollars re-paid on this miss; null when the turn's price or usage is unknown (never a stand-in 0). */
+  wastedUsd: number | null;
+  /** Share of the prompt read from cache; null when the counters needed to measure it were not reported. */
+  cacheHitRate: number | null;
   /** Tokens of the previous prompt that had to be read again instead of coming from cache. */
   wastedTokens?: number;
   /** Estimated prompt-eval time spent re-reading those tokens (local servers that report timings). */

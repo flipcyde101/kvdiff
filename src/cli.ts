@@ -367,7 +367,7 @@ export function buildSessionReport(store: KvStore, sessionId?: string): SessionR
     if (k === "NONE" || k === "FIRST_TURN" || k === "USAGE_UNAVAILABLE") continue;
     const entry = breaksByKind[k] ?? { count: 0, wastedUsd: 0, wastedTokens: 0 };
     entry.count += 1;
-    entry.wastedUsd += t.diagnosis.wastedUsd;
+    entry.wastedUsd += t.diagnosis.wastedUsd ?? 0;
     entry.wastedTokens += t.diagnosis.wastedTokens ?? 0;
     breaksByKind[k] = entry;
   }

@@ -3,6 +3,7 @@ import { findByteLcp } from "./lcp.js";
 import { byteOffsetToJsonPath } from "./jsonpath.js";
 import { findSectionBreak, type BreakSection } from "./sections.js";
 import { estimateCost } from "../pricing.js";
+import { cacheMeasured, COUNTER_LABEL, missingCounters } from "../usage.js";
 
 const MINUTE_MS = 60_000;
 const OPENAI_MIN_CACHE_TOKENS = 1_024;
@@ -192,6 +193,18 @@ export function anthropicMinCacheTokens(model: string): number {
   return 1_024;
 }
 
+/** Why a turn could not be measured, naming the counters the provider left out. */
+function usageUnavailableSummary(usage: TokenUsage): string {
+  const missing = missingCounters(usage);
+  const advice =
+    "For OpenAI streaming, enable stream_options: { include_usage: true }; for vLLM, start the server with --enable-prompt-tokens-details.";
+  if (missing.length === 4 || !usage.reported) {
+    return `Provider response included no token usage metrics. ${advice}`;
+  }
+  const names = missing.map((k) => COUNTER_LABEL[k]).join(", ");
+  return `Provider response did not report ${names} token counts, so this turn's cache behaviour cannot be measured. ${advice}`;
+}
+
 export function diagnoseCacheBreak(params: {
   provider: ProviderKind;
   prevTurn: TurnRecord | null;
@@ -212,7 +225,7 @@ export function diagnoseCacheBreak(params: {
   });
   const { cacheHitRate, wastedUsd, pricingKnown } = costEst;
 
-  if (currUsage.usageAvailable === false) {
+  if (!cacheMeasured(currUsage)) {
     return {
       kind: "USAGE_UNAVAILABLE",
       byteOffset: null,
@@ -222,10 +235,9 @@ export function diagnoseCacheBreak(params: {
       prevHighlightOffset: null,
       currHighlightOffset: null,
       prevTurnIndex: prevTurn ? prevTurn.turnIndex : null,
-      summary:
-        "Provider response included no token usage metrics. For OpenAI streaming, enable stream_options: { include_usage: true }.",
-      wastedUsd: 0,
-      cacheHitRate: 0,
+      summary: usageUnavailableSummary(currUsage),
+      wastedUsd: null,
+      cacheHitRate: null,
       wastedTokens: 0,
       wastedMs: null,
       pricingKnown,

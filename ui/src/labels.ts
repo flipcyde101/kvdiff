@@ -40,14 +40,14 @@ export function formatSeconds(ms: number): string {
 export function hitLabel(t: TurnSummary): { text: string; tone: "muted" | "hot" | "plain" } {
   const k = t.diagnosis.kind;
   if (k === "FIRST_TURN") return { text: "–", tone: "muted" };
-  if (k === "USAGE_UNAVAILABLE") return { text: "n/a", tone: "muted" };
+  if (k === "USAGE_UNAVAILABLE" || t.diagnosis.cacheHitRate === null) return { text: "n/a", tone: "muted" };
   return { text: `${Math.round(t.diagnosis.cacheHitRate * 100)}%`, tone: isBreakTurn(t) ? "hot" : "plain" };
 }
 
 /** Cost cell: wasted dollars for paid APIs, re-read tokens and time for local servers, else latency. */
 export function costLabel(t: TurnSummary): string {
   const d = t.diagnosis;
-  if (d.wastedUsd > 0) return `${formatUsd(d.wastedUsd)} lost`;
+  if (d.wastedUsd !== null && d.wastedUsd > 0) return `${formatUsd(d.wastedUsd)} lost`;
   const tokens = d.wastedTokens ?? 0;
   if (tokens > 0) {
     const time = typeof d.wastedMs === "number" && d.wastedMs > 0 ? ` · ${formatSeconds(d.wastedMs)}` : "";

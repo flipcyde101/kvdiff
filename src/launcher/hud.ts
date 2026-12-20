@@ -25,10 +25,10 @@ export function formatTurnLine(turn: TurnRecord): string {
   const d = turn.diagnosis;
   const parts = [
     `[kvdiff] Turn #${turn.turnIndex} (${turn.provider}/${turn.model})`,
-    `Hit ${Math.round(d.cacheHitRate * 100)}%`,
+    d.cacheHitRate === null ? "Hit n/a (usage incomplete)" : `Hit ${Math.round(d.cacheHitRate * 100)}%`,
     `$${turn.costUsd.toFixed(4)}`,
   ];
-  if (d.wastedUsd > 0) parts.push(`wasted -$${d.wastedUsd.toFixed(4)}`);
+  if (d.wastedUsd !== null && d.wastedUsd > 0) parts.push(`wasted -$${d.wastedUsd.toFixed(4)}`);
   const reread = formatReread(d);
   if (reread) parts.push(reread);
   let line = parts.join(" | ");
@@ -50,16 +50,16 @@ export function formatExitSummary(turns: TurnRecord[], uiUrl: string): string {
   const nonFirst = turns.filter((t) => t.turnIndex > 1);
   const avgHit =
     nonFirst.length > 0
-      ? nonFirst.reduce((acc, t) => acc + t.diagnosis.cacheHitRate, 0) / nonFirst.length
-      : turns[0].diagnosis.cacheHitRate;
+      ? nonFirst.reduce((acc, t) => acc + (t.diagnosis.cacheHitRate ?? 0), 0) / nonFirst.length
+      : (turns[0].diagnosis.cacheHitRate ?? 0);
   const totalCost = turns.reduce((acc, t) => acc + t.costUsd, 0);
-  const totalWasted = turns.reduce((acc, t) => acc + t.diagnosis.wastedUsd, 0);
+  const totalWasted = turns.reduce((acc, t) => acc + (t.diagnosis.wastedUsd ?? 0), 0);
   const totalRereadTokens = turns.reduce((acc, t) => acc + (t.diagnosis.wastedTokens ?? 0), 0);
   const totalRereadMs = turns.reduce((acc, t) => acc + (t.diagnosis.wastedMs ?? 0), 0);
   const breaks = turns.filter((t) => isBreak(t.diagnosis));
   const worst = [...breaks].sort(
     (a, b) =>
-      b.diagnosis.wastedUsd - a.diagnosis.wastedUsd ||
+      (b.diagnosis.wastedUsd ?? 0) - (a.diagnosis.wastedUsd ?? 0) ||
       (b.diagnosis.wastedTokens ?? 0) - (a.diagnosis.wastedTokens ?? 0)
   )[0];
 
@@ -77,7 +77,7 @@ export function formatExitSummary(turns: TurnRecord[], uiUrl: string): string {
   if (worst) {
     const reread = formatReread(worst.diagnosis);
     lines.push(
-      `[kvdiff] Worst break: Turn #${worst.turnIndex} (${worst.diagnosis.kind}) at ${worst.diagnosis.jsonPath ?? "$"} (byte ${worst.diagnosis.byteOffset ?? 0}) -> -$${worst.diagnosis.wastedUsd.toFixed(2)}${reread ? `, ${reread}` : ""}`
+      `[kvdiff] Worst break: Turn #${worst.turnIndex} (${worst.diagnosis.kind}) at ${worst.diagnosis.jsonPath ?? "$"} (byte ${worst.diagnosis.byteOffset ?? 0}) -> -$${(worst.diagnosis.wastedUsd ?? 0).toFixed(2)}${reread ? `, ${reread}` : ""}`
     );
   }
   lines.push(`[kvdiff] Inspect waterfall: ${uiUrl}`);
