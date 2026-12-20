@@ -80,6 +80,8 @@ export interface ProxyServerOptions {
    */
   accessToken?: string;
   onTurnRecorded?: (turn: TurnRecord) => void;
+  /** Test seam for the self-target check (DNS, interfaces, host name). Defaults to the real ones. */
+  selfTargetProbe?: SelfTargetProbe;
 }
 
 const HOP_BY_HOP_HEADERS = new Set([
@@ -284,8 +286,11 @@ function hostsCanShareListener(targetHost: string, listenerHosts: readonly strin
 
 /** How the self-target check sees this machine. Defaults use DNS and the OS; tests can inject. */
 export interface SelfTargetProbe {
-  /** Resolve a host name to addresses; [] when it cannot be resolved (default: DNS, 2 s budget). */
-  lookup?: (hostname: string) => Promise<string[]>;
+  /**
+   * Resolve a host name to addresses (default: DNS, 2 s budget); null when the lookup failed or
+   * timed out, so the caller knows the host was NOT verified.
+   */
+  lookup?: (hostname: string) => Promise<string[] | null>;
   /** This machine's interface addresses (default: os.networkInterfaces()). */
   interfaceAddresses?: () => Array<{ address: string; family: "IPv4" | "IPv6" }>;
   /** This machine's host name (default: os.hostname()). */
@@ -294,7 +299,7 @@ export interface SelfTargetProbe {
 
 const SELF_TARGET_LOOKUP_TIMEOUT_MS = 2_000;
 
-async function defaultLookup(hostname: string): Promise<string[]> {
+async function defaultLookup(hostname: string): Promise<string[] | null> {
   let timer: NodeJS.Timeout | undefined;
   try {
     const found = await Promise.race([
@@ -305,8 +310,8 @@ async function defaultLookup(hostname: string): Promise<string[]> {
     ]);
     return found.map((a) => a.address);
   } catch {
-    // An upstream that does not resolve cannot be this listener; the request fails on its own.
-    return [];
+    // Not resolved: the upstream is unverified, not proven safe (it may resolve later).
+    return null;
   } finally {
     clearTimeout(timer);
   }
@@ -333,7 +338,9 @@ export async function findSelfTargetUpstream(
   upstreams: ReadonlyArray<{ label: string; url: string | undefined }>,
   listenerHosts: readonly string[],
   listenerPort: number,
-  probe: SelfTargetProbe = {}
+  probe: SelfTargetProbe = {},
+  /** Filled with upstreams on the listener port whose host name could not be resolved. */
+  unresolved?: Array<{ label: string; url: string }>
 ): Promise<{ label: string; url: string } | null> {
   if (listenerPort <= 0) return null;
   const lookup = probe.lookup ?? defaultLookup;
@@ -370,7 +377,12 @@ export async function findSelfTargetUpstream(
     if (!target) continue;
     if (reaches(target) || (localHostname && target === localHostname)) return { label, url };
     if (isIP(target) === 0 && target !== "localhost") {
-      for (const address of await lookup(target)) {
+      const addresses = await lookup(target);
+      if (addresses === null) {
+        unresolved?.push({ label, url });
+        continue;
+      }
+      for (const address of addresses) {
         const n = normalizeHostLiteral(address);
         if (n && reaches(n)) return { label, url };
       }
@@ -392,19 +404,28 @@ export function describeUpstreamForLog(label: string, url: string): string {
   }
 }
 
+function selfTargetError(loop: { label: string; url: string }, listenerHost: string, listenerPort: number): Error {
+  return new Error(
+    `Refusing self-target ${describeUpstreamForLog(loop.label, loop.url)}: it reaches this kvdiff listener ` +
+      `(${listenerHost}:${listenerPort}), so requests would loop. Point --upstream-${loop.label} ` +
+      `(or the inherited base URL) at the real provider, or run kvdiff on another --port.`
+  );
+}
+
+/**
+ * Throws for an upstream that loops back to this listener. Returns the upstreams whose host
+ * name could not be resolved now: they are not proven safe and must be checked before first use.
+ */
 async function assertNoSelfTargetUpstream(
   upstreams: ReadonlyArray<{ label: string; url: string | undefined }>,
   listenerHosts: readonly string[],
-  listenerPort: number
-): Promise<void> {
-  const loop = await findSelfTargetUpstream(upstreams, listenerHosts, listenerPort);
-  if (loop) {
-    throw new Error(
-      `Refusing self-target ${describeUpstreamForLog(loop.label, loop.url)}: it reaches this kvdiff listener ` +
-        `(${listenerHosts[0]}:${listenerPort}), so requests would loop. Point --upstream-${loop.label} ` +
-        `(or the inherited base URL) at the real provider, or run kvdiff on another --port.`
-    );
-  }
+  listenerPort: number,
+  probe: SelfTargetProbe
+): Promise<Array<{ label: string; url: string }>> {
+  const unresolved: Array<{ label: string; url: string }> = [];
+  const loop = await findSelfTargetUpstream(upstreams, listenerHosts, listenerPort, probe, unresolved);
+  if (loop) throw selfTargetError(loop, listenerHosts[0], listenerPort);
+  return unresolved;
 }
 
 function parseHostAndPort(raw: string, defaultPort: number): { hostname: string; port: number } | null {
@@ -499,8 +520,9 @@ async function listenAndVerifyProxyServer(
   server: http.Server,
   host: string,
   port: number,
-  upstreams: ReadonlyArray<{ label: string; url: string | undefined }>
-): Promise<number> {
+  upstreams: ReadonlyArray<{ label: string; url: string | undefined }>,
+  probe: SelfTargetProbe
+): Promise<{ port: number; listenerHosts: string[]; unresolved: Array<{ label: string; url: string }> }> {
   // Bind first: an occupied port is reported as such (not as a loop to whatever owns it). The
   // self-target check below then sees the exact bound address and port.
   await new Promise<void>((resolveListen, reject) => {
@@ -519,15 +541,15 @@ async function listenAndVerifyProxyServer(
     throw new Error("Failed to resolve listening port");
   }
 
+  const listenerHosts = [host, addr.address];
   try {
-    await assertNoSelfTargetUpstream(upstreams, [host, addr.address], addr.port);
+    const unresolved = await assertNoSelfTargetUpstream(upstreams, listenerHosts, addr.port, probe);
+    return { port: addr.port, listenerHosts, unresolved };
   } catch (err) {
     server.closeIdleConnections?.();
     await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
     throw err;
   }
-
-  return addr.port;
 }
 
 /**
@@ -871,6 +893,43 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
   const allowedHostnames = buildAllowedHostnames(host);
   // Set once the listener is bound; requests cannot arrive before that.
   let listenerPort = 0;
+  let listenerHosts: string[] = [host];
+  /**
+   * M1: upstreams on the listener port whose host name did not resolve at startup. Each is
+   * resolved again before its first request; until that succeeds and shows no loop, requests to it
+   * are refused with a clear error instead of being forwarded unverified.
+   */
+  const unverifiedUpstreams = new Map<
+    string,
+    { label: string; url: string; check: Promise<{ status: number; code: string; message: string } | null> | null }
+  >();
+  const verifyUpstreamBeforeUse = async (
+    upstreamBase: string
+  ): Promise<{ status: number; code: string; message: string } | null> => {
+    const entry = unverifiedUpstreams.get(upstreamBase);
+    if (!entry) return null;
+    entry.check ??= (async () => {
+      const unresolved: Array<{ label: string; url: string }> = [];
+      const loop = await findSelfTargetUpstream([entry], listenerHosts, listenerPort, opts.selfTargetProbe ?? {}, unresolved);
+      if (loop) {
+        return { status: 508, code: "kvdiff_self_target", message: selfTargetError(loop, listenerHosts[0], listenerPort).message };
+      }
+      if (unresolved.length > 0) {
+        entry.check = null; // retry on the next request
+        return {
+          status: 502,
+          code: "kvdiff_upstream_unverified",
+          message:
+            `kvdiff could not resolve ${describeUpstreamForLog(entry.label, entry.url)} to confirm it does not lead back ` +
+            `to this listener (port ${listenerPort}), so the request was not forwarded. Check DNS, or point ` +
+            `--upstream-${entry.label} at the provider by IP address or on another port.`,
+        };
+      }
+      unverifiedUpstreams.delete(upstreamBase);
+      return null;
+    })();
+    return entry.check;
+  };
   const maxRequestBytes = opts.maxRequestBytes ?? DEFAULT_MAX_REQUEST_BYTES;
   const resolvedUiDir = resolve(opts.uiDir ?? resolveDefaultUiDir());
   const uiDirPrefix = resolvedUiDir.endsWith(sep) ? resolvedUiDir : `${resolvedUiDir}${sep}`;
@@ -1148,6 +1207,12 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
       const startedAt = nextStartedAt();
       const provider = detectProvider(normalized, req.headers, Boolean(opts.upstreamLocal));
       const upstreamBase = resolveUpstreamBase(provider, opts);
+      const refusal = await verifyUpstreamBeforeUse(upstreamBase);
+      if (refusal) {
+        res.writeHead(refusal.status, { "content-type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ error: refusal.code, message: refusal.message }));
+        return;
+      }
       const upstreamUrl = buildUpstreamUrl(
         upstreamBase,
         pathname,
@@ -1560,7 +1625,21 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
     { label: "gemini", url: opts.upstreamGemini },
     { label: "local", url: opts.upstreamLocal },
   ];
-  const boundPort = await listenAndVerifyProxyServer(server, host, opts.port, upstreams);
+  const probe = opts.selfTargetProbe ?? {};
+  const bound = await listenAndVerifyProxyServer(server, host, opts.port, upstreams, probe);
+  const boundPort = bound.port;
+  for (const u of bound.unresolved) {
+    unverifiedUpstreams.set(u.url, { ...u, check: null });
+    try {
+      process.stderr.write(
+        `[kvdiff] warning: could not resolve ${describeUpstreamForLog(u.label, u.url)} at startup; ` +
+          `it is checked for a loop back to kvdiff before its first request.\n`
+      );
+    } catch {
+      // ignore
+    }
+  }
+  listenerHosts = bound.listenerHosts;
   listenerPort = boundPort;
   const formattedHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
   const normHost = normalizeHostLiteral(host);

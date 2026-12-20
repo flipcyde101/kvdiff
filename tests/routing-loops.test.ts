@@ -3,7 +3,8 @@ import http from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
 import { hostname, networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
-import { findSelfTargetUpstream, type SelfTargetProbe } from "../src/proxy/server.js";
+import { createProxyServer, findSelfTargetUpstream, type SelfTargetProbe } from "../src/proxy/server.js";
+import { KvStore } from "../src/store.js";
 import { main } from "../src/cli.js";
 
 const PORT = 4318;
@@ -53,6 +54,83 @@ describe("M1: self-target detection", () => {
     lookup.mockClear();
     expect(await findSelfTargetUpstream(up("https://api.openai.com/v1"), ["0.0.0.0"], PORT, probe)).toBeNull();
     expect(lookup).not.toHaveBeenCalled();
+  });
+});
+
+describe("M1: an upstream whose name did not resolve at startup is verified before first use", () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    while (cleanups.length > 0) await cleanups.pop()!();
+  });
+
+  it("findSelfTargetUpstream reports a failed lookup as unresolved instead of safe", async () => {
+    const unresolved: Array<{ label: string; url: string }> = [];
+    const probe = fakeProbe({ lookup: async () => null });
+    expect(await findSelfTargetUpstream(up(`http://gw.internal:${PORT}`), ["0.0.0.0"], PORT, probe, unresolved)).toBeNull();
+    expect(unresolved).toEqual([{ label: "openai", url: `http://gw.internal:${PORT}` }]);
+  });
+
+  async function start(answers: Array<string[] | null>) {
+    const port = await freePort();
+    let calls = 0;
+    const lookup = vi.fn(async () => answers[Math.min(calls++, answers.length - 1)]);
+    const store = new KvStore(":memory:");
+    cleanups.push(() => store.close());
+    const stderr: string[] = [];
+    vi.spyOn(process.stderr, "write").mockImplementation(((chunk: string | Uint8Array) => {
+      stderr.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write);
+    const proxy = await createProxyServer({
+      store,
+      port,
+      heal: false,
+      defaultSessionId: "s-m1",
+      upstreamOpenAi: `http://gw.internal:${port}/v1?api-key=sk-secret`,
+      selfTargetProbe: { lookup },
+    });
+    cleanups.push(() => proxy.close());
+    const send = async () => {
+      const r = await fetch(`${proxy.url}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: '{"model":"gpt-5","messages":[]}',
+      });
+      return { status: r.status, body: (await r.json()) as { error: string; message: string } };
+    };
+    return { proxy, lookup, send, stderr };
+  }
+
+  it("refuses with a clear error when the name later resolves to this listener", async () => {
+    const { send, lookup, stderr } = await start([null, ["127.0.0.1"]]);
+    expect(stderr.join("")).toMatch(/could not resolve openai upstream http:\/\/gw\.internal:\d+ at startup/);
+    const first = await send();
+    expect(first.status).toBe(508);
+    expect(first.body.error).toBe("kvdiff_self_target");
+    expect(first.body.message).toMatch(/Refusing self-target openai upstream/);
+    expect(first.body.message).not.toContain("sk-secret");
+    expect((await send()).status).toBe(508);
+    expect(lookup).toHaveBeenCalledTimes(2);
+  });
+
+  it("refuses unverified traffic while the name still does not resolve, and retries the check each time", async () => {
+    const { send, lookup } = await start([null]);
+    const res = await send();
+    expect(res.status).toBe(502);
+    expect(res.body.error).toBe("kvdiff_upstream_unverified");
+    expect(res.body.message).toMatch(/could not resolve openai upstream/);
+    await send();
+    expect(lookup).toHaveBeenCalledTimes(3);
+  });
+
+  it("forwards once the name resolves to another machine, without further lookups", async () => {
+    const { send, lookup } = await start([null, ["93.184.216.34"]]);
+    // gw.internal is not a real host, so the forward itself fails: but as an upstream error, not a refusal
+    const res = await send();
+    expect(res.body.error).toBe("kvdiff_upstream_error");
+    await send();
+    expect(lookup).toHaveBeenCalledTimes(2);
   });
 });
 
