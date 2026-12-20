@@ -378,12 +378,16 @@ const INFERRED_TEXT =
   " Uncertain comparison: the baseline is not a proven ancestor of this request (it was matched by a shared opening or " +
   "system prompt), so a separate branch of the conversation would look the same.";
 
-/** Note on a miss whose history is shaped like a compaction but whose evidence is incomplete. */
-function possibleCompactionNote(facts: CompactionFacts): string {
+/**
+ * Note on a turn whose history is shaped like a compaction but whose evidence is incomplete. Written
+ * after the accounting is decided (D07): a miss is counted as an ordinary one, a hit records no loss.
+ */
+function possibleCompactionNote(facts: CompactionFacts, counted: boolean): string {
   const gaps = (facts.evidenceGaps ?? []).map((g) => GAP_TEXT[g]).join("; ");
   return (
     ` Possibly a context compaction (${fmtInt(facts.messagesBefore)} → ${fmtInt(facts.messagesAfter)} messages), ` +
-    `but the evidence is incomplete (${gaps}), so it is counted as an ordinary miss.`
+    `but the evidence is incomplete (${gaps}), so ` +
+    (counted ? "it is counted as an ordinary miss." : "it is not treated as one; the cache still served the prompt, so no loss is recorded.")
   );
 }
 
@@ -598,7 +602,7 @@ export function diagnoseCacheBreak(params: {
   // inferred (H4). The miss is still counted; only a caller-chosen baseline (no relation) is trusted.
   const relation = prevTurn.baselineRelation;
   const inferred = relation === "edited" || relation === "unproven" || relation === "predecessor";
-  const notes = (possibleCompaction ? possibleCompactionNote(possibleCompaction) : "") + (inferred ? INFERRED_TEXT : "");
+  const notes = (possibleCompaction ? possibleCompactionNote(possibleCompaction, true) : "") + (inferred ? INFERRED_TEXT : "");
   const extras = {
     ...(possibleCompaction ? { compaction: possibleCompaction } : {}),
     ...(inferred ? { baselineInferred: true as const } : {}),
@@ -613,11 +617,13 @@ export function diagnoseCacheBreak(params: {
       kind: "NONE",
       summary:
         `Cache hit (${Math.round(cacheHitRate * 100)}%): prefix stayed stable.${reuse}` +
-        (possibleCompaction ? possibleCompactionNote(possibleCompaction) : ""),
+        (possibleCompaction ? possibleCompactionNote(possibleCompaction, false) : "") +
+        (inferred ? INFERRED_TEXT : ""),
       wastedUsd: 0,
       wastedTokens: 0,
       wastedMs: null,
-      ...(possibleCompaction ? { compaction: possibleCompaction } : {}),
+      // The comparison is as inferred on a hit as on a miss (H4).
+      ...extras,
     };
   }
 

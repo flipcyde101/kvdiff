@@ -134,3 +134,20 @@ describe("R04: an independent prefix loss is never folded into the compaction ex
     expect(d.kind).toBe("COMPACTED");
   });
 });
+
+describe("D07/H4: a healthy hit never claims a counted miss and keeps the inference flag", () => {
+  it("a shrinking history without a marker and full reuse: no 'counted as an ordinary miss'", () => {
+    const p = prev("anthropic", model, { model, system, tools, messages: history(12) }, {
+      inputTokens: 100, cacheReadTokens: 9_000, cacheWriteTokens: 900, outputTokens: 50, totalPromptTokens: 10_000,
+    }, "unproven");
+    const d = diagnose("anthropic", model, p, { model, system, tools, messages: [{ role: "user", content: "Write a haiku about caches." }] }, {
+      inputTokens: 50, cacheReadTokens: 9_500, cacheWriteTokens: 0, outputTokens: 50, totalPromptTokens: 9_550,
+    });
+    expect(d.kind).toBe("NONE");
+    expect(d.wastedTokens).toBe(0);
+    expect(d.compaction?.confidence).toBe("possible");
+    expect(d.summary).toMatch(/possibly a context compaction/i);
+    expect(d.summary).not.toMatch(/counted as an ordinary miss/i);
+    expect(d.baselineInferred).toBe(true);
+  });
+});
