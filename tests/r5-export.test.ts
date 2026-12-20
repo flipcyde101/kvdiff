@@ -7,9 +7,10 @@ import type { SessionSummary, TurnSummary } from "../src/types.js";
 
 /*
  * A10 / C03 / C08 (round 5): one publication algorithm. A uniquely named, synced temp file in the
- * destination directory, then a hard link (no-clobber, atomic), a rename (--force), or, only
- * where hard links are unsupported, an exclusive create + write (not atomic, documented). Only a
- * file this process created is ever removed, and ordinary filesystem errors keep their own code.
+ * destination directory, then a hard link (no-clobber, atomic) or a rename (--force). Where hard
+ * links are unsupported the export is refused (round 7; it used to create the destination
+ * exclusively and write into it, which was not atomic). Only a file this process created is ever
+ * removed, and ordinary filesystem errors keep their own code.
  */
 
 const session = { id: "s", label: "s", command: null, healed: false, createdAtMs: Date.UTC(2026, 11, 18), turnCount: 0 } as unknown as SessionSummary;
@@ -36,33 +37,25 @@ function caught(f: () => unknown): { code?: string; message: string; details?: R
 }
 
 describe("C03 (round 5): cleanup never removes another export's published report", () => {
-  it("a concurrent forced replacement during a failed fallback write survives", () => {
+  // Round 7 (A10): without hard links A no longer writes the destination at all, so there is no
+  // file of A's at the path for B to replace; B's report is simply found there and left alone.
+  it("a concurrent forced publication where links are unsupported survives", () => {
     const dir = tempDir();
     const out = join(dir, "r.md");
-    let writes = 0;
     const io: ShareExportIo = {
       ...defaultShareExportIo,
       link: () => {
+        // Another export publishes at the path (by rename) just as A tries to.
+        const other = join(dir, "b.tmp");
+        writeFileSync(other, "export B");
+        renameSync(other, out);
         throw errno("ENOTSUP", "link");
-      },
-      write: (fd, data) => {
-        if (++writes === 2) {
-          // Another export replaces the path while A writes, then A's write fails. (Windows will
-          // not rename over an open file, so A's file is first moved aside, as a replacement
-          // after A's close would leave it; on POSIX the same steps replace it in place.)
-          renameSync(out, join(dir, "a-moved"));
-          const other = join(dir, "b.tmp");
-          writeFileSync(other, "export B");
-          renameSync(other, out);
-          throw errno("EIO", "write");
-        }
-        defaultShareExportIo.write(fd, data);
       },
     };
     const err = caught(() => exportShareReport(report, opts(out, false, io)));
-    expect(err.code).toBe("write_failed");
+    expect(err.code).toBe("output_exists");
     expect(readFileSync(out, "utf8")).toBe("export B");
-    expect(readdirSync(dir).sort()).toEqual(["a-moved", "r.md"]);
+    expect(readdirSync(dir)).toEqual(["r.md"]);
   });
 
   it("the temp file is removed exactly once, and never after a successful rename", () => {
@@ -113,27 +106,9 @@ describe("C08 (round 5): ordinary filesystem failures keep write_failed and thei
     });
   }
 
-  it("an ordinary error from the fallback's exclusive create is write_failed, not publish_unsupported", () => {
-    const dir = tempDir();
-    const out = join(dir, "r.md");
-    let creates = 0;
-    const io: ShareExportIo = {
-      ...defaultShareExportIo,
-      link: () => {
-        throw errno("EPERM", "link");
-      },
-      createExclusive: (p, m) => {
-        if (++creates === 2) throw errno("ENAMETOOLONG", "open");
-        return defaultShareExportIo.createExclusive(p, m);
-      },
-    };
-    const err = caught(() => exportShareReport(report, opts(out, false, io)));
-    expect(err.code).toBe("write_failed");
-    expect(err.details?.errno).toBe("ENAMETOOLONG");
-    expect(readdirSync(dir)).toEqual([]);
-  });
-
-  it("publish_unsupported only when the location supports neither operation", () => {
+  // Round 7 (A10): the refusal comes from the unsupported link itself; the destination is never
+  // created, so there is no second create whose error could be reported instead.
+  it("publish_unsupported when the location has no hard links, without creating the destination", () => {
     const dir = tempDir();
     const out = join(dir, "r.md");
     let creates = 0;
@@ -143,13 +118,15 @@ describe("C08 (round 5): ordinary filesystem failures keep write_failed and thei
         throw errno("ENOTSUP", "link");
       },
       createExclusive: (p, m) => {
-        if (++creates === 2) throw errno("ENOTSUP", "open");
+        if (++creates === 2) throw errno("ENAMETOOLONG", "open");
         return defaultShareExportIo.createExclusive(p, m);
       },
     };
     const err = caught(() => exportShareReport(report, opts(out, false, io)));
     expect(err.code).toBe("publish_unsupported");
+    expect(err.details?.errno).toBe("ENOTSUP");
     expect(err.message).toMatch(/another --out/);
+    expect(creates).toBe(1); // only the temp file
     expect(readdirSync(dir)).toEqual([]);
   });
 

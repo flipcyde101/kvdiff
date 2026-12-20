@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultShareExportIo, exportShareReport, type ShareExportIo } from "../src/report/export.js";
@@ -7,10 +7,10 @@ import type { SessionSummary, TurnSummary } from "../src/types.js";
 
 /*
  * A10 / C03 / 6A08 / 6A09 (round 6): one publication algorithm, and cleanup removes only the
- * uniquely named temp file this call created, never the destination. Where hard links are
- * unavailable, the temp file is removed before the destination is created (one copy on disk at a
- * time), and a failed direct write always says, in its message and its structured details, that
- * a partly written destination may remain.
+ * uniquely named temp file this call created, never the destination. Round 7 (A10 / 7A02): where
+ * hard links are unavailable the export is refused before the destination is created, so the
+ * round 6 concerns hold by construction: there is never a second copy (6A08) and never a partly
+ * written destination to report or to clean up (6A09).
  */
 
 const session = { id: "s", label: "s", command: null, healed: false, createdAtMs: Date.UTC(2026, 11, 18), turnCount: 0 } as unknown as SessionSummary;
@@ -41,69 +41,64 @@ const noLinks: Pick<ShareExportIo, "link"> = {
   },
 };
 
-describe("6A08 (round 6): the no-link fallback never holds two copies", () => {
-  it("removes its temp file before creating the destination", () => {
+describe("6A08 (round 6): without hard links there is never a second copy", () => {
+  it("the destination is never created: the only file ever on disk is the temp file, and it is removed", () => {
     const dir = tempDir();
     const out = join(dir, "r.md");
-    const atDestinationCreate: string[][] = [];
+    const created: string[] = [];
     const io: ShareExportIo = {
       ...defaultShareExportIo,
       ...noLinks,
       createExclusive: (p, m) => {
-        if (p === out) atDestinationCreate.push(readdirSync(dir));
+        created.push(p);
         return defaultShareExportIo.createExclusive(p, m);
       },
     };
-    exportShareReport(report, opts(out, false, io));
-    expect(atDestinationCreate).toEqual([[]]);
-    expect(readdirSync(dir)).toEqual(["r.md"]);
-    expect(readFileSync(out, "utf8")).toContain("kvdiff cache report");
+    expect(caught(() => exportShareReport(report, opts(out, false, io))).code).toBe("publish_unsupported");
+    expect(created).toHaveLength(1);
+    expect(created).not.toContain(out);
+    expect(readdirSync(dir)).toEqual([]);
   });
 });
 
-describe("6A09 / C03 (round 6): a failed direct write is reported, and the destination is never removed", () => {
-  it("a partial destination stays and the error says so in text and details", () => {
+describe("6A09 / C03 (round 6): no direct write, so no partial destination, and the destination is never removed", () => {
+  it("a write is never made into the destination, and no error reports partial output", () => {
     const dir = tempDir();
     const out = join(dir, "r.md");
+    let writesWithDestination = 0;
     const io: ShareExportIo = {
       ...defaultShareExportIo,
       ...noLinks,
       write: (fd, data) => {
-        if (readdirSync(dir).includes("r.md")) {
-          writeSync(fd, data.slice(0, 5));
-          throw errno("EIO", "write");
-        }
+        if (readdirSync(dir).includes("r.md")) writesWithDestination++;
         defaultShareExportIo.write(fd, data);
       },
     };
     const err = caught(() => exportShareReport(report, opts(out, false, io)));
-    expect(err.code).toBe("write_failed");
-    expect(err.details?.errno).toBe("EIO");
-    expect(err.details?.partialOutput).toBe(true);
-    expect(err.message).toMatch(/partly written/);
-    expect(readdirSync(dir)).toEqual(["r.md"]);
+    expect(err.code).toBe("publish_unsupported");
+    expect(err.details?.errno).toBe("ENOTSUP");
+    expect(err.details?.partialOutput).toBeUndefined();
+    expect(err.message).not.toMatch(/partly written|delete/);
+    expect(writesWithDestination).toBe(0);
+    expect(readdirSync(dir)).toEqual([]);
   });
 
-  it("another export's report published at the path during the failure survives", () => {
+  it("another export's report published at the path during the attempt survives", () => {
     const dir = tempDir();
     const out = join(dir, "r.md");
     const io: ShareExportIo = {
       ...defaultShareExportIo,
       ...noLinks,
       write: (fd, data) => {
-        if (readdirSync(dir).includes("r.md")) {
-          // Export B replaces the path (A's file moved aside first: Windows will not rename over
-          // an open file), then A's write fails.
-          renameSync(out, join(dir, "a-moved"));
-          writeFileSync(join(dir, "b.tmp"), "export B");
-          renameSync(join(dir, "b.tmp"), out);
-          throw errno("EIO", "write");
-        }
+        // Export B publishes at the path (by rename) while A is writing its temp file.
+        writeFileSync(join(dir, "b.tmp"), "export B");
+        renameSync(join(dir, "b.tmp"), out);
         defaultShareExportIo.write(fd, data);
       },
     };
-    expect(caught(() => exportShareReport(report, opts(out, false, io))).code).toBe("write_failed");
+    expect(caught(() => exportShareReport(report, opts(out, false, io))).code).toBe("output_exists");
     expect(readFileSync(out, "utf8")).toBe("export B");
+    expect(readdirSync(dir)).toEqual(["r.md"]);
   });
 
   it("a write failure before the destination exists reports no partial output", () => {

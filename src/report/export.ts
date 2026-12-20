@@ -1,6 +1,7 @@
 /**
  * `kvdiff report --format md|html`: render a share report and write it to stdout or a file.
- * Publication is one algorithm (round 6, A10 / C03 / C08 / 6A08 / 6A09):
+ * Publication is one algorithm, and the destination only ever appears in one atomic step
+ * (round 7, A10 / 7A02; earlier C03 / C08 / B06 / B07):
  * 1. Write the whole report to a temporary file with a unique random name (`.kvdiff-<hex>.tmp`,
  *    B06/B07) in the destination directory and fsync it. A name collision is retried; a file of
  *    that name that this call did not create is never touched.
@@ -9,22 +10,21 @@
  *      from Windows antivirus or indexers is retried).
  *    - otherwise: hard-link the temp file to the destination (atomic and no-clobber: the link
  *      fails with EEXIST, `output_exists`, when anything is there).
- *    - only when the location does not support hard links (EPERM, ENOTSUP, EXDEV, ... from the
- *      link: FAT32, exFAT, some network shares): remove the temp file first (so the disk never
- *      needs room for two copies), then create the destination exclusively (never replacing a
- *      file) and write and fsync the report into it. This fallback is NOT atomic: a reader can
- *      see a partly written file, and a failed write or a crash can leave one behind. A failed
- *      write is `write_failed` with `partialOutput: true` and says so; the partial file is left
- *      for the user to remove, because kvdiff cannot prove the path still names its own file (a
- *      concurrent export may have replaced it). `publish_unsupported` only when the exclusive
- *      create is unsupported too.
+ *    - when the location does not support hard links (EPERM, ENOTSUP, EXDEV, ... from the link:
+ *      FAT32, exFAT, some network shares): refuse with `publish_unsupported` (or `output_exists`
+ *      when something is at the path). Nothing is written. The user can pass --force (atomic
+ *      rename, replacing a file at that path) or choose another --out.
  * 3. Cleanup removes only the temp file this call created (by its unique name), at most once and
- *    never after it was consumed by a rename. The destination is never removed.
- * Why no atomic no-clobber publication without hard links: portable Node has no "rename unless
- * the target exists" (renameat2 RENAME_NOREPLACE is Linux-only and not exposed; Windows MoveFileEx
- * without REPLACE_EXISTING is not reachable from fs.rename, which always replaces). Checking for
- * the target and then renaming is a race that can clobber a report written in between, so where
- * links are missing the exclusive create is the only no-clobber choice, at the cost of atomicity.
+ *    never after it was consumed by a rename. The destination is never created directly, written
+ *    in place or removed, so no failure can leave a partly written report or touch a report that
+ *    another export published at the path.
+ * Why refuse without hard links: portable Node has no "rename unless the target exists"
+ * (renameat2 RENAME_NOREPLACE is Linux-only and not exposed; Windows MoveFileEx without
+ * REPLACE_EXISTING is not reachable from fs.rename, which always replaces). Checking for the
+ * target and then renaming is a race that can clobber a report written in between, and creating
+ * the destination exclusively and writing into it (the earlier fallback) is not atomic: a reader
+ * could see half a report, and a failed write or a crash left one behind that kvdiff could not
+ * safely remove.
  * Errors are ShareReportError with a stable code: `output_exists`, `publish_unsupported`, or
  * `write_failed` with the underlying `errno` for every ordinary filesystem failure (a name too
  * long, no space, permission denied, I/O error, ...).
@@ -38,6 +38,7 @@ import {
   fchmodSync,
   fsyncSync,
   linkSync,
+  lstatSync,
   openSync,
   renameSync,
   statSync,
@@ -137,8 +138,16 @@ const errnoOf = (err: unknown): string | undefined => (err as NodeJS.ErrnoExcept
 
 /** Link errors that mean "no hard links at this location" (Windows maps ERROR_INVALID_FUNCTION to EISDIR). */
 const LINK_UNSUPPORTED = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EXDEV", "EMLINK", ...(isWindows ? ["EISDIR"] : [])]);
-/** Create errors that mean "no exclusive create at this location". */
-const CREATE_UNSUPPORTED = new Set(["ENOTSUP", "EOPNOTSUPP", "ENOSYS"]);
+
+/** Whether anything (a file, a directory, a dangling link) is at `path` right now. */
+function pathTaken(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /** B01: the permission bits to give the report: those of the file it replaces, else 0600. */
 function reportMode(target: string, force: boolean): number {
@@ -210,39 +219,6 @@ function renameWithRetry(io: ShareExportIo, from: string, to: string): void {
   }
 }
 
-/** A failed direct write into the destination: it may now hold a partial report (6A09). */
-class PartialOutputError extends Error {
-  constructor(readonly cause: unknown) {
-    super((cause as Error).message);
-  }
-}
-
-/**
- * A10 fallback where hard links are unsupported: create `target` exclusively (never replacing a
- * file), then write and sync the report into it. Not atomic (see the file comment). A failed
- * write leaves the destination as it is (C03: it is never removed) and is reported as partial.
- */
-function writeTargetExclusive(io: ShareExportIo, target: string, content: string, linkCode: string): void {
-  let fd: number;
-  try {
-    fd = io.createExclusive(target, NEW_REPORT_MODE);
-  } catch (err) {
-    const code = errnoOf(err);
-    if (code === undefined || !CREATE_UNSUPPORTED.has(code)) throw err; // EEXIST and ordinary errors
-    throw new ShareReportError(
-      "publish_unsupported",
-      `Could not create ${target}: this location supports neither hard links (${linkCode}) nor an exclusive create (${code}). ` +
-        `Nothing was written. Choose another --out location.`,
-      { path: target, errno: code }
-    );
-  }
-  try {
-    fillAndClose(io, fd, content, NEW_REPORT_MODE);
-  } catch (err) {
-    throw new PartialOutputError(err);
-  }
-}
-
 export function exportShareReport(
   report: { session: SessionSummary; turns: TurnSummary[] },
   opts: ShareExportOptions
@@ -285,22 +261,21 @@ export function exportShareReport(
         const code = errnoOf(err);
         // EEXIST is output_exists; an ordinary error (C08: a name too long, no space, ...) is write_failed.
         if (code === undefined || !LINK_UNSUPPORTED.has(code)) throw err;
-        // 6A08: one copy on disk at a time. Only our own uniquely named temp file is removed.
-        removeQuietly(tmp);
-        tmp = null;
-        writeTargetExclusive(io, target, content, code);
+        // A10 (round 7): no hard links here, so a new report cannot appear in one step that also
+        // refuses to replace a file. Refuse before the destination is created; the check below
+        // only chooses which refusal to report (the temp file is removed by the cleanup).
+        if (pathTaken(target)) throw Object.assign(new Error(`${target} exists`), { code: "EEXIST" });
+        throw new ShareReportError(
+          "publish_unsupported",
+          `Could not publish ${target}: this location does not support hard links (${code}), which kvdiff needs to write ` +
+            `a new report in one step without replacing a file. Nothing was written. Pass --force to publish by ` +
+            `rename instead (it replaces a file already at that path), or choose another --out location.`,
+          { path: target, errno: code }
+        );
       }
     }
   } catch (err) {
     if (err instanceof ShareReportError) throw err;
-    if (err instanceof PartialOutputError) {
-      throw new ShareReportError(
-        "write_failed",
-        `Could not write ${target}: ${err.message}. A partly written ${target} may remain; kvdiff never removes ` +
-          `the destination, so check it and delete it before retrying.`,
-        { path: target, errno: errnoOf(err.cause) ?? null, partialOutput: true }
-      );
-    }
     const code = errnoOf(err);
     if (code === "EEXIST") {
       throw new ShareReportError("output_exists", `${target} already exists. Pass --force to overwrite it, or choose another --out.`, {

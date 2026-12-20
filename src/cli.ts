@@ -300,15 +300,13 @@ Share reports (report --format md|html):
   {"error":{"code":...}}, and success prints {"schemaVersion":2,"format","sessionId","path",
   "bytes","redacted","excerpts","excerptsIncluded","excerptCount"}: "redacted":false and
   "excerpts":"raw" with --include-excerpts. A file is written whole to a temporary file next to
-  the target, then published: renamed over it with --force, hard-linked without (atomic, never
-  replacing a file), so a failed write leaves any earlier report untouched. Where hard links are
-  unavailable (FAT32, exFAT, some network shares) the report is created exclusively and written in
-  place instead: it never replaces a file, but it is not atomic (a reader can see it half
-  written), and if that write fails the partial file is left in place (kvdiff never deletes the
-  destination) and the error says so ("partialOutput":true): delete it before retrying. Portable
-  Node has no atomic rename-unless-exists, so this is the only no-clobber option there.
-  publish_unsupported means even an exclusive create is
-  unsupported: choose another --out location. Other filesystem failures are write_failed with the
+  the target, then published in one step: renamed over it with --force, hard-linked without
+  (atomic, never replacing a file). A failed write therefore leaves any earlier report untouched
+  and never a half-written one, and kvdiff never deletes the destination. Where hard links are
+  unavailable (FAT32, exFAT, some network shares) a new report cannot be published that way, so
+  without --force it is refused with publish_unsupported and nothing is written: pass --force
+  (rename; replaces a file already at that path) or choose another --out location. Other
+  filesystem failures are write_failed with the
   errno. Permissions on POSIX: a new report is created 0600 and --force keeps the replaced file's
   mode. Windows ignores these modes: the report gets the folder's inherited permissions (ACLs),
   also under --force.

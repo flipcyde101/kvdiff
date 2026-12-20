@@ -8,8 +8,9 @@ import type { SessionSummary, TurnSummary } from "../src/types.js";
 /*
  * Round 4: report file publication.
  * B01: a forced replacement keeps the existing file's permission bits; a new file is 0600.
- * A10: without hard links, a new report is created exclusively (never overwriting) and a failed
- *      write removes only what this call created; --force renames over the target.
+ * A10: without hard links a new report is refused (round 7: publish_unsupported, nothing is
+ *      written; before that it was created exclusively and written in place, which was not
+ *      atomic; see tests/a10-atomic-publish.test.ts); --force renames over the target.
  * B06: the temporary name is short, so a destination near the name-length limit still works.
  * B07: only a temporary file this call created is ever removed; a name collision is retried.
  */
@@ -61,7 +62,7 @@ describe("B01: permissions of a replaced report", () => {
   });
 });
 
-describe("A10: publication without hard links falls back safely", () => {
+describe("A10: publication without hard links is refused, never done in place (round 7)", () => {
   const noLinks = (code: string): ShareExportIo => ({
     ...defaultShareExportIo,
     link: () => {
@@ -70,18 +71,21 @@ describe("A10: publication without hard links falls back safely", () => {
   });
 
   for (const code of ["EPERM", "ENOTSUP", "EXDEV"]) {
-    it(`${code} from link: a new report is created exclusively and no temp file is left`, () => {
+    it(`${code} from link: publish_unsupported, no report and no temp file is left`, () => {
       const dir = tempDir();
       const out = join(dir, "r.md");
-      const res = exportShareReport(report, opts(out, false, noLinks(code)));
-      expect(res.path).toBe(out);
-      expect(readFileSync(out, "utf8")).toContain("kvdiff cache report");
-      expect(readdirSync(dir)).toEqual(["r.md"]);
-      if (posix) expect(statSync(out).mode & 0o777).toBe(0o600);
+      let err: unknown;
+      try {
+        exportShareReport(report, opts(out, false, noLinks(code)));
+      } catch (e) {
+        err = e;
+      }
+      expect((err as { code?: string }).code).toBe("publish_unsupported");
+      expect(readdirSync(dir)).toEqual([]);
     });
   }
 
-  it("the fallback never overwrites: an existing target is output_exists and stays as it was", () => {
+  it("never overwrites: an existing target is output_exists and stays as it was", () => {
     const dir = tempDir();
     const out = join(dir, "r.md");
     writeFileSync(out, "previous");
@@ -96,48 +100,32 @@ describe("A10: publication without hard links falls back safely", () => {
     expect(readdirSync(dir)).toEqual(["r.md"]);
   });
 
-  // Round 6 (C03 / 6A09): the destination is never removed; the partial file is reported instead.
-  it("a failed fallback write leaves the partial destination, says so, and a retry after removing it works", () => {
+  // Round 7 (A10): the destination is never written in place, so the report is written exactly
+  // once (the temp file) and a refusal leaves nothing to clean up; --force then publishes there.
+  it("the report is never written into the destination, and the same export with --force works", () => {
     const dir = tempDir();
     const out = join(dir, "r.md");
     let writes = 0;
+    const creates: string[] = [];
     const io: ShareExportIo = {
       ...noLinks("ENOTSUP"),
-      // the temp file write succeeds; the destination write fails
+      createExclusive: (path, mode) => {
+        creates.push(path);
+        return defaultShareExportIo.createExclusive(path, mode);
+      },
       write: (fd, data) => {
-        if (++writes === 2) throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
+        writes++;
         defaultShareExportIo.write(fd, data);
       },
     };
-    expect(() => exportShareReport(report, opts(out, false, io))).toThrow(/EIO.*partly written/);
-    expect(readdirSync(dir)).toEqual(["r.md"]);
-    rmSync(out);
-    exportShareReport(report, opts(out, false, noLinks("ENOTSUP")));
-    expect(readFileSync(out, "utf8")).toContain("kvdiff cache report");
-  });
-
-  // C08 (round 5): an ordinary error from the exclusive create is write_failed with its errno;
-  // publish_unsupported is only for an unsupported create (tests/r5-export.test.ts).
-  it("an ordinary exclusive-create failure in the fallback is write_failed with its errno", () => {
-    const dir = tempDir();
-    const out = join(dir, "r.md");
-    let creates = 0;
-    const io: ShareExportIo = {
-      ...noLinks("EPERM"),
-      createExclusive: (path, mode) => {
-        if (++creates === 2) throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
-        return defaultShareExportIo.createExclusive(path, mode);
-      },
-    };
-    let err: unknown;
-    try {
-      exportShareReport(report, opts(out, false, io));
-    } catch (e) {
-      err = e;
-    }
-    expect((err as { code?: string }).code).toBe("write_failed");
-    expect((err as { details?: { errno?: string } }).details?.errno).toBe("EACCES");
+    expect(() => exportShareReport(report, opts(out, false, io))).toThrow(/does not support hard links \(ENOTSUP\).*Nothing was written/);
+    expect(writes).toBe(1);
+    expect(creates).toHaveLength(1);
+    expect(creates).not.toContain(out);
     expect(readdirSync(dir)).toEqual([]);
+    exportShareReport(report, opts(out, true, noLinks("ENOTSUP")));
+    expect(readFileSync(out, "utf8")).toContain("kvdiff cache report");
+    expect(readdirSync(dir)).toEqual(["r.md"]);
   });
 
   it("--force renames over the target and retries a transient EPERM (Windows)", () => {
