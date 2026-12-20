@@ -198,6 +198,10 @@ Usage:
   kvdiff audit-logs [options]     Audit local Claude Code & Codex JSONL logs offline
   kvdiff --demo [options]         Launch pre-baked 17-turn Claude+MCP & Antigravity/Gemini demo
 
+  One command per run. Anything kvdiff would not use is an error (exit 1), never ignored: a command
+  to wrap that is not after "--", an empty "--", a second session id, a CI gate outside wrap mode.
+  The session id of report may stand before or after its options.
+
 Options:
   --port <n>                      Local port (default: 4318)
   --host <addr>                   Bind host (default: 127.0.0.1)
@@ -339,6 +343,11 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env):
 
   let keepProvided = false;
   let formatProvided = false;
+  let jsonFlag = false;
+  let format: string | undefined;
+  let demo = false;
+  // Every word that is neither an option nor an option's value, in order (N05).
+  const words: string[] = [];
   for (let i = 0; i < kvArgs.length; i++) {
     const arg = kvArgs[i];
     if (arg === "-h" || arg === "--help") {
@@ -348,22 +357,7 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env):
       parsed.mode = "version";
       return parsed;
     } else if (arg === "--demo") {
-      parsed.mode = "demo";
-    } else if (arg === "serve") {
-      parsed.mode = "serve";
-    } else if (arg === "ui") {
-      parsed.mode = "ui";
-    } else if (arg === "sessions") {
-      parsed.mode = "sessions";
-    } else if (arg === "report") {
-      parsed.mode = "report";
-      if (i + 1 < kvArgs.length && !kvArgs[i + 1].startsWith("-")) {
-        parsed.sessionId = kvArgs[++i];
-      }
-    } else if (arg === "prune") {
-      parsed.mode = "prune";
-    } else if (arg === "audit-logs") {
-      parsed.mode = "audit-logs";
+      demo = true;
     } else if (arg === "--heal") {
       parsed.heal = true;
     } else if (arg === "--heal-cache-key") {
@@ -373,7 +367,7 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env):
     } else if (arg === "--no-store-body") {
       parsed.noStoreBody = true;
     } else if (arg === "--json") {
-      parsed.json = true;
+      jsonFlag = true;
     } else if (arg === "--fail-on-break") {
       parsed.failOnBreak = true;
     } else if (arg === "--fail-on-compaction") {
@@ -436,9 +430,11 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env):
       parsed.routePrefix = requireValue("--route-prefix", ++i);
     } else if (arg === "--format") {
       const raw = requireValue("--format", ++i);
-      if (raw === "json") parsed.json = true;
-      else if (raw === "text" || raw === "md" || raw === "html") parsed.reportFormat = raw;
-      else throw new Error(`Invalid --format "${raw}": expected text, md, html or json`);
+      if (raw !== "json" && raw !== "text" && raw !== "md" && raw !== "html") {
+        throw new Error(`Invalid --format "${raw}": expected text, md, html or json`);
+      }
+      // The last --format wins; `json` is the same as --json and leaves the report a text one.
+      format = raw;
       formatProvided = true;
     } else if (arg === "--out") {
       parsed.outPath = requireValue("--out", ++i);
@@ -447,10 +443,18 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env):
     } else if (arg === "--include-excerpts") {
       parsed.includeExcerpts = true;
     } else if (arg.startsWith("-")) {
+      // A command given without "--" usually fails here first, on one of its own options.
+      if (words.length > 0 && !COMMAND_WORDS.has(words[0])) throw unknownCommandError(words[0]);
       throw new Error(`Unknown option: ${arg}. Run "kvdiff --help" for usage.`);
+    } else {
+      words.push(arg);
     }
   }
+  parsed.json = jsonFlag || format === "json";
+  if (format === "text" || format === "md" || format === "html") parsed.reportFormat = format;
+  resolveCommand(parsed, { words, demo, separator: sepIdx >= 0, anyArgs: kvArgs.length > 0 });
 
+  validateGateOptions(parsed);
   validatePruneOptions(parsed, keepProvided);
   validateReportOptions(parsed, formatProvided);
 
@@ -470,6 +474,78 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env):
   }
 
   return parsed;
+}
+
+/** The commands named by a word (`kvdiff serve`); `--demo` and `-- <command>` are the other two. */
+const COMMAND_WORDS: ReadonlySet<string> = new Set(["serve", "ui", "sessions", "report", "prune", "audit-logs"]);
+
+function unknownCommandError(word: string): Error {
+  return new Error(
+    `Unknown command ${JSON.stringify(word)}. To run a command through kvdiff put it after "--" (kvdiff [options] -- <command...>); run "kvdiff --help" for the commands.`
+  );
+}
+
+/**
+ * N05: decide the mode from the words on the command line, and refuse every word kvdiff would not
+ * use. Nothing is ignored: an ignored word has exported the latest session instead of the one
+ * named after the options, printed the help (exit 0) for a CI gate whose command lacked `--`, and
+ * dropped the command of `kvdiff serve -- claude`. Only the first word is ever quoted in a
+ * message: later words of a command given without `--` can be prompt text.
+ */
+function resolveCommand(
+  parsed: ParsedArgs,
+  seen: { words: string[]; demo: boolean; separator: boolean; anyArgs: boolean }
+): void {
+  const { words } = seen;
+  const quoted = (word: string) => JSON.stringify(word);
+  const named = seen.demo ? "--demo" : words.length > 0 && COMMAND_WORDS.has(words[0]) ? words[0] : null;
+  if (seen.separator) {
+    if (parsed.wrappedCommand.length === 0) {
+      throw new Error('Missing command after "--". Usage: kvdiff [options] -- <command...>');
+    }
+    if (named !== null) {
+      throw new Error(`${quoted(named)} cannot be combined with a command after "--": run either "kvdiff ${named}" or "kvdiff [options] -- <command...>".`);
+    }
+    if (words.length > 0) {
+      throw new Error(`Unexpected argument ${quoted(words[0])} before "--". Usage: kvdiff [options] -- <command...>`);
+    }
+    return; // wrap mode, set from the wrapped command
+  }
+  if (seen.demo) {
+    if (words.length > 0) throw new Error(`"--demo" cannot be combined with ${quoted(words[0])}. Usage: kvdiff --demo [options]`);
+    parsed.mode = "demo";
+    return;
+  }
+  if (words.length === 0) {
+    if (seen.anyArgs) {
+      throw new Error('No command given. To run a command through kvdiff put it after "--" (kvdiff [options] -- <command...>); run "kvdiff --help" for the other commands.');
+    }
+    return; // bare `kvdiff`: help
+  }
+  const [command, ...operands] = words;
+  if (!COMMAND_WORDS.has(command)) throw unknownCommandError(command);
+  parsed.mode = command as ParsedArgs["mode"];
+  if (command === "report") {
+    if (operands.length > 1) {
+      throw new Error(`"kvdiff report" takes at most one session id, got ${operands.length}. Run "kvdiff sessions" for the ids.`);
+    }
+    if (operands.length === 1) parsed.sessionId = operands[0];
+  } else if (operands.length > 0) {
+    throw new Error(`Unexpected argument ${quoted(operands[0])} after "${command}". Run "kvdiff --help" for usage.`);
+  }
+}
+
+/** The CI gates judge a wrapped command's session; anywhere else they would be silently ignored. */
+function validateGateOptions(parsed: ParsedArgs): void {
+  if (parsed.mode === "wrap") return;
+  const gates = [
+    parsed.failOnBreak ? "--fail-on-break" : null,
+    parsed.failOnCompaction ? "--fail-on-compaction" : null,
+    parsed.minHitRate !== undefined ? "--min-hit-rate" : null,
+  ].filter((f): f is string => f !== null);
+  if (gates.length > 0) {
+    throw new Error(`${gates.join(", ")} ${gates.length > 1 ? "apply" : "applies"} only to a wrapped command: kvdiff [options] -- <command...>`);
+  }
 }
 
 /** Reject prune option combinations that would otherwise be silently ignored or misread. */
