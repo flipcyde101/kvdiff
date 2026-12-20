@@ -35,23 +35,56 @@ export function fetchSessionTurns(sessionId: string, signal?: AbortSignal): Prom
   return getJson<TurnSummary[]>(`/__kvdiff/api/sessions/${encodeURIComponent(sessionId)}/turns`, signal);
 }
 
+/** Delay before reopening a stream the browser closed for good: 2 s, doubling, at most 30 s. */
+const RECONNECT_BASE_MS = 2_000;
+const RECONNECT_MAX_MS = 30_000;
+
+/**
+ * Live turn events. The browser retries a dropped stream by itself, but gives up for good when the
+ * server answers with an error status (a restarted kvdiff answers the old token with 401), so a
+ * closed stream is reopened here with backoff until the caller stops it.
+ */
 export function subscribeEvents(
   onTurn: (ev: TurnEventPayload) => void,
   onConnectionChange?: (connected: boolean) => void
 ): () => void {
-  const es = new EventSource("/__kvdiff/api/events");
-  es.onopen = () => onConnectionChange?.(true);
-  es.onerror = () => onConnectionChange?.(false);
-  es.onmessage = (ev) => {
-    onConnectionChange?.(true);
-    try {
-      const data = JSON.parse(ev.data) as Partial<TurnEventPayload>;
-      if (data.type === "turn" && typeof data.sessionId === "string") {
-        onTurn(data as TurnEventPayload);
+  let es: EventSource | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let delay = RECONNECT_BASE_MS;
+  let stopped = false;
+
+  const open = () => {
+    timer = null;
+    if (stopped) return;
+    const source = new EventSource("/__kvdiff/api/events");
+    es = source;
+    source.onopen = () => {
+      delay = RECONNECT_BASE_MS;
+      onConnectionChange?.(true);
+    };
+    source.onerror = () => {
+      onConnectionChange?.(false);
+      if (source.readyState !== EventSource.CLOSED || stopped || timer) return;
+      timer = setTimeout(open, delay);
+      delay = Math.min(delay * 2, RECONNECT_MAX_MS);
+    };
+    source.onmessage = (ev) => {
+      onConnectionChange?.(true);
+      try {
+        const data = JSON.parse(ev.data) as Partial<TurnEventPayload>;
+        if (data.type === "turn" && typeof data.sessionId === "string") {
+          onTurn(data as TurnEventPayload);
+        }
+      } catch {
+        // ignore keepalives
       }
-    } catch {
-      // ignore keepalives
-    }
+    };
   };
-  return () => es.close();
+
+  open();
+  return () => {
+    stopped = true;
+    if (timer) clearTimeout(timer);
+    es?.close();
+  };
 }

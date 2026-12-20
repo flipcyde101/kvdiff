@@ -199,6 +199,15 @@ export function App() {
     };
   }, []);
 
+  // While the live stream is down, check the API every few seconds so the notice's "Retrying" is
+  // true: a server that came back refreshes the data, and a restarted kvdiff (new token, HTTP 401)
+  // switches to the "needs the new startup link" state instead of waiting forever.
+  useEffect(() => {
+    if (!streamDisconnected || authNeeded) return;
+    const probe = setInterval(() => void loadAll(true), 5_000);
+    return () => clearInterval(probe);
+  }, [streamDisconnected, authNeeded]);
+
   const selectSession = async (id: string) => {
     activeSessionIdRef.current = id;
     setActiveSessionId(id);
