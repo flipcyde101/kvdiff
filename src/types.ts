@@ -39,6 +39,11 @@ export interface TokenUsage {
   outputTokens: number;
   totalPromptTokens: number;
   /**
+   * Billed prompt size when it exceeds the reported totalPromptTokens (contradictory write buckets),
+   * stored with the usage so every hit rate uses the size the price used. See effectivePromptTokens().
+   */
+  effectivePromptTokens?: number;
+  /**
    * False when the response lacked the counters needed to measure the cache (prompt, cache read,
    * cache write), e.g. an OpenAI stream without include_usage or output-only usage.
    */

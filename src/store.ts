@@ -24,6 +24,7 @@ import {
   type ConversationFingerprint,
 } from "./diff/thread.js";
 import { costStatusFor, estimateCost, isCostAvailable } from "./pricing.js";
+import { effectivePromptTokens } from "./usage.js";
 import { cacheTtlMs, cacheTtlPolicy } from "./diff/diagnose.js";
 
 const GZIP_MIN_BYTES = 256;
@@ -116,7 +117,9 @@ const TURN_COLUMNS = `id, session_id, turn_index, timestamp_ms, provider, endpoi
  */
 const GENERATION_COMPLETE = "COALESCE(t.generation_status, 'complete') = 'complete'";
 /** A hit rate needs a prompt: a zero-token denominator is no rate at all. */
-const PROMPT_MEASURED = "COALESCE(json_extract(t.usage_json, '$.totalPromptTokens'), 0) > 0";
+/** The effective (billed) prompt size the hit rates use; must match effectivePromptTokens(). */
+const EFFECTIVE_PROMPT = "COALESCE(json_extract(t.usage_json, '$.effectivePromptTokens'), json_extract(t.usage_json, '$.totalPromptTokens'), 0)";
+const PROMPT_MEASURED = `${EFFECTIVE_PROMPT} > 0`;
 const HIT_RATE_TURN = `(t.break_kind NOT IN ('FIRST_TURN', 'USAGE_UNAVAILABLE') AND ${GENERATION_COMPLETE} AND ${PROMPT_MEASURED})`;
 /**
  * Break turns: misses with something to fix. A context compaction (COMPACTED) rewrites history on
@@ -162,7 +165,7 @@ const TURN_AGGREGATE_COLUMNS = `
           SUM(CASE WHEN ${HIT_RATE_TURN} THEN 1 ELSE 0 END) AS hit_rate_turn_count,
           AVG(CASE WHEN ${HIT_RATE_TURN} THEN t.cache_hit_rate END) AS avg_cache_hit_rate,
           SUM(CASE WHEN ${HIT_RATE_TURN} THEN COALESCE(json_extract(t.usage_json, '$.cacheReadTokens'), 0) ELSE 0 END) AS weighted_cache_read_tokens,
-          SUM(CASE WHEN ${HIT_RATE_TURN} THEN COALESCE(json_extract(t.usage_json, '$.totalPromptTokens'), 0) ELSE 0 END) AS weighted_total_prompt_tokens,
+          SUM(CASE WHEN ${HIT_RATE_TURN} THEN ${EFFECTIVE_PROMPT} ELSE 0 END) AS weighted_total_prompt_tokens,
           SUM(CASE WHEN ${COST_KNOWN} THEN 1 ELSE 0 END) AS priced_turn_count,
           SUM(CASE WHEN ${COST_STATUS} = 'local' THEN 1 ELSE 0 END) AS local_turn_count,
           SUM(CASE WHEN ${COST_STATUS} = 'unpriced' THEN 1 ELSE 0 END) AS unpriced_rate_turn_count,
@@ -725,7 +728,18 @@ export class KvStore {
       wastedUsd = null;
     }
 
+    // Persist a prompt total rebuilt from the four counters (R08) and the effective size (N05). The row
+    // was read inside this transaction and usage is never pruned, so the rewrite loses nothing.
     const totalSynthesized = usage !== null && !hasCount(r.usage_json, "totalPromptTokens");
+    const effective = usage ? withEffectivePrompt(usage).effectivePromptTokens : undefined;
+    const usagePatch =
+      usage && (totalSynthesized || effective !== undefined)
+        ? JSON.stringify({
+            ...parseObject(r.usage_json),
+            ...(totalSynthesized ? { totalPromptTokens: usage.totalPromptTokens } : {}),
+            ...(effective !== undefined ? { effectivePromptTokens: effective } : {}),
+          })
+        : null;
     const sets: string[] = ["'$.wastedUsd', ?"];
     const params: Array<string | number | null> = [wastedUsd];
     if (explicitZero) sets.push("'$.wastedTokens', 0");
@@ -749,7 +763,7 @@ export class KvStore {
         UPDATE turns SET cost_status = ?, cost_usd = ?, cache_read_cost_usd = ?, cache_write_cost_usd = ?,
           uncached_input_cost_usd = ?, wasted_usd = ?, cost_uncertain = ?, cost_version = ${COST_VERSION},
           break_kind = CASE WHEN ? = 1 THEN 'HISTORY_MUTATED' ELSE break_kind END,
-          usage_json = CASE WHEN ? IS NULL THEN usage_json ELSE json_set(usage_json, '$.totalPromptTokens', ?) END,
+          usage_json = COALESCE(?, usage_json),
           diagnosis_json = json_set(diagnosis_json, ${sets.join(", ")})
         WHERE id = ? AND cost_version IS NULL
       `)
@@ -762,8 +776,7 @@ export class KvStore {
         known ? (wastedUsd ?? 0) : 0,
         known && est && est.uncertainReasons.length > 0 ? JSON.stringify(est.uncertainReasons) : null,
         downgrade ? 1 : 0,
-        totalSynthesized ? usage!.totalPromptTokens : null,
-        totalSynthesized ? usage!.totalPromptTokens : null,
+        usagePatch,
         ...params,
         r.id
       );
@@ -839,6 +852,7 @@ export class KvStore {
     const costUncertainReasons: CostUncertaintyReason[] | undefined =
       costKnown && costBreakdown.uncertainReasons.length > 0 ? [...costBreakdown.uncertainReasons] : undefined;
     const persistBody = options?.storeBody !== false;
+    const storedUsage = withEffectivePrompt(turn.usage);
     const cacheTtl = turn.cacheTtl !== undefined ? turn.cacheTtl : cacheTtlPolicy(turn.provider, parseObject(turn.rawRequestBody));
     const normalized = normalizeDiagnosis(turn.diagnosis, costStatus);
     // Privacy mode: excerpts are cut from request text, so they are never written or returned.
@@ -872,7 +886,7 @@ export class KvStore {
       turn.latencyMs,
       turn.healed ? 1 : 0,
       JSON.stringify(turn.healChanges),
-      JSON.stringify(turn.usage),
+      JSON.stringify(storedUsage),
       // The REAL NOT NULL columns hold 0 for an unavailable cost; cost_status says it is not a real $0.
       costUsd ?? 0,
       diagnosis.cacheHitRate ?? 0,
@@ -908,7 +922,7 @@ export class KvStore {
       kind: diagnosis.kind,
       cacheHitRate: diagnosis.cacheHitRate ?? 0,
       cacheReadTokens: turn.usage.cacheReadTokens ?? 0,
-      totalPromptTokens: turn.usage.totalPromptTokens ?? 0,
+      totalPromptTokens: effectivePromptTokens(turn.usage),
       costStatus,
       complete: generationStatus === "complete",
       costUsd: costUsd ?? 0,
@@ -923,6 +937,7 @@ export class KvStore {
     return {
       id,
       ...turn,
+      usage: storedUsage,
       costUsd,
       costStatus,
       ...(costUncertainReasons ? { costUncertainReasons } : {}),
@@ -1760,6 +1775,12 @@ function costUncertaintyOf(row: RawTurnSummaryRow, status: CostStatus): { costUn
   } catch {
     return {};
   }
+}
+
+/** The usage with effectivePromptTokens set when the billed size exceeds the reported one. */
+function withEffectivePrompt(u: TokenUsage): TokenUsage {
+  const effective = effectivePromptTokens({ ...u, effectivePromptTokens: undefined });
+  return effective > (u.totalPromptTokens || 0) ? { ...u, effectivePromptTokens: effective } : u;
 }
 
 /** The stored usage JSON has a non-negative numeric `key`. */

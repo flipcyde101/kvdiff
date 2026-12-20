@@ -3,6 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { KvStore } from "../src/store.js";
+import { formatExitSummary } from "../src/launcher/hud.js";
+import { effectivePromptTokens } from "../src/usage.js";
 import type { TurnRecord } from "../src/types.js";
 
 const cleanups: Array<() => void> = [];
@@ -59,3 +61,38 @@ describe("M11 / N05: a cost resting on contradictory counters is persisted as un
     reopened.close();
   });
 });
+
+describe("N05: hit rates use the same effective prompt size as the price", () => {
+  it("a measured non-warm-up with 10,000 reads, 71,000 reported and 111,000 reconciled tokens", () => {
+    const dir = mkdtempSync(join(tmpdir(), "kvdiff-n05-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const dbPath = join(dir, "kv.db");
+    const store = new KvStore(dbPath);
+    store.recordTurn(haikuTurn(1, { w5: 60_000, w1: 0 }));
+    const second = haikuTurn(2, { w5: 20_000, w1: 80_000 });
+    second.usage = { ...second.usage, cacheReadTokens: 10_000, totalPromptTokens: 71_000 };
+    second.diagnosis = { ...second.diagnosis, kind: "NONE", cacheHitRate: 10_000 / 111_000 };
+    store.recordTurn(second);
+    const expected = 10_000 / 111_000;
+    expect(store.getLiveSessionSummary("u")!.weightedCacheHitRate).toBeCloseTo(expected, 12);
+    expect(store.getSessionSummary("u")!.weightedCacheHitRate).toBeCloseTo(expected, 12);
+    const turns = store.getSessionTurnSummaries("u");
+    // The reported size is kept; the effective size is stored next to it.
+    expect(turns[1].usage.totalPromptTokens).toBe(71_000);
+    expect(turns[1].usage.effectivePromptTokens).toBe(111_000);
+    expect(formatExitSummary(turns, "ui")).toContain("Weighted Cache Hit: 9%");
+    store.close();
+    const reopened = new KvStore(dbPath);
+    expect(reopened.getSessionSummary("u")!.weightedCacheHitRate).toBeCloseTo(expected, 12);
+    reopened.close();
+  });
+
+  it("a diagnosis bounds the expected cache by the effective prompt sizes", () => {
+    const prev = haikuTurn(1, { w5: 20_000, w1: 80_000 });
+    prev.usage = { ...prev.usage, cacheReadTokens: 10_000, totalPromptTokens: 71_000 };
+    expect(effectivePromptTokens(prev.usage)).toBe(111_000);
+    // No contradiction: the reported prompt stands.
+    expect(effectivePromptTokens({ ...prev.usage, cacheWrite5mTokens: 60_000, cacheWrite1hTokens: 0 })).toBe(71_000);
+  });
+});
+

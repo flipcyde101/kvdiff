@@ -22,6 +22,25 @@ export function usageCounters(u: TokenUsage): UsageCounters {
   return { prompt: all, cacheRead: all, cacheWrite: all, output: all };
 }
 
+/**
+ * The prompt size the turn is billed for and its hit rate is measured against: the reported prompt
+ * (or input + reads + writes when none was reported), raised to input + reads + cache writes when
+ * the reported write buckets add up to more than the reported total. The estimator bills this size
+ * (see estimateCost), so every rate uses it too (N05). The reported total stays in totalPromptTokens.
+ */
+export function effectivePromptTokens(u: TokenUsage): number {
+  if (typeof u.effectivePromptTokens === "number" && u.effectivePromptTokens > 0) return u.effectivePromptTokens;
+  const input = Math.max(0, u.inputTokens || 0);
+  const read = Math.max(0, u.cacheReadTokens || 0);
+  const total = Math.max(0, u.cacheWriteTokens || 0);
+  const reported = u.totalPromptTokens > 0 ? u.totalPromptTokens : input + read + total;
+  const split =
+    u.cacheWrite5mTokens !== undefined || u.cacheWrite1hTokens !== undefined
+      ? Math.max(0, u.cacheWrite5mTokens ?? 0) + Math.max(0, u.cacheWrite1hTokens ?? 0)
+      : 0;
+  return Math.max(reported, input + read + Math.max(total, split));
+}
+
 /** Enough counters to measure the cache: the prompt size and how much of it was read or written. */
 export function cacheMeasured(u: TokenUsage): boolean {
   if (u.usageAvailable === false) return false;

@@ -1,4 +1,5 @@
 import type { CacheDiagnosis, TurnSummary } from "../types.js";
+import { effectivePromptTokens } from "../usage.js";
 
 function fmtInt(n: number): string {
   return Math.round(n).toLocaleString("en-US");
@@ -86,9 +87,10 @@ export function formatExitSummary(turns: TurnSummary[], uiUrl: string): string {
   // zero-token prompts are not part of the hit rate; a zero denominator is n/a, never 0%.
   const measured = turns.filter(isComplete);
   const hitRateTurns = measured.filter(
-    (t) => t.diagnosis.kind !== "FIRST_TURN" && t.diagnosis.kind !== "USAGE_UNAVAILABLE" && t.usage.totalPromptTokens > 0
+    (t) => t.diagnosis.kind !== "FIRST_TURN" && t.diagnosis.kind !== "USAGE_UNAVAILABLE" && effectivePromptTokens(t.usage) > 0
   );
-  const hitPrompt = hitRateTurns.reduce((acc, t) => acc + t.usage.totalPromptTokens, 0);
+  // The billed (effective) prompt size, as the store's weighted rate and the price use.
+  const hitPrompt = hitRateTurns.reduce((acc, t) => acc + effectivePromptTokens(t.usage), 0);
   const hitRead = hitRateTurns.reduce((acc, t) => acc + t.usage.cacheReadTokens, 0);
   const hitText = hitPrompt > 0 ? `${Math.round((hitRead / hitPrompt) * 100)}%` : "n/a";
   const pricedTurns = turns.filter((t) => t.costUsd !== null);

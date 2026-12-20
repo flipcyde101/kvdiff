@@ -14,7 +14,7 @@ import { byteOffsetToJsonPath } from "./jsonpath.js";
 import { findSectionBreak, type BreakSection } from "./sections.js";
 import { detectCompaction, type CompactionShape } from "./compaction.js";
 import { costStatusFor, estimateCost, isCostAvailable } from "../pricing.js";
-import { cacheMeasured, COUNTER_LABEL, missingCounters } from "../usage.js";
+import { cacheMeasured, COUNTER_LABEL, effectivePromptTokens, missingCounters } from "../usage.js";
 
 const MINUTE_MS = 60_000;
 const OPENAI_MIN_CACHE_TOKENS = 1_024;
@@ -409,7 +409,8 @@ export function diagnoseCacheBreak(params: {
 
   const currObj = params.currObj !== undefined ? params.currObj : safeJsonParse(currBody.toString("utf8"));
   const ttl = cacheTtlMs(provider, currObj);
-  const expectedCacheable = prevTurn ? prevTurn.usage.totalPromptTokens : 0;
+  // Effective (billed) prompt sizes, as the estimator and the hit rates use (N05).
+  const expectedCacheable = prevTurn ? effectivePromptTokens(prevTurn.usage) : 0;
   // Prices in force when the request started (a scheduled price change mid-request does not apply).
   const atMs = params.currRequestStartMs ?? currTimestampMs;
   const costEst = estimateCost(currModel, currUsage, expectedCacheable, {
@@ -501,10 +502,7 @@ export function diagnoseCacheBreak(params: {
 
   const isLocal = provider === "local-openai";
 
-  const totalPrompt =
-    currUsage.totalPromptTokens > 0
-      ? currUsage.totalPromptTokens
-      : currUsage.inputTokens + currUsage.cacheReadTokens + currUsage.cacheWriteTokens;
+  const totalPrompt = effectivePromptTokens(currUsage);
   const lostTokens =
     expectedCacheable > 0 ? Math.max(0, Math.min(expectedCacheable, totalPrompt) - currUsage.cacheReadTokens) : 0;
   const allowedLoss = Math.max(LOSS_FLOOR_TOKENS[provider], Math.round(expectedCacheable * LOSS_FRACTION));

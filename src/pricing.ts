@@ -1,5 +1,5 @@
 import type { CostStatus, CostUncertaintyReason, ModelRates, ProviderKind, TokenUsage } from "./types.js";
-import { costMeasured } from "./usage.js";
+import { costMeasured, effectivePromptTokens } from "./usage.js";
 
 /**
  * Date the rate table below was last checked against each provider's official pricing page.
@@ -462,7 +462,12 @@ export function estimateCost(
     Boolean(options?.ttl1h && familyRates.cacheWrite1hPer1M !== undefined)
   );
   uncertainReasons.push(...splitReasons);
-  const totalPrompt = Math.max(reportedPrompt, usage.inputTokens + usage.cacheReadTokens + write5mTokens + write1hTokens);
+  // Same size as effectivePromptTokens(), which the hit rates use (input + reads + the reconciled writes).
+  const totalPrompt = Math.max(
+    reportedPrompt,
+    usage.inputTokens + usage.cacheReadTokens + write5mTokens + write1hTokens,
+    effectivePromptTokens({ ...usage, effectivePromptTokens: undefined })
+  );
 
   const pricing = lookupModelPricingInfo(model, options?.provider, { promptTokens: totalPrompt, atMs });
   if (totalPrompt !== reportedPrompt && pricing.known) {
