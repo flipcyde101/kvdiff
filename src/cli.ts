@@ -221,7 +221,8 @@ Options:
                                   and receipt are then marked redacted: false, excerpts: "raw").
                                   Refused for turns recorded with --no-store-body
   --older-than <dur>              For prune: age limit, e.g. 14d, 24h (sessions: by latest turn; default 14d)
-  --bodies-only                   For prune: keep sessions/metadata/metrics, clear stored raw request bodies only
+  --bodies-only                   For prune: keep sessions/metadata/metrics; clear stored raw request
+                                  bodies and the diagnosis excerpts that were cut from them
   --keep <n>                      For prune: keep newest N stored bodies/session (default: 2); requires --bodies-only
   --dry-run                       For prune: preview exactly what would be deleted or cleared; change nothing
   --claude-dir <dir>              For audit-logs: override Claude Code projects directory
