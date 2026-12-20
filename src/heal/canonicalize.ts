@@ -9,6 +9,7 @@ import {
   readObject,
   readString,
   skipWs,
+  stringUnitOffsets,
   type ByteEdit,
   type JsonArraySpans,
   type JsonObjectSpans,
@@ -172,31 +173,6 @@ function reorderPlain(buf: Buffer, arr: JsonArraySpans): Buffer | null {
   return permuteArray(buf, arr, order);
 }
 
-type PathStep = string | number;
-
-function spanAt(buf: Buffer, root: JsonObjectSpans, path: PathStep[]): JsonSpan | undefined {
-  let current: JsonSpan = root;
-  for (const step of path) {
-    if (typeof step === "number") {
-      if (!isArrayAt(buf, current)) return undefined;
-      const el: JsonSpan | undefined = readArray(buf, current.start).elements[step];
-      if (!el) return undefined;
-      current = el;
-    } else {
-      if (!isObjectAt(buf, current)) return undefined;
-      const member = findMember(readObject(buf, current.start), step);
-      if (!member) return undefined;
-      current = member.value;
-    }
-  }
-  return current;
-}
-
-function arrayLength(buf: Buffer, span: JsonSpan | undefined): number {
-  if (!span || !isArrayAt(buf, span)) return 0;
-  return readArray(buf, span.start).elements.length;
-}
-
 /**
  * `prompt_cache_key` is accepted only by OpenAI Chat Completions and the Responses API.
  * Other OpenAI routes (embeddings, legacy completions, files, ...) must never receive it.
@@ -278,9 +254,11 @@ export interface HealOptions {
    */
   cacheKey?: string;
   /**
-   * Pin explicitly labeled clock fields in system prompts (`Current time: ...`,
-   * `Today's date is ...`, `Current date and time: ...`) to the baseline turn, but only
-   * when every other character of the text is identical. See `CLOCK_FIELD_RE`.
+   * Pin standalone harness clock fields in system prompts to the baseline turn: a dedicated
+   * field (`Current time: ...`, `Current date and time: ...`) at a line or sentence start, or a
+   * whole line stating the clock (`Today's date is ...`). Never prose such as "only when the
+   * date is ...". Only the value's bytes are replaced, and only when every other character of
+   * the text is identical. See `CLOCK_FIELD_RE` and `CLOCK_LINE_RE`.
    */
   healTimestamps?: boolean;
   /** Baseline raw JSON body from the previous turn in this conversation thread. */
@@ -290,91 +268,114 @@ export interface HealOptions {
 /** A date, date-time or clock time value, e.g. `2026-12-17`, `2026-12-17T10:00:00Z`, `10:00:00 UTC`. */
 const CLOCK_VALUE = String.raw`(?:\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?(?: ?(?:UTC|GMT))?)?|\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?: ?(?:UTC|GMT|Z))?)(?![\d:]|\.\d)`;
 
-/** Labels that announce the CURRENT clock, as agent harnesses write it into system prompts. */
-const CLOCK_LABEL = String.raw`(?:current\s+(?:utc\s+|local\s+|system\s+)?(?:date\s*(?:and|&|/)\s*time|date\s*time|datetime|timestamp|date|time|utc)|today(?:'s|’s)?\s+date|today\s+is|the\s+(?:current\s+)?(?:date|time)\s+is)`;
+/** Field labels harnesses write for the CURRENT clock, followed by `:` or `=` (`Current time: ...`). */
+const FIELD_LABEL = String.raw`(?:current\s+(?:utc\s+|local\s+|system\s+)?(?:date\s*(?:and|&|/)\s*time|date\s*time|datetime|timestamp|date|time|utc)|today(?:'s|’s)?\s+date)`;
+
+/** Sentence-style clock statements, accepted only as a whole line of their own (`Today is ...`). */
+const LINE_LABEL = String.raw`(?:today(?:'s|’s)?\s+date\s+is|today\s+is|(?:the\s+)?current\s+(?:date|time|date\s+and\s+time)\s+is)`;
+
+/** Start of a line, optionally a list bullet (`- `, `* `, `• `). */
+const LINE_START = String.raw`^[ \t]*(?:[-*•][ \t]+)?`;
 
 /**
- * Only values directly after a recognized clock label are volatile. A timestamp anywhere
- * else (a deadline, a log line, a literal `<TS>`) is ordinary prompt text and must match exactly.
+ * A dedicated clock field: `<label>: <value>` (or `=`) that starts a line or follows a sentence
+ * or field boundary (`. `, `! `, `? `, `; `, `| `), and whose value ends the line, the text, or
+ * its sentence. `Escalate when Current time: ...` is prose, not a field.
  */
-const CLOCK_FIELD_RE = new RegExp(String.raw`\b(${CLOCK_LABEL})(\s*(?:is\s+)?[:=]?\s*)(${CLOCK_VALUE})`, "gi");
+const CLOCK_FIELD_RE = new RegExp(
+  String.raw`(?:${LINE_START}|(?<=[.!?;|][ \t]+))(${FIELD_LABEL}[ \t]*[:=][ \t]*)(${CLOCK_VALUE})(?=[.,;]?(?:[ \t]|\r?\n|$))`,
+  "gim"
+);
 
-/** Splits text into literal pieces and clock-field values; literals include the labels. */
-function splitClockFields(text: string): { literals: string[]; values: string[] } {
-  const literals: string[] = [];
-  const values: string[] = [];
-  let last = 0;
-  for (const m of text.matchAll(CLOCK_FIELD_RE)) {
-    const valueStart = (m.index ?? 0) + m[1].length + m[2].length;
-    literals.push(text.slice(last, valueStart));
-    values.push(m[3]);
-    last = valueStart + m[3].length;
+/** A whole line that only states the clock: `Today is 2026-12-17.`, `Today's date is ...`. */
+const CLOCK_LINE_RE = new RegExp(String.raw`${LINE_START}(${LINE_LABEL}[ \t]+)(${CLOCK_VALUE})(?=[ \t]*\.?[ \t]*(?:\r?\n|$))`, "gim");
+
+/** Decoded [start, end) of each recognized clock value in `text`, in order and non-overlapping. */
+function clockValueSpans(text: string): Array<[number, number]> {
+  const spans: Array<[number, number]> = [];
+  for (const re of [CLOCK_FIELD_RE, CLOCK_LINE_RE]) {
+    for (const m of text.matchAll(re)) {
+      const valueStart = (m.index ?? 0) + m[0].length - m[2].length;
+      spans.push([valueStart, valueStart + m[2].length]);
+    }
   }
-  literals.push(text.slice(last));
-  return { literals, values };
+  spans.sort((a, b) => a[0] - b[0]);
+  return spans.filter((s, i) => i === 0 || s[0] >= spans[i - 1][1]);
 }
 
 /**
- * True when `currText` differs from `prevText` ONLY inside recognized clock-field values,
- * so substituting the baseline values reproduces `prevText` exactly.
+ * When `currText` differs from `prevText` ONLY inside recognized clock values (and both have the
+ * same number of them), the [currSpan, baselineValue] pairs that reproduce `prevText`; else null.
  */
-function pinVolatileTimestampString(prevText: unknown, currText: unknown): boolean {
-  if (typeof prevText !== "string" || typeof currText !== "string" || prevText === currText) {
-    return false;
+function clockPins(prevText: string | undefined, currText: string | undefined): Array<{ span: [number, number]; value: string }> | null {
+  if (prevText === undefined || currText === undefined || prevText === currText) return null;
+  const prev = clockValueSpans(prevText);
+  const curr = clockValueSpans(currText);
+  if (prev.length === 0 || prev.length !== curr.length) return null;
+  let pLast = 0;
+  let cLast = 0;
+  const pins: Array<{ span: [number, number]; value: string }> = [];
+  for (let i = 0; i < prev.length; i++) {
+    if (prevText.slice(pLast, prev[i][0]) !== currText.slice(cLast, curr[i][0])) return null;
+    const value = prevText.slice(prev[i][0], prev[i][1]);
+    if (value !== currText.slice(curr[i][0], curr[i][1])) pins.push({ span: curr[i], value });
+    pLast = prev[i][1];
+    cLast = curr[i][1];
   }
-  const prev = splitClockFields(prevText);
-  const curr = splitClockFields(currText);
-  if (prev.values.length === 0 || prev.values.length !== curr.values.length) return false;
-  return prev.literals.every((lit, i) => lit === curr.literals[i]);
+  if (prevText.slice(pLast) !== currText.slice(cLast)) return null;
+  return pins;
 }
 
-/** Pairs of [baseline path, current path] for the system-prompt text fields each provider uses. */
-function systemTextPaths(
-  provider: ProviderKind,
-  base: Buffer,
-  baseRoot: JsonObjectSpans,
-  curr: Buffer,
-  currRoot: JsonObjectSpans
-): Array<[PathStep[], PathStep[]]> {
-  const pairs: Array<[PathStep[], PathStep[]]> = [];
+type TextSpans = Map<string, JsonSpan>;
+
+/**
+ * System-prompt string spans keyed by their position (`system`, `system.3`, `parts.0`,
+ * `instructions`, `messages.2`), found in ONE walk: each relevant array and element is read once.
+ */
+function systemTextSpans(provider: ProviderKind, buf: Buffer, root: JsonObjectSpans): TextSpans {
+  const out: TextSpans = new Map();
+  const member = (obj: JsonObjectSpans, key: string) => findMember(obj, key)?.value;
+  const elementsOf = (span: JsonSpan | undefined) => (span && isArrayAt(buf, span) ? readArray(buf, span.start).elements : []);
+  const textOf = (el: JsonSpan, key: string) => (isObjectAt(buf, el) ? member(readObject(buf, el.start), key) : undefined);
   if (provider === "anthropic") {
-    pairs.push([["system"], ["system"]]);
-    const n = Math.min(
-      arrayLength(base, spanAt(base, baseRoot, ["system"])),
-      arrayLength(curr, spanAt(curr, currRoot, ["system"]))
-    );
-    for (let i = 0; i < n; i++) pairs.push([["system", i, "text"], ["system", i, "text"]]);
-    return pairs;
+    const system = member(root, "system");
+    if (system && !isArrayAt(buf, system)) out.set("system", system);
+    elementsOf(system).forEach((el, i) => {
+      const text = textOf(el, "text");
+      if (text) out.set(`system.${i}`, text);
+    });
+    return out;
   }
   if (provider === "gemini") {
-    const baseKey = findMember(baseRoot, "systemInstruction") ? "systemInstruction" : "system_instruction";
-    const currKey = findMember(currRoot, "systemInstruction") ? "systemInstruction" : "system_instruction";
-    const n = Math.min(
-      arrayLength(base, spanAt(base, baseRoot, [baseKey, "parts"])),
-      arrayLength(curr, spanAt(curr, currRoot, [currKey, "parts"]))
-    );
-    for (let i = 0; i < n; i++) pairs.push([[baseKey, "parts", i, "text"], [currKey, "parts", i, "text"]]);
-    return pairs;
+    const si = member(root, "systemInstruction") ?? member(root, "system_instruction");
+    const parts = si && isObjectAt(buf, si) ? member(readObject(buf, si.start), "parts") : undefined;
+    elementsOf(parts).forEach((el, i) => {
+      const text = textOf(el, "text");
+      if (text) out.set(`parts.${i}`, text);
+    });
+    return out;
   }
   // OpenAI / local-openai: instructions + leading system/developer messages
-  pairs.push([["instructions"], ["instructions"]]);
-  const n = Math.min(
-    arrayLength(base, spanAt(base, baseRoot, ["messages"])),
-    arrayLength(curr, spanAt(curr, currRoot, ["messages"]))
-  );
-  for (let i = 0; i < n; i++) {
-    const roleOf = (buf: Buffer, root: JsonObjectSpans): string | undefined => {
-      const span = spanAt(buf, root, ["messages", i, "role"]);
-      return span ? readString(buf, span) : undefined;
-    };
-    const pRole = roleOf(base, baseRoot);
-    const cRole = roleOf(curr, currRoot);
-    if ((pRole !== "system" && pRole !== "developer") || (cRole !== "system" && cRole !== "developer")) break;
-    pairs.push([["messages", i, "content"], ["messages", i, "content"]]);
+  const instructions = member(root, "instructions");
+  if (instructions) out.set("instructions", instructions);
+  const messages = elementsOf(member(root, "messages"));
+  for (let i = 0; i < messages.length; i++) {
+    if (!isObjectAt(buf, messages[i])) break;
+    const msg = readObject(buf, messages[i].start);
+    const roleSpan = member(msg, "role");
+    const role = roleSpan ? readString(buf, roleSpan) : undefined;
+    if (role !== "system" && role !== "developer") break;
+    const content = member(msg, "content");
+    if (content) out.set(`messages.${i}`, content);
   }
-  return pairs;
+  return out;
 }
 
+/**
+ * Byte edits that pin each changed clock value in `curr` to the baseline's value. Only the value's
+ * own bytes are replaced; every other byte of the string, escapes included, stays as sent. A
+ * value whose bytes are escaped in the current request is left alone.
+ */
 function timestampEdits(provider: ProviderKind, curr: Buffer, currRoot: JsonObjectSpans, baselineBody: string): ByteEdit[] {
   try {
     JSON.parse(baselineBody);
@@ -387,15 +388,27 @@ function timestampEdits(provider: ProviderKind, curr: Buffer, currRoot: JsonObje
   const baseRoot = readObject(base, baseStart);
   if (hasDuplicateKeys(baseRoot)) return [];
 
+  const baseSpans = systemTextSpans(provider, base, baseRoot);
   const edits: ByteEdit[] = [];
-  for (const [basePath, currPath] of systemTextPaths(provider, base, baseRoot, curr, currRoot)) {
-    const bSpan = spanAt(base, baseRoot, basePath);
-    const cSpan = spanAt(curr, currRoot, currPath);
-    if (!bSpan || !cSpan) continue;
-    if (pinVolatileTimestampString(readString(base, bSpan), readString(curr, cSpan))) {
-      // Reuse the baseline's exact serialized string so the prefix is byte-identical
-      edits.push({ start: cSpan.start, end: cSpan.end, bytes: Buffer.from(base.subarray(bSpan.start, bSpan.end)) });
+  for (const [key, cSpan] of systemTextSpans(provider, curr, currRoot)) {
+    const bSpan = baseSpans.get(key);
+    if (!bSpan) continue;
+    const currText = readString(curr, cSpan);
+    const pins = clockPins(readString(base, bSpan), currText);
+    if (!pins || pins.length === 0 || currText === undefined) continue;
+    const offsets = stringUnitOffsets(curr, cSpan);
+    const fieldEdits: ByteEdit[] = [];
+    for (const { span, value } of pins) {
+      const start = offsets[span[0]];
+      const end = offsets[span[1]];
+      // Clock values are plain ASCII; escaped spellings are not rewritten.
+      if (curr.toString("latin1", start, end) !== currText.slice(span[0], span[1])) {
+        fieldEdits.length = 0;
+        break;
+      }
+      fieldEdits.push({ start, end, bytes: Buffer.from(value, "utf8") });
     }
+    edits.push(...fieldEdits);
   }
   return edits;
 }

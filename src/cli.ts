@@ -182,7 +182,7 @@ Options:
   --host <addr>                   Bind host (default: 127.0.0.1)
   --heal                          Opt-in: reorder tool definitions by name (lossless)
   --heal-cache-key                Opt-in: inject stable prompt_cache_key (OpenAI chat/responses)
-  --heal-timestamps               Opt-in: pin labeled clock fields (Current time: ...) in system prompts
+  --heal-timestamps               Opt-in: pin standalone clock fields (Current time: ...) in system prompts
   --no-store-body                 Privacy mode: no request text in SQLite, the API or reports
                                   (bodies and diff excerpts stay in memory; offsets/paths kept)
   --fail-on-break                 Wrap mode CI gate: exit 2 if any cache break occurs (a context
