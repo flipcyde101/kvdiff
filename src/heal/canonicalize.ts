@@ -233,11 +233,31 @@ export const HEAL_SKIPPED_PREFIX = "heal skipped: ";
  * it. Reasons name only fixed schema keys and array indexes, never request text.
  */
 
-const ANTHROPIC_ROLES = new Set(["user", "assistant"]);
-const CHAT_ROLES = new Set(["system", "developer", "user", "assistant", "tool", "function"]);
-const RESPONSES_ROLES = new Set(["user", "assistant", "system", "developer"]);
+/*
+ * Round 5: the allowlist is a STRUCTURAL validator, one table per operation. Every item of every
+ * container healing reads or reorders must be a known variant (its discriminator: a part `type`,
+ * an input item `type`, a message `role`, a Gemini part's payload key) AND carry that variant's
+ * required fields with their JSON types; optional fields, when present, must have their types too.
+ * Unknown extra members are allowed (they are forwarded untouched and healing never reads them),
+ * but an unknown discriminator, a missing required field or a field of the wrong type is not.
+ */
+
+type Pred = (buf: Buffer, span: JsonSpan) => boolean;
+/** A field rule: required predicate, or `{ opt }` for a field that may be absent. */
+type FieldRule = Pred | { opt: Pred };
+type Fields = Record<string, FieldRule>;
 
 const isNullAt = (buf: Buffer, span: JsonSpan): boolean => buf[span.start] === 0x6e; // n(ull)
+const isBoolAt = (buf: Buffer, span: JsonSpan): boolean => buf[span.start] === 0x74 || buf[span.start] === 0x66; // t(rue) / f(alse)
+const STR: Pred = isStringAt;
+const OBJ: Pred = isObjectAt;
+const ARR: Pred = isArrayAt;
+const BOOL: Pred = isBoolAt;
+const anyOf = (...preds: Pred[]): Pred => (buf, span) => preds.some((p) => p(buf, span));
+const opt = (p: Pred): FieldRule => ({ opt: p });
+/** A string member equal to one of `values`. */
+const oneOf = (...values: string[]): Pred => (buf, span) => isStringAt(buf, span) && values.includes(readString(buf, span) ?? "");
+
 const stringAt = (buf: Buffer, span: JsonSpan | undefined): string | undefined =>
   span !== undefined && isStringAt(buf, span) ? readString(buf, span) : undefined;
 const memberOf = (obj: JsonObjectSpans, key: string): JsonSpan | undefined => findMember(obj, key)?.value;
@@ -247,73 +267,304 @@ function arrayElements(buf: Buffer, span: JsonSpan | undefined): JsonSpan[] | nu
   return span !== undefined && isArrayAt(buf, span) ? readArray(buf, span.start).elements : null;
 }
 
-/** Null when `span` is an array of objects that each carry a string `type` (typed content parts). */
-function typedPartsProblem(buf: Buffer, span: JsonSpan, path: string): string | null {
-  const parts = arrayElements(buf, span);
-  if (parts === null) return `${path} is not a string or a list of typed parts`;
-  for (let i = 0; i < parts.length; i++) {
-    if (!isObjectAt(buf, parts[i])) return `${path}[${i}] is not an object`;
-    const part = readObject(buf, parts[i].start);
-    const type = stringAt(buf, memberOf(part, "type"));
-    if (type === undefined) return `${path}[${i}] has no string type`;
-    const text = memberOf(part, "text");
-    if (type === "text" && (text === undefined || !isStringAt(buf, text))) return `${path}[${i}] text part has no string text`;
+/** Null when every rule of `fields` holds on `obj`; else the first problem, naming only the key. */
+function fieldsProblem(buf: Buffer, obj: JsonObjectSpans, fields: Fields, path: string): string | null {
+  for (const [key, rule] of Object.entries(fields)) {
+    const value = memberOf(obj, key);
+    const pred = typeof rule === "function" ? rule : rule.opt;
+    if (value === undefined) {
+      if (typeof rule === "function") return `${path} has no ${key}`;
+      continue;
+    }
+    if (!pred(buf, value)) return `${path}.${key} has an unsupported shape`;
   }
   return null;
 }
 
-/** Null when `span` is a message content kvdiff knows: a string or typed parts (or null where allowed). */
-function contentProblem(buf: Buffer, span: JsonSpan | undefined, path: string, nullable: boolean): string | null {
+/** Variants keyed by their `type` discriminator. */
+type Variants = Record<string, Fields>;
+
+/** Null when `span` is an object whose string `type` names a variant whose fields all hold. */
+function typedItemProblem(buf: Buffer, span: JsonSpan, variants: Variants, path: string): string | null {
+  if (!isObjectAt(buf, span)) return `${path} is not an object`;
+  const obj = readObject(buf, span.start);
+  const type = stringAt(buf, memberOf(obj, "type"));
+  if (type === undefined) return `${path} has no string type`;
+  if (!Object.hasOwn(variants, type)) return `${path} has an unsupported type`;
+  return fieldsProblem(buf, obj, variants[type], path);
+}
+
+/** Null when `span` is an array whose every element is a supported variant. */
+function typedListProblem(buf: Buffer, span: JsonSpan, variants: Variants, path: string): string | null {
+  const items = arrayElements(buf, span);
+  if (items === null) return `${path} is not a list`;
+  for (let i = 0; i < items.length; i++) {
+    const p = typedItemProblem(buf, items[i], variants, `${path}[${i}]`);
+    if (p) return p;
+  }
+  return null;
+}
+
+/** Predicate form of `typedListProblem`, for a nested list (the problem is reported on its key). */
+const listOf = (variants: () => Variants): Pred => (buf, span) => typedListProblem(buf, span, variants(), "") === null;
+
+/** Content: a string, or a list of supported parts (null where the role allows it). */
+function contentProblem(buf: Buffer, span: JsonSpan | undefined, path: string, parts: Variants, nullable: boolean): string | null {
   if (span === undefined || isNullAt(buf, span)) return nullable ? null : `${path} is missing`;
   if (isStringAt(buf, span)) return null;
-  return typedPartsProblem(buf, span, path);
+  if (!isArrayAt(buf, span)) return `${path} is not a string or a list of typed parts`;
+  return typedListProblem(buf, span, parts, path);
 }
 
-/** Null when `span` (a message or input item) is an object with a role kvdiff knows and a known content. */
-function messageProblem(buf: Buffer, span: JsonSpan, path: string, roles: Set<string>, nullableAssistant: boolean): string | null {
+const CACHE = { cache_control: opt(OBJ) };
+
+// ---- Anthropic Messages ----------------------------------------------------------------------
+
+/** Blocks allowed inside a `tool_result`'s content list. */
+const ANTHROPIC_RESULT_BLOCKS: Variants = {
+  text: { text: STR, citations: opt(anyOf(ARR, isNullAt)), ...CACHE },
+  image: { source: OBJ, ...CACHE },
+  document: { source: OBJ, ...CACHE },
+  search_result: { source: STR, title: STR, content: ARR, ...CACHE },
+};
+
+const ANTHROPIC_BLOCKS: Variants = {
+  ...ANTHROPIC_RESULT_BLOCKS,
+  tool_use: { id: STR, name: STR, input: OBJ, ...CACHE },
+  server_tool_use: { id: STR, name: STR, input: OBJ, ...CACHE },
+  tool_result: { tool_use_id: STR, content: opt(anyOf(STR, listOf(() => ANTHROPIC_RESULT_BLOCKS))), is_error: opt(BOOL), ...CACHE },
+  web_search_tool_result: { tool_use_id: STR, content: anyOf(ARR, OBJ), ...CACHE },
+  thinking: { thinking: STR, signature: STR },
+  redacted_thinking: { data: STR },
+  container_upload: { file_id: STR, ...CACHE },
+};
+
+const ANTHROPIC_SYSTEM_BLOCKS: Variants = { text: ANTHROPIC_RESULT_BLOCKS.text };
+
+/** Anthropic server tools are versioned built-ins (`web_search_20250305`, `bash_20250124`). */
+const ANTHROPIC_BUILTIN_TOOL = /^[a-z][a-z0-9_]*_\d{8}$/;
+
+// ---- OpenAI Chat Completions ------------------------------------------------------------------
+
+const CHAT_PARTS: Variants = {
+  text: { text: STR },
+  image_url: { image_url: OBJ },
+  input_audio: { input_audio: OBJ },
+  file: { file: OBJ },
+  refusal: { refusal: STR },
+};
+const CHAT_TEXT_PARTS: Variants = { text: CHAT_PARTS.text };
+
+const CHAT_TOOL_CALLS: Variants = {
+  function: { id: STR, function: (buf, span) => isObjectAt(buf, span) && fieldsProblem(buf, readObject(buf, span.start), { name: STR, arguments: STR }, "") === null },
+  custom: { id: STR, custom: (buf, span) => isObjectAt(buf, span) && fieldsProblem(buf, readObject(buf, span.start), { name: STR, input: STR }, "") === null },
+};
+
+/** Chat roles: the content parts each takes, whether its content may be null, and its own fields. */
+const CHAT_ROLES: Record<string, { parts: Variants; nullable: boolean; fields: Fields }> = {
+  system: { parts: CHAT_TEXT_PARTS, nullable: false, fields: { name: opt(STR) } },
+  developer: { parts: CHAT_TEXT_PARTS, nullable: false, fields: { name: opt(STR) } },
+  user: { parts: CHAT_PARTS, nullable: false, fields: { name: opt(STR) } },
+  assistant: {
+    parts: CHAT_PARTS,
+    nullable: true,
+    fields: { name: opt(STR), tool_calls: opt(listOf(() => CHAT_TOOL_CALLS)), function_call: opt(anyOf(OBJ, isNullAt)), refusal: opt(anyOf(STR, isNullAt)) },
+  },
+  tool: { parts: CHAT_TEXT_PARTS, nullable: false, fields: { tool_call_id: STR } },
+  function: { parts: CHAT_TEXT_PARTS, nullable: true, fields: { name: STR } },
+};
+
+// ---- OpenAI Responses -------------------------------------------------------------------------
+
+const RESPONSES_PARTS: Variants = {
+  input_text: { text: STR },
+  input_image: { image_url: opt(STR), file_id: opt(STR), detail: opt(STR) },
+  input_file: { file_id: opt(STR), file_data: opt(STR), file_url: opt(STR), filename: opt(STR) },
+  input_audio: { input_audio: OBJ },
+  output_text: { text: STR, annotations: opt(ARR) },
+  refusal: { refusal: STR },
+};
+
+const RESPONSES_ROLES = new Set(["user", "assistant", "system", "developer"]);
+const OUTPUT = anyOf(STR, ARR);
+
+/** Input items other than messages, by `type`, with the fields each requires. */
+const RESPONSES_ITEMS: Variants = {
+  function_call: { call_id: STR, name: STR, arguments: STR, id: opt(STR) },
+  function_call_output: { call_id: STR, output: OUTPUT, id: opt(STR) },
+  custom_tool_call: { call_id: STR, name: STR, input: STR, id: opt(STR) },
+  custom_tool_call_output: { call_id: STR, output: OUTPUT, id: opt(STR) },
+  reasoning: { summary: listOf(() => ({ summary_text: { text: STR } })), id: opt(STR), encrypted_content: opt(anyOf(STR, isNullAt)) },
+  item_reference: { id: STR },
+  local_shell_call: { call_id: STR, action: OBJ, id: opt(STR) },
+  local_shell_call_output: { id: STR, output: STR },
+  computer_call: { call_id: STR, action: OBJ, id: opt(STR) },
+  computer_call_output: { call_id: STR, output: OBJ, id: opt(STR) },
+  web_search_call: { id: STR },
+  file_search_call: { id: STR },
+  image_generation_call: { id: STR },
+  code_interpreter_call: { id: STR },
+  mcp_call: { id: STR, name: STR, server_label: STR, arguments: STR },
+  mcp_list_tools: { id: STR, server_label: STR, tools: ARR },
+  mcp_approval_request: { id: STR, name: STR, server_label: STR, arguments: STR },
+  mcp_approval_response: { approval_request_id: STR, approve: BOOL },
+};
+
+/** Responses built-in tools: valid, but the tool list is then kept as sent. */
+const RESPONSES_BUILTIN_TOOLS = new Set([
+  "web_search",
+  "web_search_preview",
+  "web_search_preview_2025_03_11",
+  "web_search_2025_08_26",
+  "file_search",
+  "computer_use_preview",
+  "code_interpreter",
+  "image_generation",
+  "mcp",
+  "local_shell",
+]);
+
+function responsesInputItemProblem(buf: Buffer, span: JsonSpan, path: string): string | null {
   if (!isObjectAt(buf, span)) return `${path} is not an object`;
-  const msg = readObject(buf, span.start);
-  const role = stringAt(buf, memberOf(msg, "role"));
-  if (role === undefined) return `${path} has no string role`;
-  if (!roles.has(role)) return `${path} has an unsupported role`;
-  return contentProblem(buf, memberOf(msg, "content"), `${path}.content`, nullableAssistant && role === "assistant");
+  const item = readObject(buf, span.start);
+  const typeSpan = memberOf(item, "type");
+  const type = stringAt(buf, typeSpan);
+  if (typeSpan !== undefined && type === undefined) return `${path} has no string type`;
+  if (type === undefined || type === "message") {
+    // A message (the `type` may be omitted): a role it supports and a supported content.
+    const role = stringAt(buf, memberOf(item, "role"));
+    if (role === undefined) return `${path} has no string role`;
+    if (!RESPONSES_ROLES.has(role)) return `${path} has an unsupported role`;
+    return contentProblem(buf, memberOf(item, "content"), `${path}.content`, RESPONSES_PARTS, false);
+  }
+  if (!Object.hasOwn(RESPONSES_ITEMS, type)) return `${path} has an unsupported type`;
+  if (memberOf(item, "role") !== undefined) return `${path} has a role but is not a message`;
+  return fieldsProblem(buf, item, RESPONSES_ITEMS[type], path);
 }
 
-/** Null when Gemini `span` is a Content object: optional string role, `parts` a list of objects. */
-function geminiContentProblem(buf: Buffer, span: JsonSpan, path: string): string | null {
+// ---- Gemini generateContent -------------------------------------------------------------------
+
+/** A Gemini part carries exactly ONE payload member (camelCase or snake_case spelling). */
+const GEMINI_PAYLOADS: Record<string, Pred> = {
+  text: STR,
+  inlineData: OBJ,
+  inline_data: OBJ,
+  fileData: OBJ,
+  file_data: OBJ,
+  functionCall: (buf, span) => isObjectAt(buf, span) && fieldsProblem(buf, readObject(buf, span.start), { name: STR, args: opt(OBJ), id: opt(STR) }, "") === null,
+  function_call: (buf, span) => isObjectAt(buf, span) && fieldsProblem(buf, readObject(buf, span.start), { name: STR, args: opt(OBJ), id: opt(STR) }, "") === null,
+  functionResponse: (buf, span) => isObjectAt(buf, span) && fieldsProblem(buf, readObject(buf, span.start), { name: STR, response: OBJ, id: opt(STR) }, "") === null,
+  function_response: (buf, span) => isObjectAt(buf, span) && fieldsProblem(buf, readObject(buf, span.start), { name: STR, response: OBJ, id: opt(STR) }, "") === null,
+  executableCode: OBJ,
+  executable_code: OBJ,
+  codeExecutionResult: OBJ,
+  code_execution_result: OBJ,
+};
+/** Members a part may carry beside its payload. */
+const GEMINI_PART_EXTRAS: Fields = {
+  thought: opt(BOOL),
+  thoughtSignature: opt(STR),
+  thought_signature: opt(STR),
+  videoMetadata: opt(OBJ),
+  video_metadata: opt(OBJ),
+};
+const GEMINI_ROLES = new Set(["user", "model", "function"]);
+
+function geminiPartProblem(buf: Buffer, span: JsonSpan, path: string): string | null {
+  if (!isObjectAt(buf, span)) return `${path} is not an object`;
+  const part = readObject(buf, span.start);
+  let payloads = 0;
+  for (const m of part.members) {
+    if (Object.hasOwn(GEMINI_PAYLOADS, m.key)) {
+      payloads++;
+      if (!GEMINI_PAYLOADS[m.key](buf, m.value)) return `${path}.${m.key} has an unsupported shape`;
+    } else if (!Object.hasOwn(GEMINI_PART_EXTRAS, m.key)) {
+      return `${path} has an unsupported member`;
+    }
+  }
+  if (payloads !== 1) return `${path} does not carry exactly one supported payload`;
+  return fieldsProblem(buf, part, GEMINI_PART_EXTRAS, path);
+}
+
+/** A Gemini Content: optional role it knows (any string on a system instruction), `parts` a list of parts. */
+function geminiContentProblem(buf: Buffer, span: JsonSpan, path: string, system: boolean): string | null {
   if (!isObjectAt(buf, span)) return `${path} is not an object`;
   const content = readObject(buf, span.start);
   const role = memberOf(content, "role");
-  if (role !== undefined && !isStringAt(buf, role)) return `${path}.role is not a string`;
+  if (role !== undefined) {
+    if (!isStringAt(buf, role)) return `${path}.role is not a string`;
+    if (!system && !GEMINI_ROLES.has(readString(buf, role) ?? "")) return `${path} has an unsupported role`;
+  }
   const parts = arrayElements(buf, memberOf(content, "parts"));
   if (parts === null) return `${path}.parts is not a list`;
   for (let i = 0; i < parts.length; i++) {
-    if (!isObjectAt(buf, parts[i])) return `${path}.parts[${i}] is not an object`;
-    const text = memberOf(readObject(buf, parts[i].start), "text");
-    if (text !== undefined && !isStringAt(buf, text)) return `${path}.parts[${i}].text is not a string`;
+    const p = geminiPartProblem(buf, parts[i], `${path}.parts[${i}]`);
+    if (p) return p;
   }
   return null;
 }
 
-/** Null when every element of the operation's conversation container has a supported shape. */
+/** Gemini Tool entry keys: function declaration groups, and built-ins kept as sent. */
+const GEMINI_DECL_KEYS = ["functionDeclarations", "function_declarations"];
+const GEMINI_BUILTIN_TOOL_KEYS = new Set([
+  "googleSearch",
+  "google_search",
+  "googleSearchRetrieval",
+  "google_search_retrieval",
+  "codeExecution",
+  "code_execution",
+  "urlContext",
+  "url_context",
+  "retrieval",
+  "computerUse",
+  "computer_use",
+  "fileSearch",
+  "file_search",
+  "googleMaps",
+  "google_maps",
+]);
+
+// ---- Per-operation containers -----------------------------------------------------------------
+
+/** Null when every element of the operation's conversation containers has a supported shape. */
 function conversationProblem(buf: Buffer, root: JsonObjectSpans, operation: HealOperation): string | null {
   const member = (key: string) => memberOf(root, key);
   switch (operation) {
-    case "anthropic.messages":
+    case "anthropic.messages": {
+      const messages = arrayElements(buf, member("messages"));
+      if (messages === null) return "messages is not a list";
+      for (let i = 0; i < messages.length; i++) {
+        const path = `messages[${i}]`;
+        if (!isObjectAt(buf, messages[i])) return `${path} is not an object`;
+        const msg = readObject(buf, messages[i].start);
+        const role = stringAt(buf, memberOf(msg, "role"));
+        if (role === undefined) return `${path} has no string role`;
+        if (role !== "user" && role !== "assistant") return `${path} has an unsupported role`;
+        const p = contentProblem(buf, memberOf(msg, "content"), `${path}.content`, ANTHROPIC_BLOCKS, false);
+        if (p) return p;
+      }
+      const system = member("system");
+      if (system !== undefined && !isStringAt(buf, system)) {
+        if (!isArrayAt(buf, system)) return "system is not a string or a list of typed parts";
+        const p = typedListProblem(buf, system, ANTHROPIC_SYSTEM_BLOCKS, "system");
+        if (p) return p;
+      }
+      return null;
+    }
     case "openai.chat": {
       const messages = arrayElements(buf, member("messages"));
       if (messages === null) return "messages is not a list";
-      const anthropic = operation === "anthropic.messages";
       for (let i = 0; i < messages.length; i++) {
-        const p = messageProblem(buf, messages[i], `messages[${i}]`, anthropic ? ANTHROPIC_ROLES : CHAT_ROLES, !anthropic);
+        const path = `messages[${i}]`;
+        if (!isObjectAt(buf, messages[i])) return `${path} is not an object`;
+        const msg = readObject(buf, messages[i].start);
+        const role = stringAt(buf, memberOf(msg, "role"));
+        if (role === undefined) return `${path} has no string role`;
+        if (!Object.hasOwn(CHAT_ROLES, role)) return `${path} has an unsupported role`;
+        const spec = CHAT_ROLES[role];
+        const p =
+          contentProblem(buf, memberOf(msg, "content"), `${path}.content`, spec.parts, spec.nullable) ?? fieldsProblem(buf, msg, spec.fields, path);
         if (p) return p;
-      }
-      if (anthropic) {
-        const system = member("system");
-        if (system !== undefined && !isStringAt(buf, system)) {
-          const p = typedPartsProblem(buf, system, "system");
-          if (p) return p;
-        }
       }
       return null;
     }
@@ -328,14 +579,8 @@ function conversationProblem(buf: Buffer, root: JsonObjectSpans, operation: Heal
       const items = arrayElements(buf, input);
       if (items === null) return "input is not a string or a list";
       for (let i = 0; i < items.length; i++) {
-        if (!isObjectAt(buf, items[i])) return `input[${i}] is not an object`;
-        const item = readObject(buf, items[i].start);
-        if (memberOf(item, "role") !== undefined) {
-          const p = messageProblem(buf, items[i], `input[${i}]`, RESPONSES_ROLES, false);
-          if (p) return p;
-        } else if (stringAt(buf, memberOf(item, "type")) === undefined) {
-          return `input[${i}] has no string role or type`;
-        }
+        const p = responsesInputItemProblem(buf, items[i], `input[${i}]`);
+        if (p) return p;
       }
       return null;
     }
@@ -343,13 +588,13 @@ function conversationProblem(buf: Buffer, root: JsonObjectSpans, operation: Heal
       const contents = arrayElements(buf, member("contents"));
       if (contents === null) return "contents is not a list";
       for (let i = 0; i < contents.length; i++) {
-        const p = geminiContentProblem(buf, contents[i], `contents[${i}]`);
+        const p = geminiContentProblem(buf, contents[i], `contents[${i}]`, false);
         if (p) return p;
       }
       for (const key of ["systemInstruction", "system_instruction"]) {
         const si = member(key);
         if (si === undefined) continue;
-        const p = geminiContentProblem(buf, si, key);
+        const p = geminiContentProblem(buf, si, key, true);
         if (p) return p;
       }
       return null;
@@ -359,57 +604,83 @@ function conversationProblem(buf: Buffer, root: JsonObjectSpans, operation: Heal
   }
 }
 
+const CHAT_FUNCTION: Fields = { name: STR, parameters: opt(OBJ), description: opt(STR), strict: opt(anyOf(BOOL, isNullAt)) };
+
 /**
- * The tool list's shape: `problem` when any element is not a valid definition for the operation
- * (healing stops entirely), else whether the list may be sorted. A valid built-in tool (`{"type":
- * "web_search"}`) keeps the list as sent without blocking other healing.
+ * The tool list's shape: `problem` when any element is not a supported definition for the
+ * operation (healing stops entirely), else whether the list may be sorted. A supported built-in
+ * tool (`{"type":"web_search"}`) keeps the list as sent without blocking other healing.
  */
 function toolsShape(buf: Buffer, root: JsonObjectSpans, provider: ProviderKind, operation: HealOperation): { problem: string | null; sortable: boolean } {
   const toolsSpan = memberOf(root, "tools");
   if (toolsSpan === undefined) return { problem: null, sortable: false };
   const tools = arrayElements(buf, toolsSpan);
   if (tools === null) return { problem: "tools is not a list", sortable: false };
+  const fail = (problem: string) => ({ problem, sortable: false });
   let sortable = tools.length > 0;
   for (let i = 0; i < tools.length; i++) {
     const path = `tools[${i}]`;
-    if (!isObjectAt(buf, tools[i])) return { problem: `${path} is not an object`, sortable: false };
+    if (!isObjectAt(buf, tools[i])) return fail(`${path} is not an object`);
     const tool = readObject(buf, tools[i].start);
-    if (provider === "gemini") {
-      for (const declKey of ["functionDeclarations", "function_declarations"]) {
-        const declSpan = memberOf(tool, declKey);
-        if (declSpan === undefined) continue;
-        const decls = arrayElements(buf, declSpan);
-        if (decls === null) return { problem: `${path}.${declKey} is not a list`, sortable: false };
-        for (let j = 0; j < decls.length; j++) {
-          if (!isObjectAt(buf, decls[j]) || !stringAt(buf, memberOf(readObject(buf, decls[j].start), "name"))) {
-            return { problem: `${path}.${declKey}[${j}] has no name`, sortable: false };
+    if (provider === "gemini" || operation === "gemini.generateContent") {
+      if (tool.members.length === 0) return fail(`${path} declares nothing`);
+      for (const m of tool.members) {
+        if (GEMINI_DECL_KEYS.includes(m.key)) {
+          const decls = arrayElements(buf, m.value);
+          if (decls === null) return fail(`${path}.${m.key} is not a list`);
+          for (let j = 0; j < decls.length; j++) {
+            if (!isObjectAt(buf, decls[j])) return fail(`${path}.${m.key}[${j}] is not an object`);
+            const p = fieldsProblem(buf, readObject(buf, decls[j].start), { name: STR, description: opt(STR), parameters: opt(OBJ) }, `${path}.${m.key}[${j}]`);
+            if (p) return fail(p);
           }
+        } else if (!GEMINI_BUILTIN_TOOL_KEYS.has(m.key)) {
+          return fail(`${path} has an unsupported member`);
+        } else if (!isObjectAt(buf, m.value)) {
+          return fail(`${path}.${m.key} has an unsupported shape`);
         }
       }
       continue;
     }
     const typeSpan = memberOf(tool, "type");
-    if (typeSpan !== undefined && !isStringAt(buf, typeSpan)) return { problem: `${path}.type is not a string`, sortable: false };
+    if (typeSpan !== undefined && !isStringAt(buf, typeSpan)) return fail(`${path}.type is not a string`);
     const type = stringAt(buf, typeSpan);
     if (operation === "anthropic.messages") {
-      if (!stringAt(buf, memberOf(tool, "name"))) return { problem: `${path} has no name`, sortable: false };
-      const cc = memberOf(tool, "cache_control");
-      if (cc !== undefined && !isObjectAt(buf, cc)) return { problem: `${path}.cache_control is not an object`, sortable: false };
+      const custom = type === undefined || type === "custom";
+      if (!custom && !ANTHROPIC_BUILTIN_TOOL.test(type)) return fail(`${path} has an unsupported type`);
+      const p = fieldsProblem(buf, tool, custom ? { name: STR, input_schema: opt(OBJ), description: opt(STR), ...CACHE } : { name: STR, ...CACHE }, path);
+      if (p) return fail(p);
       continue;
     }
     // OpenAI Chat Completions and Responses: every tool has a string type.
-    if (type === undefined) return { problem: `${path} has no string type`, sortable: false };
-    if (type !== "function") {
-      sortable = false; // a built-in tool: valid, but the list is kept as sent
+    if (type === undefined) return fail(`${path} has no string type`);
+    if (operation === "openai.chat") {
+      if (type === "function") {
+        const fn = memberOf(tool, "function");
+        if (fn === undefined || !isObjectAt(buf, fn)) return fail(`${path} has no function`);
+        const p = fieldsProblem(buf, readObject(buf, fn.start), CHAT_FUNCTION, `${path}.function`);
+        if (p) return fail(p);
+      } else if (type === "custom") {
+        const p = fieldsProblem(buf, tool, { custom: OBJ }, path);
+        if (p) return fail(p);
+        if (!stringAt(buf, memberOf(readObject(buf, memberOf(tool, "custom")!.start), "name"))) return fail(`${path}.custom has no name`);
+        sortable = false;
+      } else {
+        return fail(`${path} has an unsupported type`);
+      }
       continue;
     }
-    if (operation === "openai.chat") {
-      const fn = memberOf(tool, "function");
-      if (fn === undefined || !isObjectAt(buf, fn) || !stringAt(buf, memberOf(readObject(buf, fn.start), "name"))) {
-        return { problem: `${path}.function has no name`, sortable: false };
-      }
-    } else if (!stringAt(buf, memberOf(tool, "name"))) {
-      return { problem: `${path} has no name`, sortable: false };
+    // Responses
+    if (type === "function") {
+      const p = fieldsProblem(buf, tool, CHAT_FUNCTION, path);
+      if (p) return fail(p);
+    } else if (type === "custom") {
+      const p = fieldsProblem(buf, tool, { name: STR, description: opt(STR), format: opt(OBJ) }, path);
+      if (p) return fail(p);
+      sortable = false; // a valid freeform tool: the list is kept as sent
+    } else if (RESPONSES_BUILTIN_TOOLS.has(type)) {
+      sortable = false; // a built-in tool: valid, but the list is kept as sent
+    } else {
+      return fail(`${path} has an unsupported type`);
     }
   }
   return { problem: null, sortable };
