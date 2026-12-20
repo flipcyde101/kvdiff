@@ -57,29 +57,38 @@ describe("Phase 2: Pricing Accuracy, Usage Parsers, O(1) SSE, and Storage", () =
     // Claude Sonnet 4.5: $3 input, $0.30 read, $3.75 5m write, $6.00 1h write, $15 output
     const est = estimateCost("claude-sonnet-4-5", usage, 100_000);
     // 20k * 3.75/1M = 0.075; 80k * 6.00/1M = 0.480 -> total cache write = 0.555
-    expect(est.cacheWriteCostUsd).toBeCloseTo(0.555, 5);
+    expect(est.cacheWriteCostUsd).toBeCloseTo(0.555, 10);
+    expect(est.inputCostUsd).toBeCloseTo(0.003, 10);
+    expect(est.outputCostUsd).toBeCloseTo(0.0075, 10);
+    expect(est.costUsd).toBeCloseTo(0.5655, 10);
     // Wasted vs $0.30/1M read: 80k*(6.0-0.3)/1M + 20k*(3.75-0.3)/1M = 0.456 + 0.069 = 0.525
-    expect(est.wastedUsd).toBeCloseTo(0.525, 5);
+    expect(est.wastedUsd).toBeCloseTo(0.525, 10);
     expect(est.pricingKnown).toBe(true);
+    expect(est.uncertain).toBe(false);
   });
 
-  it("uses updated 2025/2026 model rates and flags unknown cloud models explicitly", () => {
+  it("uses the dated rate card for current families and flags unknown cloud models explicitly", () => {
+    // Anthropic, 2026-12-20: Opus 4.6 $5 / $6.25 5m / $10 1h / $0.50 read / $25 output
     const opus46 = lookupModelPricingInfo("claude-opus-4-6");
     expect(opus46.known).toBe(true);
-    expect(opus46.rates.inputPer1M).toBe(5);
-    expect(opus46.rates.cacheWrite1hPer1M).toBe(10);
-    expect(opus46.rates.outputPer1M).toBe(25);
+    expect(opus46.rates).toEqual({ inputPer1M: 5, cacheReadPer1M: 0.5, cacheWritePer1M: 6.25, cacheWrite1hPer1M: 10, outputPer1M: 25 });
 
+    // Opus 4 dated snapshot: $15 / $18.75 / $30 / $1.50 / $75
     const opus4Legacy = lookupModelPricingInfo("claude-opus-4-20250514");
-    expect(opus4Legacy.rates.inputPer1M).toBe(15);
+    expect(opus4Legacy.rates).toEqual({ inputPer1M: 15, cacheReadPer1M: 1.5, cacheWritePer1M: 18.75, cacheWrite1hPer1M: 30, outputPer1M: 75 });
 
     const haiku45 = lookupModelPricingInfo("claude-haiku-4-5");
-    expect(haiku45.rates.inputPer1M).toBe(1);
-    expect(haiku45.rates.outputPer1M).toBe(5);
+    expect(haiku45.rates).toEqual({ inputPer1M: 1, cacheReadPer1M: 0.1, cacheWritePer1M: 1.25, cacheWrite1hPer1M: 2, outputPer1M: 5 });
 
-    const gpt5 = lookupModelPricingInfo("gpt-5");
-    expect(gpt5.rates.inputPer1M).toBe(1.25);
-    expect(gpt5.rates.cacheReadPer1M).toBe(0.125);
+    // OpenAI Standard, 2026-12-20: gpt-5.1 $1.25 / $0.125 cached / $10 output
+    const gpt51 = lookupModelPricingInfo("gpt-5.1", "openai");
+    expect(gpt51.rates).toEqual({ inputPer1M: 1.25, cacheReadPer1M: 0.125, cacheWritePer1M: 1.25, outputPer1M: 10 });
+
+    // Mini, nano and flagship tiers must not share a rate.
+    expect(lookupModelPricingInfo("gpt-5.4-mini", "openai").rates.inputPer1M).toBe(0.75);
+    expect(lookupModelPricingInfo("gpt-5.4-nano", "openai").rates.inputPer1M).toBe(0.2);
+    expect(lookupModelPricingInfo("gpt-5.4", "openai").rates.inputPer1M).toBe(2.5);
+    expect(lookupModelPricingInfo("gpt-5-unknown", "openai").known).toBe(false);
 
     const unknownCloud = lookupModelPricingInfo("mystery-cloud-model-9", "openai");
     expect(unknownCloud.known).toBe(false);
@@ -103,9 +112,13 @@ describe("Phase 2: Pricing Accuracy, Usage Parsers, O(1) SSE, and Storage", () =
     expect(usage.reasoningTokens).toBe(3_600);
     expect(usage.outputTokens).toBe(4_000);
 
-    // gemini-2.5-pro output is $10/1M -> 4,000 tokens = $0.04
-    const est = estimateCost("gemini-2.5-pro", usage);
-    expect(est.outputCostUsd).toBeCloseTo(0.04, 5);
+    // gemini-3.1-pro-preview output (<=200K prompt) is $12/1M -> 4,000 tokens = $0.048
+    const est = estimateCost("gemini-3.1-pro-preview", usage, 0, { provider: "gemini" });
+    expect(est.outputCostUsd).toBeCloseTo(0.048, 10);
+    // 5,000 uncached input at $2 + 15,000 cached at $0.20
+    expect(est.inputCostUsd).toBeCloseTo(0.01, 10);
+    expect(est.cacheReadCostUsd).toBeCloseTo(0.003, 10);
+    expect(est.costUsd).toBeCloseTo(0.061, 10);
   });
 
   it("classifies missing OpenAI streaming usage as USAGE_UNAVAILABLE and preserves baseline for later turns", async () => {

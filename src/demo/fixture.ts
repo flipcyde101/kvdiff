@@ -159,13 +159,13 @@ export function seedDemoSession(store: KvStore): string {
   const geminiSessionId = "demo-antigravity-gemini";
   store.createSession({
     id: geminiSessionId,
-    label: "antigravity · gemini-2.5-pro (volatile systemInstruction)",
+    label: "antigravity · gemini-3.1-pro-preview (volatile systemInstruction)",
     command: "kvdiff serve --port 4318",
     healed: false,
     createdAtMs: baseTs - 60_000,
   });
 
-  const gModel = "gemini-2.5-pro";
+  const gModel = "gemini-3.1-pro-preview";
   for (let t = 1; t <= 5; t++) {
     const volatile = t === 4;
     const gBody = Buffer.from(
@@ -213,7 +213,7 @@ export function seedDemoSession(store: KvStore): string {
       turnIndex: t,
       timestampMs: ts,
       provider: "gemini",
-      endpoint: "/v1beta/models/gemini-2.5-pro:streamGenerateContent",
+      endpoint: "/v1beta/models/gemini-3.1-pro-preview:streamGenerateContent",
       model: gModel,
       statusCode: 200,
       latencyMs: volatile ? 1_920 : 540,

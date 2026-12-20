@@ -1,8 +1,106 @@
 import { describe, it, expect } from "vitest";
-import { estimateCost, lookupModelPricing } from "../src/pricing.js";
+import { estimateCost, lookupModelPricing, lookupModelPricingInfo, PRICING_AS_OF } from "../src/pricing.js";
+import type { ModelRates } from "../src/types.js";
+import {
+  ANTHROPIC_FIXTURE,
+  FIXTURE_AS_OF,
+  GEMINI_FIXTURE,
+  GEMINI_SCHEDULED_FIXTURE,
+  MUST_BE_UNKNOWN,
+  OPENAI_FIXTURE,
+  type FixtureModel,
+  type FixtureRates,
+} from "./fixtures/official-rates-2026-12-20.js";
 
-describe("estimateCost", () => {
-  it("computes Anthropic cache hit rate and cost accurately", () => {
+const OFFICIAL_SOURCES = [
+  "https://platform.claude.com/docs/en/about-claude/pricing",
+  "https://developers.openai.com/api/docs/pricing",
+  "https://ai.google.dev/gemini-api/docs/pricing",
+];
+
+function expectRates(actual: ModelRates, expected: FixtureRates, label: string): void {
+  expect(actual.inputPer1M, `${label} input`).toBe(expected.input);
+  expect(actual.cacheReadPer1M, `${label} cached input`).toBe(expected.cachedInput);
+  expect(actual.cacheWritePer1M, `${label} cache write`).toBe(expected.cacheWrite);
+  expect(actual.cacheWrite1hPer1M, `${label} 1h cache write`).toBe(expected.cacheWrite1h);
+  expect(actual.outputPer1M, `${label} output`).toBe(expected.output);
+}
+
+function checkFixture(rows: FixtureModel[], provider: "anthropic" | "openai" | "gemini"): void {
+  for (const row of rows) {
+    const short = lookupModelPricingInfo(row.model, provider, { promptTokens: 1_000 });
+    expect(short.known, `${row.model} known`).toBe(true);
+    expect(short.tier).toBe("standard");
+    expect(OFFICIAL_SOURCES).toContain(short.source);
+    expectRates(short.rates, row.standard, row.model);
+    if (row.long && row.longAbove) {
+      const atThreshold = lookupModelPricingInfo(row.model, provider, { promptTokens: row.longAbove });
+      expect(atThreshold.tier, `${row.model} at threshold`).toBe("standard");
+      expectRates(atThreshold.rates, row.standard, `${row.model}@${row.longAbove}`);
+      const above = lookupModelPricingInfo(row.model, provider, { promptTokens: row.longAbove + 1 });
+      expect(above.tier, `${row.model} above threshold`).toBe("long-context");
+      expectRates(above.rates, row.long, `${row.model}@${row.longAbove + 1}`);
+    }
+  }
+}
+
+describe("dated pricing table", () => {
+  it("is dated with an ISO as-of date matching the verified fixture", () => {
+    expect(PRICING_AS_OF).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(PRICING_AS_OF).toBe(FIXTURE_AS_OF);
+    expect(lookupModelPricingInfo("claude-opus-5-5").asOf).toBe(PRICING_AS_OF);
+  });
+
+  it("matches the official Anthropic rate card, including the Haiku 5.5 prompt-length tier", () => {
+    checkFixture(ANTHROPIC_FIXTURE, "anthropic");
+  });
+
+  it("matches the official OpenAI Standard-tier rate card, including the 272K long-context tier", () => {
+    checkFixture(OPENAI_FIXTURE, "openai");
+  });
+
+  it("matches the official Gemini rate card, including the 200K tier for 3.1 Pro", () => {
+    checkFixture(GEMINI_FIXTURE, "gemini");
+  });
+
+  it("applies the scheduled 2027-01-01 Gemini Flash price change by request time", () => {
+    const boundary = Date.parse(GEMINI_SCHEDULED_FIXTURE.effectiveFrom);
+    for (const model of GEMINI_SCHEDULED_FIXTURE.models) {
+      expectRates(
+        lookupModelPricingInfo(model, "gemini", { atMs: boundary - 1 }).rates,
+        GEMINI_SCHEDULED_FIXTURE.before,
+        `${model} before`
+      );
+      expectRates(
+        lookupModelPricingInfo(model, "gemini", { atMs: boundary }).rates,
+        GEMINI_SCHEDULED_FIXTURE.after,
+        `${model} after`
+      );
+    }
+  });
+
+  it("returns unknown for unlisted models, unrecognized variants and third-party-priced IDs", () => {
+    for (const { model, provider } of MUST_BE_UNKNOWN) {
+      const info = lookupModelPricingInfo(model, provider);
+      expect(info.known, `${model || "(empty)"} should be unknown`).toBe(false);
+      expect(info.tier).toBe("unknown");
+      expect(info.family).toBeNull();
+      expect(info.rates.inputPer1M).toBe(0);
+      const est = estimateCost(model, {
+        inputTokens: 10_000,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        outputTokens: 100,
+        totalPromptTokens: 10_000,
+      });
+      expect(est.pricingKnown).toBe(false);
+      expect(est.costUsd).toBe(0);
+    }
+  });
+});
+
+describe("estimateCost with dated rates", () => {
+  it("prices Claude Sonnet 4.5 components exactly", () => {
     const res = estimateCost("claude-sonnet-4-5", {
       inputTokens: 1_000,
       cacheReadTokens: 90_000,
@@ -10,45 +108,97 @@ describe("estimateCost", () => {
       outputTokens: 500,
       totalPromptTokens: 100_000,
     });
-    expect(res.cacheHitRate).toBeCloseTo(0.9, 4);
-    expect(res.costUsd).toBeGreaterThan(0);
-    expect(res.wastedUsd).toBeCloseTo(0, 4);
+    // $3 input, $0.30 read, $3.75 5m write, $15 output
+    expect(res.inputCostUsd).toBeCloseTo(0.003, 10);
+    expect(res.cacheReadCostUsd).toBeCloseTo(0.027, 10);
+    expect(res.cacheWriteCostUsd).toBeCloseTo(0.03375, 10);
+    expect(res.outputCostUsd).toBeCloseTo(0.0075, 10);
+    expect(res.costUsd).toBeCloseTo(0.07125, 10);
+    expect(res.cacheHitRate).toBeCloseTo(0.9, 10);
+    expect(res.wastedUsd).toBe(0);
+    expect(res.pricingKnown).toBe(true);
+    expect(res.pricingFamily).toBe("anthropic/claude-sonnet-4-5");
+    expect(res.pricingTier).toBe("standard");
+    expect(res.uncertain).toBe(false);
   });
 
-  it("computes wasted USD when a cacheable prefix misses completely", () => {
+  it("computes exact waste when a cacheable prefix misses completely", () => {
     const res = estimateCost(
       "claude-sonnet-4-5",
-      {
-        inputTokens: 100_000,
-        cacheReadTokens: 0,
-        cacheWriteTokens: 0,
-        outputTokens: 200,
-        totalPromptTokens: 100_000,
-      },
+      { inputTokens: 100_000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 200, totalPromptTokens: 100_000 },
       90_000
     );
-    expect(res.cacheHitRate).toBe(0);
-    expect(res.wastedUsd).toBeGreaterThan(0.2);
+    expect(res.costUsd).toBeCloseTo(0.303, 10);
+    // 90k * ($3 - $0.30) / 1M
+    expect(res.wastedUsd).toBeCloseTo(0.243, 10);
   });
 
-  it("computes Gemini cache pricing accurately", () => {
-    const rates = lookupModelPricing("gemini-2.5-pro");
-    expect(rates.cacheReadPer1M).toBeLessThan(rates.inputPer1M);
+  it("bills Claude Fable 5.2 cache reads at 0.025x base input", () => {
+    const res = estimateCost("claude-fable-5-2", {
+      inputTokens: 0,
+      cacheReadTokens: 1_000_000,
+      cacheWriteTokens: 0,
+      outputTokens: 0,
+      totalPromptTokens: 1_000_000,
+    });
+    expect(res.cacheReadCostUsd).toBeCloseTo(0.2, 10);
+    expect(res.costUsd).toBeCloseTo(0.2, 10);
+  });
+
+  it("prices a Claude Haiku 5.5 request over 100K prompt tokens entirely at the long-prompt rates", () => {
+    const res = estimateCost("claude-haiku-5-5", {
+      inputTokens: 10_000,
+      cacheReadTokens: 140_000,
+      cacheWriteTokens: 0,
+      outputTokens: 1_000,
+      totalPromptTokens: 150_000,
+    });
+    expect(res.pricingTier).toBe("long-context");
+    expect(res.inputCostUsd).toBeCloseTo(0.005, 10);
+    expect(res.cacheReadCostUsd).toBeCloseTo(0.007, 10);
+    expect(res.outputCostUsd).toBeCloseTo(0.0025, 10);
+    expect(res.costUsd).toBeCloseTo(0.0145, 10);
+  });
+
+  it("prices GPT-6.2 Sol at short rates up to 272K input tokens and long rates above", () => {
+    const short = estimateCost("gpt-6.2-sol", {
+      inputTokens: 272_000,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      outputTokens: 1_000,
+      totalPromptTokens: 272_000,
+    });
+    expect(short.pricingTier).toBe("standard");
+    expect(short.costUsd).toBeCloseTo(0.554, 10);
+
+    const long = estimateCost("gpt-6.2-sol", {
+      inputTokens: 300_000,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      outputTokens: 1_000,
+      totalPromptTokens: 300_000,
+    });
+    expect(long.pricingTier).toBe("long-context");
+    expect(long.inputCostUsd).toBeCloseTo(1.2, 10);
+    expect(long.outputCostUsd).toBeCloseTo(0.015, 10);
+    expect(long.costUsd).toBeCloseTo(1.215, 10);
+  });
+
+  it("prices Gemini 3.1 Pro Preview over 200K prompt tokens at the >200K rates", () => {
     const res = estimateCost(
-      "gemini-2.5-pro",
-      {
-        inputTokens: 50_000,
-        cacheReadTokens: 0,
-        cacheWriteTokens: 0,
-        outputTokens: 200,
-        totalPromptTokens: 50_000,
-      },
-      40_000
+      "gemini-3.1-pro-preview",
+      { inputTokens: 50_000, cacheReadTokens: 200_000, cacheWriteTokens: 0, outputTokens: 4_000, totalPromptTokens: 250_000 },
+      0,
+      { provider: "gemini" }
     );
-    expect(res.wastedUsd).toBeGreaterThan(0.03);
+    expect(res.pricingTier).toBe("long-context");
+    expect(res.inputCostUsd).toBeCloseTo(0.2, 10);
+    expect(res.cacheReadCostUsd).toBeCloseTo(0.08, 10);
+    expect(res.outputCostUsd).toBeCloseTo(0.072, 10);
+    expect(res.costUsd).toBeCloseTo(0.352, 10);
   });
 
-  it("returns 0 USD cost for local-openai models without NaN", () => {
+  it("returns $0 for local-openai models without NaN", () => {
     const res = estimateCost("local/qwen2.5-coder-32b", {
       inputTokens: 10_000,
       cacheReadTokens: 8_000,
@@ -58,29 +208,20 @@ describe("estimateCost", () => {
     });
     expect(res.costUsd).toBe(0);
     expect(res.wastedUsd).toBe(0);
+    expect(res.pricingKnown).toBe(true);
+    expect(res.pricingTier).toBe("local");
     expect(res.cacheHitRate).toBeCloseTo(8 / 18, 4);
   });
 
   it("returns $0 for local/ollama/vllm prefixed cloud model names", () => {
-    for (const model of [
-      "local/gemini-2.5-pro",
-      "local/claude-sonnet-4-5",
-      "ollama/claude-3-5-sonnet",
-      "vllm/gpt-5",
-    ]) {
+    for (const model of ["local/gemini-3.1-pro-preview", "local/claude-sonnet-4-5", "ollama/claude-opus-5-5", "vllm/gpt-6.2-sol"]) {
       const rates = lookupModelPricing(model);
       expect(rates.inputPer1M).toBe(0);
       expect(rates.cacheReadPer1M).toBe(0);
       expect(rates.outputPer1M).toBe(0);
       const res = estimateCost(
         model,
-        {
-          inputTokens: 50_000,
-          cacheReadTokens: 0,
-          cacheWriteTokens: 0,
-          outputTokens: 500,
-          totalPromptTokens: 50_000,
-        },
+        { inputTokens: 50_000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 500, totalPromptTokens: 50_000 },
         40_000
       );
       expect(res.costUsd).toBe(0);
@@ -88,23 +229,10 @@ describe("estimateCost", () => {
     }
   });
 
-  it("matches gpt-5.1-codex-mini and gpt-5.*-codex variants to OpenAI mini/codex pricing", () => {
-    for (const miniModel of ["gpt-5.1-codex-mini", "openai/gpt-5.1-codex-mini", "gpt-5-codex-mini"]) {
-      const rates = lookupModelPricing(miniModel);
-      expect(rates.inputPer1M).toBe(0.4);
-      expect(rates.cacheReadPer1M).toBe(0.1);
-      expect(rates.outputPer1M).toBe(1.6);
-    }
-
-    for (const codexModel of ["gpt-5.1-codex", "gpt-5-codex", "openai/gpt-5.2-codex"]) {
-      const rates = lookupModelPricing(codexModel);
-      expect(rates.inputPer1M).toBe(2.0);
-      expect(rates.cacheReadPer1M).toBe(0.5);
-      expect(rates.outputPer1M).toBe(8);
-    }
-
-    expect(lookupModelPricing("gpt-5").inputPer1M).toBe(1.25);
-    expect(lookupModelPricing("gpt-5").cacheReadPer1M).toBe(0.125);
-    expect(lookupModelPricing("gpt-4o").inputPer1M).toBe(2.5);
+  it("treats any model on the local-openai provider as known zero cost", () => {
+    const info = lookupModelPricingInfo("qwen3.5-9b", "local-openai");
+    expect(info.known).toBe(true);
+    expect(info.tier).toBe("local");
+    expect(info.rates.inputPer1M).toBe(0);
   });
 });

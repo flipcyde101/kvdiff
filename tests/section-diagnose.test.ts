@@ -285,14 +285,16 @@ describe("partial misses and local re-read cost", () => {
   });
 
   it("tolerates OpenAI 128-token cache granularity but flags larger losses", () => {
-    const prev = JSON.stringify({ model: "gpt-5", messages: turns(3) });
-    const curr = JSON.stringify({ model: "gpt-5", messages: turns(5) });
-    expect(run("openai", "gpt-5", prev, curr, usage(5_200, 4_992), 5_100).kind).toBe("NONE");
-    const flagged = run("openai", "gpt-5", prev, curr, usage(5_200, 3_840), 5_100);
+    // gpt-5.1 is on the 2026-12-20 OpenAI rate card ($1.25 input, $0.125 cached); bare gpt-5 is not.
+    const prev = JSON.stringify({ model: "gpt-5.1", messages: turns(3) });
+    const curr = JSON.stringify({ model: "gpt-5.1", messages: turns(5) });
+    expect(run("openai", "gpt-5.1", prev, curr, usage(5_200, 4_992), 5_100).kind).toBe("NONE");
+    const flagged = run("openai", "gpt-5.1", prev, curr, usage(5_200, 3_840), 5_100);
     expect(flagged.kind).toBe("UNKNOWN");
     expect(flagged.summary).toContain("prompt_cache_key");
     expect(flagged.wastedTokens).toBe(1_260);
-    expect(flagged.wastedUsd).toBeGreaterThan(0);
+    // 1,260 missed tokens x ($1.25 - $0.125) / 1M
+    expect(flagged.wastedUsd).toBeCloseTo(0.0014175, 10);
   });
 
   it("marks a hybrid-model full re-read when cache_n drops to 0 after a mid-prompt change", () => {
