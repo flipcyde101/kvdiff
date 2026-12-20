@@ -8,7 +8,7 @@ import { createProxyServer } from "./proxy/server.js";
 import { seedDemoSession } from "./demo/fixture.js";
 import { runWrappedCommand } from "./launcher/spawn.js";
 import { formatExitSummary, formatTurnLine } from "./launcher/hud.js";
-import { auditLocalLogs, formatLogAuditReport } from "./audit/logs.js";
+import { auditLocalLogs, formatLogAuditReport, LOG_AUDIT_SCHEMA_VERSION, LogAuditError } from "./audit/logs.js";
 import type { SessionSummary, TurnSummary } from "./types.js";
 // Single source of truth: tsup inlines package.json's version into dist/cli.js at build time,
 // and vitest resolves the same file when tests import src/cli.ts.
@@ -98,6 +98,8 @@ Options:
   --claude-dir <dir>              For audit-logs: override Claude Code projects directory
   --codex-dir <dir>               For audit-logs: override Codex sessions directory
   --path <file|dir>               For audit-logs: scan a specific JSONL file or directory
+                                  (a missing or unreadable explicit path exits 1 with error code
+                                  AUDIT_PATH_NOT_FOUND or AUDIT_PATH_UNREADABLE; JSON under --json)
   --min-prompt <n>                For audit-logs: minimum prompt size for loss detection (default: 10000)
   --db <path>                     SQLite DB path (default: ~/.kvdiff/kvdiff.db)
   --upstream-anthropic <url>      Override Anthropic API base URL
@@ -459,12 +461,24 @@ export async function main(
   }
 
   if (args.mode === "audit-logs") {
-    const report = auditLocalLogs({
-      claudeDir: args.claudeDir,
-      codexDir: args.codexDir,
-      path: args.auditPath,
-      minPromptTokens: args.minPromptTokens,
-    });
+    let report;
+    try {
+      report = auditLocalLogs({
+        claudeDir: args.claudeDir,
+        codexDir: args.codexDir,
+        path: args.auditPath,
+        minPromptTokens: args.minPromptTokens,
+      });
+    } catch (err) {
+      if (!(err instanceof LogAuditError)) throw err;
+      if (args.json) {
+        console.log(JSON.stringify({ schemaVersion: LOG_AUDIT_SCHEMA_VERSION, error: err.toJSON() }, null, 2));
+      } else {
+        console.error(`[kvdiff] ${err.code}: ${err.message}`);
+      }
+      process.exitCode = 1;
+      return;
+    }
     if (args.json) {
       console.log(JSON.stringify(report, null, 2));
     } else {

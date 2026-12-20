@@ -1,7 +1,7 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { estimateCost } from "../pricing.js";
+import { estimateCost, PRICING_AS_OF } from "../pricing.js";
 import type { TokenUsage } from "../types.js";
 
 export type LogSourceKind = "claude" | "codex";
@@ -63,6 +63,10 @@ export interface LogAuditSourceReport {
   estimatedUncachedInputCostUsd: number;
   /** Requests whose cost rests on an assumption (e.g. an inferred cache-write TTL split). */
   costUncertainRequests: number;
+  /** Requests with no verified price; their cost is excluded from (counted as $0 in) the estimates. */
+  unpricedRequests: number;
+  /** Distinct models without a verified price ("(unknown)" when the log names no model). */
+  unpricedModels: string[];
   followupsChecked: number;
   lostEvents: number;
   /** Sum of lost prefix tokens: max(0, min(previousPrompt, currentPrompt) - cacheReads) per loss. */
@@ -74,39 +78,138 @@ export interface LogAuditSourceReport {
   worstLosses: LogAuditLossExample[];
 }
 
+/** Version 2: lostTokens counts only the previously cached prefix; adds scan, unpriced and uncertainty fields. */
+export const LOG_AUDIT_SCHEMA_VERSION = 2 as const;
+
+export interface LogAuditScanSummary {
+  /** JSONL files found under the scanned paths. */
+  filesFound: number;
+  /** Files read successfully. */
+  filesRead: number;
+  /** Files or directories that could not be read. */
+  filesSkipped: number;
+  /** Up to 50 skipped paths with the filesystem error code (e.g. EACCES). */
+  skippedFiles: Array<{ path: string; code: string }>;
+  /** Usage-looking lines that were not valid JSON. */
+  malformedLines: number;
+}
+
 export interface LogAuditReport {
-  schemaVersion: 1;
+  schemaVersion: typeof LOG_AUDIT_SCHEMA_VERSION;
   generatedAt: string;
+  scan: LogAuditScanSummary;
   sources: LogAuditSourceReport[];
 }
 
-function collectJsonlFiles(targetPath: string, out: string[]): void {
-  if (!existsSync(targetPath)) return;
+export type LogAuditErrorCode = "AUDIT_PATH_NOT_FOUND" | "AUDIT_PATH_UNREADABLE";
+
+/** Raised when a path the caller named explicitly is missing or unreadable. */
+export class LogAuditError extends Error {
+  readonly code: LogAuditErrorCode;
+  readonly path: string;
+  constructor(code: LogAuditErrorCode, path: string, detail?: string) {
+    super(
+      code === "AUDIT_PATH_NOT_FOUND"
+        ? `Log path not found: ${path}`
+        : `Log path could not be read: ${path}${detail ? ` (${detail})` : ""}`
+    );
+    this.name = "LogAuditError";
+    this.code = code;
+    this.path = path;
+  }
+
+  toJSON(): { code: LogAuditErrorCode; message: string; path: string } {
+    return { code: this.code, message: this.message, path: this.path };
+  }
+}
+
+const MAX_SKIPPED_LISTED = 50;
+
+interface LogFile {
+  path: string;
+  text: string;
+}
+
+interface ScanState extends LogAuditScanSummary {
+  malformedKeys: Set<string>;
+}
+
+function newScanState(): ScanState {
+  return { filesFound: 0, filesRead: 0, filesSkipped: 0, skippedFiles: [], malformedLines: 0, malformedKeys: new Set() };
+}
+
+function errCode(err: unknown): string {
+  return (err as NodeJS.ErrnoException)?.code ?? "UNKNOWN";
+}
+
+function recordSkip(scan: ScanState, path: string, err: unknown): void {
+  scan.filesSkipped++;
+  if (scan.skippedFiles.length < MAX_SKIPPED_LISTED) scan.skippedFiles.push({ path, code: errCode(err) });
+}
+
+/**
+ * Collect JSONL files under `root`. An explicit root must exist and be readable; anything that
+ * fails below it is counted as skipped. An explicit file is read whatever its extension.
+ */
+function collectJsonlFiles(root: string, out: string[], scan: ScanState, explicit: boolean): void {
   let st;
   try {
-    st = statSync(targetPath);
-  } catch {
-    return;
+    st = statSync(root);
+  } catch (err) {
+    if (!explicit) return;
+    if (errCode(err) === "ENOENT" || errCode(err) === "ENOTDIR") throw new LogAuditError("AUDIT_PATH_NOT_FOUND", root);
+    throw new LogAuditError("AUDIT_PATH_UNREADABLE", root, errCode(err));
   }
   if (st.isFile()) {
-    if (targetPath.toLowerCase().endsWith(".jsonl")) out.push(targetPath);
+    out.push(root);
     return;
   }
-  if (!st.isDirectory()) return;
-  let entries;
-  try {
-    entries = readdirSync(targetPath, { withFileTypes: true });
-  } catch {
+  if (!st.isDirectory()) {
+    if (explicit) throw new LogAuditError("AUDIT_PATH_UNREADABLE", root, "not a file or directory");
     return;
   }
-  for (const entry of entries) {
-    const full = join(targetPath, entry.name);
-    if (entry.isDirectory()) {
-      collectJsonlFiles(full, out);
-    } else if (entry.isFile() && entry.name.toLowerCase().endsWith(".jsonl")) {
-      out.push(full);
+  const walk = (dir: string, isRoot: boolean): void => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch (err) {
+      if (isRoot && explicit) throw new LogAuditError("AUDIT_PATH_UNREADABLE", dir, errCode(err));
+      recordSkip(scan, dir, err);
+      return;
+    }
+    for (const entry of entries) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full, false);
+      } else if (entry.isFile() && entry.name.toLowerCase().endsWith(".jsonl")) {
+        out.push(full);
+      }
+    }
+  };
+  walk(root, true);
+}
+
+/** Read collected files once. `explicitFile` (a file the caller named) must be readable. */
+function readLogFiles(paths: string[], scan: ScanState, explicitFile?: string): LogFile[] {
+  const files: LogFile[] = [];
+  for (const path of paths) {
+    scan.filesFound++;
+    try {
+      files.push({ path, text: readFileSync(path, "utf8") });
+      scan.filesRead++;
+    } catch (err) {
+      if (path === explicitFile) throw new LogAuditError("AUDIT_PATH_UNREADABLE", path, errCode(err));
+      recordSkip(scan, path, err);
     }
   }
+  return files;
+}
+
+function noteMalformed(scan: ScanState, file: string, lineNo: number): void {
+  const key = `${file}:${lineNo}`;
+  if (scan.malformedKeys.has(key)) return;
+  scan.malformedKeys.add(key);
+  scan.malformedLines++;
 }
 
 function parseTimestampMs(raw: unknown): number | null {
@@ -128,22 +231,19 @@ function optNum(v: unknown): number | undefined {
   return typeof v === "number" && Number.isFinite(v) ? v : undefined;
 }
 
-function parseClaudeLogs(files: string[]): NormalizedLogRow[] {
+function parseClaudeLogs(files: LogFile[], scan: ScanState): NormalizedLogRow[] {
   const seen = new Map<string, NormalizedLogRow>();
 
-  for (const file of files) {
-    let text: string;
-    try {
-      text = readFileSync(file, "utf8");
-    } catch {
-      continue;
-    }
-    for (const line of text.split(/\r?\n/)) {
+  for (const { path: file, text } of files) {
+    const lines = text.split(/\r?\n/);
+    for (let lineNo = 0; lineNo < lines.length; lineNo++) {
+      const line = lines[lineNo];
       if (!line.includes('"usage"')) continue;
       let d: Record<string, unknown>;
       try {
         d = JSON.parse(line) as Record<string, unknown>;
       } catch {
+        noteMalformed(scan, file, lineNo);
         continue;
       }
       if (d.type !== "assistant") continue;
@@ -166,7 +266,12 @@ function parseClaudeLogs(files: string[]): NormalizedLogRow[] {
       const w5 = optNum(cc.ephemeral_5m_input_tokens);
       const w1 = optNum(cc.ephemeral_1h_input_tokens);
       const streamKey = `${file}::${String(d.agentId ?? "")}::${Boolean(d.isSidechain)}`;
-      const dedupeKey = `${String(msg.id ?? "")}::${String(d.requestId ?? "")}::${streamKey}`;
+      // Claude Code repeats one API response once per content block under the same IDs; collapse
+      // those. A line with neither ID cannot be matched to another, so it stays its own request.
+      const hasId = (typeof msg.id === "string" && msg.id) || (typeof d.requestId === "string" && d.requestId);
+      const dedupeKey = hasId
+        ? `${String(msg.id ?? "")}::${String(d.requestId ?? "")}::${streamKey}`
+        : `line::${file}::${lineNo}`;
 
       const row: NormalizedLogRow = {
         timestampMs: ts,
@@ -192,19 +297,16 @@ function parseClaudeLogs(files: string[]): NormalizedLogRow[] {
   return [...seen.values()];
 }
 
-function parseCodexLogs(files: string[]): NormalizedLogRow[] {
+function parseCodexLogs(files: LogFile[], scan: ScanState): NormalizedLogRow[] {
   const seen = new Set<string>();
   const rows: NormalizedLogRow[] = [];
 
-  for (const file of files) {
-    let text: string;
-    try {
-      text = readFileSync(file, "utf8");
-    } catch {
-      continue;
-    }
-    let currentModel = "gpt-5-codex";
-    for (const line of text.split(/\r?\n/)) {
+  for (const { path: file, text } of files) {
+    // No turn_context yet means the model is not known; it stays "" (unpriced), never a guess.
+    let currentModel = "";
+    const lines = text.split(/\r?\n/);
+    for (let lineNo = 0; lineNo < lines.length; lineNo++) {
+      const line = lines[lineNo];
       const head = line.slice(0, 400);
       if (head.includes('"turn_context"')) {
         try {
@@ -213,7 +315,7 @@ function parseCodexLogs(files: string[]): NormalizedLogRow[] {
             currentModel = d.payload.model.trim();
           }
         } catch {
-          // ignore malformed line
+          noteMalformed(scan, file, lineNo);
         }
         continue;
       }
@@ -222,6 +324,7 @@ function parseCodexLogs(files: string[]): NormalizedLogRow[] {
       try {
         d = JSON.parse(line) as Record<string, unknown>;
       } catch {
+        noteMalformed(scan, file, lineNo);
         continue;
       }
       const payload = d.payload as Record<string, unknown> | undefined;
@@ -292,6 +395,8 @@ function summarizeSource(
   let estimatedCacheWriteCostUsd = 0;
   let estimatedUncachedInputCostUsd = 0;
   let costUncertainRequests = 0;
+  let unpricedRequests = 0;
+  const unpricedModels = new Set<string>();
 
   for (const r of rows) {
     totalPromptTokens += r.totalPromptTokens;
@@ -304,6 +409,10 @@ function summarizeSource(
     cacheWrite5mTokens += est.billedCacheWrite5mTokens;
     cacheWrite1hTokens += est.billedCacheWrite1hTokens;
     if (est.uncertain) costUncertainRequests++;
+    if (!est.pricingKnown) {
+      unpricedRequests++;
+      unpricedModels.add(r.model || "(unknown)");
+    }
     estimatedCacheReadCostUsd += est.cacheReadCostUsd;
     estimatedCacheWriteCostUsd += est.cacheWriteCostUsd;
     estimatedUncachedInputCostUsd += est.inputCostUsd;
@@ -395,6 +504,8 @@ function summarizeSource(
     estimatedCacheWriteCostUsd,
     estimatedUncachedInputCostUsd,
     costUncertainRequests,
+    unpricedRequests,
+    unpricedModels: [...unpricedModels].sort(),
     followupsChecked,
     lostEvents,
     lostTokens,
@@ -414,52 +525,76 @@ export interface AuditLogsOptions {
   minPromptTokens?: number;
 }
 
+/**
+ * Audit local Claude Code and Codex JSONL logs. Throws LogAuditError when an explicitly named
+ * path (path, claudeDir or codexDir) is missing or unreadable; default locations that do not
+ * exist are simply skipped.
+ */
 export function auditLocalLogs(options: AuditLogsOptions = {}): LogAuditReport {
   const home = homedir();
   const minPromptTokens = options.minPromptTokens ?? 10_000;
   const sources: LogAuditSourceReport[] = [];
+  const scan = newScanState();
+
+  const load = (root: string, explicit: boolean): LogFile[] => {
+    const paths: string[] = [];
+    collectJsonlFiles(root, paths, scan, explicit);
+    const explicitFile = explicit && paths.length === 1 && paths[0] === root ? root : undefined;
+    return readLogFiles(paths, scan, explicitFile);
+  };
 
   if (options.path) {
-    const files: string[] = [];
-    collectJsonlFiles(options.path, files);
-    const claudeRows = parseClaudeLogs(files);
-    const codexRows = parseCodexLogs(files);
-    if (claudeRows.length > 0 || codexRows.length === 0) {
+    const files = load(options.path, true);
+    const claudeRows = parseClaudeLogs(files, scan);
+    const codexRows = parseCodexLogs(files, scan);
+    if (claudeRows.length > 0) {
       sources.push(summarizeSource("claude", files.length, claudeRows, minPromptTokens));
     }
     if (codexRows.length > 0) {
       sources.push(summarizeSource("codex", files.length, codexRows, minPromptTokens));
     }
   } else {
-    const claudeDir = options.claudeDir ?? join(home, ".claude", "projects");
-    const codexDir = options.codexDir ?? join(home, ".codex", "sessions");
-
-    const claudeFiles: string[] = [];
-    collectJsonlFiles(claudeDir, claudeFiles);
-    if (claudeFiles.length > 0 || options.claudeDir !== undefined) {
-      sources.push(summarizeSource("claude", claudeFiles.length, parseClaudeLogs(claudeFiles), minPromptTokens));
+    const claudeExplicit = options.claudeDir !== undefined;
+    const codexExplicit = options.codexDir !== undefined;
+    const claudeFiles = load(options.claudeDir ?? join(home, ".claude", "projects"), claudeExplicit);
+    if (claudeFiles.length > 0 || claudeExplicit) {
+      sources.push(summarizeSource("claude", claudeFiles.length, parseClaudeLogs(claudeFiles, scan), minPromptTokens));
     }
 
-    const codexFiles: string[] = [];
-    collectJsonlFiles(codexDir, codexFiles);
-    if (codexFiles.length > 0 || options.codexDir !== undefined) {
-      sources.push(summarizeSource("codex", codexFiles.length, parseCodexLogs(codexFiles), minPromptTokens));
+    const codexFiles = load(options.codexDir ?? join(home, ".codex", "sessions"), codexExplicit);
+    if (codexFiles.length > 0 || codexExplicit) {
+      sources.push(summarizeSource("codex", codexFiles.length, parseCodexLogs(codexFiles, scan), minPromptTokens));
     }
   }
 
+  const { malformedKeys: _drop, ...scanSummary } = scan;
   return {
-    schemaVersion: 1,
+    schemaVersion: LOG_AUDIT_SCHEMA_VERSION,
     generatedAt: new Date().toISOString(),
+    scan: scanSummary,
     sources,
   };
 }
 
 export function formatLogAuditReport(report: LogAuditReport): string {
+  const scanNote =
+    report.scan.filesSkipped > 0 || report.scan.malformedLines > 0
+      ? `  Skipped: ${report.scan.filesSkipped} unreadable file(s), ${report.scan.malformedLines} malformed line(s).`
+      : null;
   if (report.sources.length === 0) {
-    return "[kvdiff] No Claude Code (~/.claude/projects) or Codex (~/.codex/sessions) JSONL logs found.";
+    const lines = [
+      report.scan.filesFound > 0
+        ? `[kvdiff] Scanned ${report.scan.filesFound} JSONL file(s); no Claude Code or Codex usage records found.`
+        : "[kvdiff] No Claude Code (~/.claude/projects) or Codex (~/.codex/sessions) JSONL logs found.",
+    ];
+    if (scanNote) lines.push(scanNote);
+    return lines.join("\n");
   }
 
-  const lines: string[] = ["[kvdiff] Offline Prompt-Cache Log Audit (list-rate USD estimates)"];
+  const lines: string[] = [
+    `[kvdiff] Offline Prompt-Cache Log Audit (list-rate USD estimates, prices as of ${PRICING_AS_OF})`,
+  ];
+  if (scanNote) lines.push(scanNote);
   for (const s of report.sources) {
     const hitPct = (s.weightedCacheHitRate * 100).toFixed(2);
     lines.push("");
@@ -475,6 +610,14 @@ export function formatLogAuditReport(report: LogAuditReport): string {
     lines.push(
       `  Prefix losses: ${s.lostEvents} of ${s.followupsChecked} follow-ups (${s.lostTokens.toLocaleString("en-US")} lost prefix tok, ${s.lostEventUncachedInputTokens.toLocaleString("en-US")} uncached input tok, est. -$${s.estimatedWastedUsd.toFixed(2)})`
     );
+    if (s.unpricedRequests > 0) {
+      lines.push(
+        `  Note: ${s.unpricedRequests} request(s) without a verified price (${s.unpricedModels.join(", ")}) are left out of the $ estimates.`
+      );
+    }
+    if (s.costUncertainRequests > 0) {
+      lines.push(`  Note: ${s.costUncertainRequests} request(s) priced with an inferred cache-write TTL split.`);
+    }
     const causeEntries = Object.entries(s.byCause).sort((a, b) => b[1].lostTokens - a[1].lostTokens);
     for (const [cause, info] of causeEntries) {
       lines.push(
