@@ -10,6 +10,7 @@ import {
 } from "./api.js";
 import { DiffInspector } from "./DiffInspector.js";
 import { shouldScrollToInspector } from "./layout.js";
+import { startRecoveryProbe } from "./recoveryProbe.js";
 import {
   createTurnsLoader,
   EMPTY_TURNS_VIEW,
@@ -211,8 +212,8 @@ export function App() {
   // switches to the "needs the new startup link" state instead of waiting forever.
   useEffect(() => {
     if (!streamDisconnected || authNeeded) return;
-    const probe = setInterval(() => void loadAll(true), 5_000);
-    return () => clearInterval(probe);
+    // A09: a tick is skipped while any sessions request is still outstanding.
+    return startRecoveryProbe(() => loadAll(true), { intervalMs: 5_000, isBusy: () => sessionsRequest.current !== null });
   }, [streamDisconnected, authNeeded]);
 
   const selectSession = async (id: string) => {

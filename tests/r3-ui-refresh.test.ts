@@ -1,5 +1,65 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { startRecoveryProbe } from "../ui/src/recoveryProbe.js";
 import { mergeSessions, sessionsNeedFollowUp } from "../ui/src/sessionTurns.js";
+import { deferred } from "./helpers/http.js";
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+describe("A09: the recovery poll never cancels its own outstanding load", () => {
+  it("a sessions API that answers after 6 s still completes the recovery", async () => {
+    vi.useFakeTimers();
+    const answers: Array<ReturnType<typeof deferred<void>>> = [];
+    const completed: number[] = [];
+    const load = vi.fn(() => {
+      const d = deferred<void>();
+      answers.push(d);
+      const n = answers.length;
+      return d.promise.then(() => completed.push(n));
+    });
+    const stop = startRecoveryProbe(load, { intervalMs: 5_000 });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(load).toHaveBeenCalledTimes(1);
+    // The API is slow (6 s): the next tick at 10 s must not start (and so cancel) another load.
+    setTimeout(() => answers[0].resolve(), 6_000);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(load).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(completed).toEqual([1]);
+    // Settled: the following tick probes again.
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(load).toHaveBeenCalledTimes(2);
+    stop();
+    answers[1].resolve();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(load).toHaveBeenCalledTimes(2);
+  });
+
+  it("skips ticks while another sessions request (a user refresh) is outstanding", async () => {
+    vi.useFakeTimers();
+    let busy = true;
+    const load = vi.fn(async () => {});
+    const stop = startRecoveryProbe(load, { intervalMs: 5_000, isBusy: () => busy });
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(load).not.toHaveBeenCalled();
+    busy = false;
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(load).toHaveBeenCalledTimes(1);
+    stop();
+  });
+
+  it("a failed load does not stop the poll", async () => {
+    vi.useFakeTimers();
+    const load = vi.fn(async () => {
+      throw new Error("offline");
+    });
+    const stop = startRecoveryProbe(load, { intervalMs: 5_000 });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(load).toHaveBeenCalledTimes(2);
+    stop();
+  });
+});
 
 describe("M16: overlapping live updates trigger one authoritative follow-up refresh", () => {
   const s = (id: string, turnCount: number) => ({ id, turnCount });
