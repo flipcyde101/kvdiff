@@ -455,7 +455,9 @@ function isAllowedInternalRequest(
     }
     if (parsedOrigin.protocol !== "http:") return false;
     const originPort = parsedOrigin.port ? Number(parsedOrigin.port) : 80;
-    if (originPort !== listenerPort || !allowedHostnames.has(normalizeHostLiteral(parsedOrigin.hostname))) {
+    // Same-origin only: the page's origin must be exactly the origin this request was addressed
+    // to (scheme, host and port), not merely another name the listener also answers to.
+    if (originPort !== hostInfo.port || normalizeHostLiteral(parsedOrigin.hostname) !== hostInfo.hostname) {
       return false;
     }
   }
@@ -683,10 +685,33 @@ function resolveUpstreamBase(provider: ProviderKind, opts: ProxyServerOptions): 
   return opts.upstreamOpenAi ?? "https://api.openai.com";
 }
 
+/** Prefix of the UI session cookies (`kvdiff_token_<port>`) of every kvdiff instance. */
+const UI_COOKIE_PREFIX = "kvdiff_token_";
+
+/**
+ * The Cookie header without kvdiff's UI session cookies. Browsers do not separate cookies by port,
+ * so a request can carry the cookie of this and other kvdiff instances; none of them is a provider
+ * credential. Returns null when nothing else is left.
+ */
+function stripUiCookies(value: string | string[]): string | null {
+  const raw = Array.isArray(value) ? value.join("; ") : value;
+  const kept = raw
+    .split(";")
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0 && !part.startsWith(UI_COOKIE_PREFIX));
+  return kept.length > 0 ? kept.join("; ") : null;
+}
+
+/**
+ * Headers forwarded to the provider. kvdiff's own credentials are removed explicitly: the UI
+ * cookies and an `Authorization: Bearer` carrying this launch's UI token never leave the machine.
+ * Provider credentials (x-api-key, x-goog-api-key, any other Authorization) pass through as sent.
+ */
 function buildForwardHeaders(
   incoming: http.IncomingHttpHeaders,
   upstreamUrl: URL,
-  bodyRewritten: boolean
+  bodyRewritten: boolean,
+  uiAccessToken: string
 ): Record<string, string | string[]> {
   const headers: Record<string, string | string[]> = {};
   for (const [k, v] of Object.entries(incoming)) {
@@ -695,6 +720,16 @@ function buildForwardHeaders(
     if (HOP_BY_HOP_HEADERS.has(lower)) continue;
     if (lower === "x-kvdiff-session") continue;
     if (bodyRewritten && (lower === "content-encoding" || lower === "content-length")) continue;
+    if (lower === "cookie") {
+      const kept = stripUiCookies(v);
+      if (kept !== null) headers[k] = kept;
+      continue;
+    }
+    if (lower === "authorization") {
+      const raw = (Array.isArray(v) ? v[0] : v).trim();
+      const bearer = /^Bearer\s+(\S+)$/i.exec(raw);
+      if (bearer && tokensMatch(bearer[1], uiAccessToken)) continue;
+    }
     headers[k] = v;
   }
   headers["host"] = upstreamUrl.host;
@@ -715,11 +750,16 @@ function buildResponseHeaders(incoming: http.IncomingHttpHeaders): Record<string
  * Non-generation traffic (files, batches, embeddings, model lists, anything unknown): stream the
  * request and response straight through with no buffering, size limit, inspection or recording.
  */
-function forwardUnchanged(req: http.IncomingMessage, res: http.ServerResponse, upstreamUrl: URL): void {
+function forwardUnchanged(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  upstreamUrl: URL,
+  uiAccessToken: string
+): void {
   const transport = upstreamUrl.protocol === "https:" ? https : http;
   const upstreamReq = transport.request(
     upstreamUrl,
-    { method: req.method, headers: buildForwardHeaders(req.headers, upstreamUrl, false) },
+    { method: req.method, headers: buildForwardHeaders(req.headers, upstreamUrl, false, uiAccessToken) },
     (upstreamRes) => {
       res.writeHead(upstreamRes.statusCode ?? 502, buildResponseHeaders(upstreamRes.headers));
       upstreamRes.pipe(res);
@@ -984,7 +1024,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
 
       // Everything except a provider's generation routes streams through unbuffered and unrecorded.
       if (req.method !== "POST" || !isGenerationEndpoint(provider, pathname, opts.routePrefix)) {
-        forwardUnchanged(req, res, upstreamUrl);
+        forwardUnchanged(req, res, upstreamUrl, accessToken);
         return;
       }
       // From here until the turn is stored (or the exchange fails) this request is a pending recording.
@@ -1050,7 +1090,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
         }
       }
 
-      const forwardHeaders = buildForwardHeaders(req.headers, upstreamUrl, healed);
+      const forwardHeaders = buildForwardHeaders(req.headers, upstreamUrl, healed, accessToken);
       if (healed) {
         forwardHeaders["content-length"] = String(forwardReqBuf.length);
       }

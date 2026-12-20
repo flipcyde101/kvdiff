@@ -185,13 +185,84 @@ describe("H1: session API requires the per-launch access token", () => {
       Origin: `http://127.0.0.1:${proxy.port + 1}`,
     });
     expect(badOrigin.status).toBe(403);
-    const goodOrigin = await send(proxy.port, "/__kvdiff/api/sessions", {
+    // Origin must be exactly the origin the request was addressed to, not merely another allowed name.
+    const crossName = await send(proxy.port, "/__kvdiff/api/sessions", {
       ...auth,
       Host: `127.0.0.1:${proxy.port}`,
       Origin: `http://localhost:${proxy.port}`,
     });
+    expect(crossName.status).toBe(403);
+    const goodOrigin = await send(proxy.port, "/__kvdiff/api/sessions", {
+      ...auth,
+      Host: `127.0.0.1:${proxy.port}`,
+      Origin: `http://127.0.0.1:${proxy.port}`,
+    });
     expect(goodOrigin.status).toBe(200);
+    const goodLocalhost = await send(proxy.port, "/__kvdiff/api/sessions", {
+      ...auth,
+      Host: `localhost:${proxy.port}`,
+      Origin: `http://localhost:${proxy.port}`,
+    });
+    expect(goodLocalhost.status).toBe(200);
+    const opaque = await send(proxy.port, "/__kvdiff/api/sessions", { ...auth, Host: `127.0.0.1:${proxy.port}`, Origin: "null" });
+    expect(opaque.status).toBe(403);
   });
+
+  it.each(["/v1/messages", "/v1/embeddings"])(
+    "%s: UI credentials never reach the provider, while provider credentials and other cookies survive",
+    async (path) => {
+      const seen: http.IncomingHttpHeaders[] = [];
+      const upstream = http.createServer((req, res) => {
+        seen.push(req.headers);
+        req.resume();
+        req.on("end", () => {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end('{"id":"m","type":"message","usage":{"input_tokens":1,"output_tokens":1}}');
+        });
+      });
+      await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", r));
+      cleanups.push(() => new Promise<void>((r) => upstream.close(() => r())));
+      const upAddr = upstream.address();
+      if (!upAddr || typeof upAddr === "string") throw new Error("no addr");
+      const store = new KvStore(":memory:");
+      cleanups.push(() => store.close());
+      const proxy = await createProxyServer({
+        store,
+        port: 0,
+        heal: false,
+        defaultSessionId: "s-iso",
+        upstreamAnthropic: `http://127.0.0.1:${upAddr.port}`,
+      });
+      cleanups.push(() => proxy.close());
+      const body = '{"model":"claude-sonnet-4-5","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}';
+      const base = { "content-type": "application/json", "anthropic-version": "2023-06-01" };
+      // 1. provider credentials plus the UI cookies a browser would attach (this and another instance's)
+      await fetch(`${proxy.url}${path}`, {
+        method: "POST",
+        headers: {
+          ...base,
+          "x-api-key": "sk-ant-provider",
+          authorization: "Bearer sk-provider-bearer",
+          cookie: `a=1; kvdiff_token_${proxy.port}=${proxy.accessToken}; kvdiff_token_9=x; b=2`,
+        },
+        body,
+      });
+      // 2. the UI token sent as a bearer credential, with only UI cookies
+      await fetch(`${proxy.url}${path}`, {
+        method: "POST",
+        headers: { ...base, authorization: `Bearer ${proxy.accessToken}`, cookie: `kvdiff_token_${proxy.port}=${proxy.accessToken}` },
+        body,
+      });
+      await proxy.drainRecordings(2000);
+      expect(seen).toHaveLength(2);
+      expect(seen[0]["x-api-key"]).toBe("sk-ant-provider");
+      expect(seen[0].authorization).toBe("Bearer sk-provider-bearer");
+      expect(seen[0].cookie).toBe("a=1; b=2");
+      expect(seen[1].authorization).toBeUndefined();
+      expect(seen[1].cookie).toBeUndefined();
+      expect(JSON.stringify(seen)).not.toContain(proxy.accessToken);
+    }
+  );
 
   it("non-loopback binds keep the Host check instead of allowing every Host", async () => {
     const proxy = await startProxy("0.0.0.0");
