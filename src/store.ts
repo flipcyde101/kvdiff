@@ -1893,7 +1893,9 @@ export function keepsCompactionComparison(d: CacheDiagnosis): boolean {
   if (d.kind === "COMPACTED") return true;
   const c = d.compaction;
   if (!c || c.confidence !== "possible") return false;
-  return (c.evidenceGaps ?? []).every((g) => g === "prefix_not_served");
+  // Exactly that one gap: an absent or empty list proves nothing (S03).
+  const gaps = c.evidenceGaps;
+  return gaps !== undefined && gaps.length === 1 && gaps[0] === "prefix_not_served";
 }
 
 /**
