@@ -52,6 +52,21 @@ interface RawSessionAggRow {
   uncached_input_cost_usd: number | null;
 }
 
+export interface PruneSessionsResult {
+  dryRun: boolean;
+  sessionsDeleted: number;
+  turnsDeleted: number;
+  /** Sessions deleted (or, in a dry run, that would be deleted), oldest activity first. */
+  sessions: Array<{ sessionId: string; turnCount: number; lastActivityMs: number }>;
+}
+
+export interface PruneBodiesResult {
+  dryRun: boolean;
+  bodiesCleared: number;
+  /** Turns whose stored body was (or, in a dry run, would be) cleared, grouped by session. */
+  sessions: Array<{ sessionId: string; turnIndexes: number[] }>;
+}
+
 export class KvStore {
   private readonly db: DatabaseSync;
 
@@ -460,20 +475,102 @@ export class KvStore {
     return row ? hydrateTurn(row) : null;
   }
 
-  /** Delete sessions (and their turns) created before `cutoffMs`. */
-  pruneSessionsOlderThan(cutoffMs: number): { sessionsDeleted: number; turnsDeleted: number } {
+  /**
+   * Delete sessions (and their turns) whose latest activity is before `cutoffMs`.
+   * Latest activity is the newest of the session's creation time and its newest turn timestamp,
+   * so an old session that recorded a turn recently is kept in full. With `dryRun`, nothing is
+   * changed and the result lists exactly what a real run would delete.
+   */
+  pruneSessionsOlderThan(cutoffMs: number, opts: { dryRun?: boolean } = {}): PruneSessionsResult {
+    const dryRun = opts.dryRun === true;
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const turnsRes = this.db
-        .prepare("DELETE FROM turns WHERE session_id IN (SELECT id FROM sessions WHERE created_at_ms < ?)")
-        .run(cutoffMs);
-      const sessRes = this.db
-        .prepare("DELETE FROM sessions WHERE created_at_ms < ?")
-        .run(cutoffMs);
-      this.db.exec("COMMIT");
+      const rows = this.db
+        .prepare(`
+          SELECT s.id AS session_id,
+                 COUNT(t.id) AS turn_count,
+                 max(s.created_at_ms, COALESCE(MAX(t.timestamp_ms), s.created_at_ms)) AS last_activity_ms
+          FROM sessions s
+          LEFT JOIN turns t ON t.session_id = s.id
+          GROUP BY s.id
+          HAVING last_activity_ms < ?
+          ORDER BY last_activity_ms ASC, s.id ASC
+        `)
+        .all(cutoffMs) as Array<{ session_id: string; turn_count: number; last_activity_ms: number }>;
+      const sessions = rows.map((r) => ({
+        sessionId: r.session_id,
+        turnCount: Number(r.turn_count),
+        lastActivityMs: Number(r.last_activity_ms),
+      }));
+      let sessionsDeleted = sessions.length;
+      let turnsDeleted = sessions.reduce((n, s) => n + s.turnCount, 0);
+      if (!dryRun && sessions.length > 0) {
+        const ids = JSON.stringify(sessions.map((s) => s.sessionId));
+        const turnsRes = this.db
+          .prepare("DELETE FROM turns WHERE session_id IN (SELECT value FROM json_each(?))")
+          .run(ids);
+        const sessRes = this.db.prepare("DELETE FROM sessions WHERE id IN (SELECT value FROM json_each(?))").run(ids);
+        turnsDeleted = Number(turnsRes.changes ?? 0);
+        sessionsDeleted = Number(sessRes.changes ?? 0);
+      }
+      this.db.exec(dryRun ? "ROLLBACK" : "COMMIT");
+      return { dryRun, sessionsDeleted, turnsDeleted, sessions };
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Clear stored raw request bodies while preserving turn metadata, usage, diagnoses and metrics.
+   * Only turns that still hold a body are ranked, so body-less (privacy-mode or already pruned) turns
+   * never count toward `keepPerSession`. A body is cleared only when it is outside the newest
+   * `keepPerSession` stored bodies of its session AND, if `cutoffMs` is given, its turn timestamp is
+   * before `cutoffMs`. With `dryRun`, nothing is changed and the exact turns are listed.
+   */
+  pruneBodies(opts: { keepPerSession: number; cutoffMs?: number; dryRun?: boolean }): PruneBodiesResult {
+    const dryRun = opts.dryRun === true;
+    const keep = Math.max(0, Math.floor(opts.keepPerSession));
+    const cutoff = opts.cutoffMs ?? null;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const rows = this.db
+        .prepare(`
+          SELECT id, session_id, turn_index FROM (
+            SELECT id, session_id, turn_index, timestamp_ms,
+                   ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY turn_index DESC, id DESC) AS rn
+            FROM turns
+            WHERE length(raw_request_body) > 0 OR COALESCE(length(raw_request_body_gz), 0) > 0
+          )
+          WHERE rn > ? AND (? IS NULL OR timestamp_ms < ?)
+          ORDER BY session_id ASC, turn_index ASC, id ASC
+        `)
+        .all(keep, cutoff, cutoff) as Array<{ id: number; session_id: string; turn_index: number }>;
+
+      const bySession = new Map<string, number[]>();
+      for (const r of rows) {
+        const list = bySession.get(r.session_id) ?? [];
+        list.push(Number(r.turn_index));
+        bySession.set(r.session_id, list);
+      }
+      let bodiesCleared = rows.length;
+      if (!dryRun && rows.length > 0) {
+        const res = this.db
+          .prepare(
+            "UPDATE turns SET raw_request_body = '', raw_request_body_gz = NULL WHERE id IN (SELECT value FROM json_each(?))"
+          )
+          .run(JSON.stringify(rows.map((r) => Number(r.id))));
+        bodiesCleared = Number(res.changes ?? 0);
+      }
+      this.db.exec(dryRun ? "ROLLBACK" : "COMMIT");
       return {
-        sessionsDeleted: Number(sessRes.changes ?? 0),
-        turnsDeleted: Number(turnsRes.changes ?? 0),
+        dryRun,
+        bodiesCleared,
+        sessions: [...bySession].map(([sessionId, turnIndexes]) => ({ sessionId, turnIndexes })),
       };
     } catch (err) {
       try {
@@ -485,22 +582,9 @@ export class KvStore {
     }
   }
 
-  /** Clear stored raw request bodies for older turns while preserving metadata, snippets, and metrics. */
+  /** Back-compat wrapper: keep the newest `keepPerSession` stored bodies per session, no age filter. */
   pruneBodiesKeepRecent(keepPerSession = 2): { bodiesCleared: number } {
-    const res = this.db
-      .prepare(`
-        UPDATE turns
-        SET raw_request_body = '', raw_request_body_gz = NULL
-        WHERE (length(raw_request_body) > 0 OR raw_request_body_gz IS NOT NULL)
-          AND id NOT IN (
-            SELECT id FROM (
-              SELECT id, ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY turn_index DESC, id DESC) AS rn
-              FROM turns
-            ) WHERE rn <= ?
-          )
-      `)
-      .run(Math.max(0, keepPerSession));
-    return { bodiesCleared: Number(res.changes ?? 0) };
+    return { bodiesCleared: this.pruneBodies({ keepPerSession }).bodiesCleared };
   }
 
   vacuum(): void {
