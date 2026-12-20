@@ -35,6 +35,8 @@ import {
 } from "./auth.js";
 
 const DEFAULT_MAX_REQUEST_BYTES = 32 * 1024 * 1024;
+/** How long close() waits for in-flight turn recordings before closing the listener. */
+const DEFAULT_DRAIN_TIMEOUT_MS = 5_000;
 const MINUTE_MS = 60_000;
 
 export interface ProxyServerOptions {
@@ -664,6 +666,12 @@ function forwardUnchanged(req: http.IncomingMessage, res: http.ServerResponse, u
   req.pipe(upstreamReq);
 }
 
+/** Result of waiting for pending turn recordings: drained, or how many were still in progress. */
+export interface DrainResult {
+  drained: boolean;
+  pending: number;
+}
+
 export async function createProxyServer(opts: ProxyServerOptions): Promise<{
   server: http.Server;
   url: string;
@@ -672,7 +680,13 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
   /** Per-launch session API token (cookie or `Authorization: Bearer`). */
   accessToken: string;
   port: number;
-  close: () => Promise<void>;
+  /**
+   * Wait until every in-flight turn recording is stored, at most `timeoutMs` (default 5 s).
+   * Call before reading results (summaries, CI gates) or closing the store.
+   */
+  drainRecordings: (timeoutMs?: number) => Promise<DrainResult>;
+  /** Drains pending recordings (bounded), then stops the listener. */
+  close: (opts?: { drainTimeoutMs?: number }) => Promise<void>;
 }> {
   const host = opts.host ?? "127.0.0.1";
   const accessToken = opts.accessToken ?? generateAccessToken();
@@ -683,6 +697,35 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
   const resolvedUiDir = resolve(opts.uiDir ?? resolveDefaultUiDir());
   const uiDirPrefix = resolvedUiDir.endsWith(sep) ? resolvedUiDir : `${resolvedUiDir}${sep}`;
   const sseClients = new Set<http.ServerResponse>();
+  // Generation requests whose turn is not stored yet. A client can see the end of its response
+  // before kvdiff has decoded, parsed and stored it, so results are read only after a drain.
+  const pendingRecordings = new Set<Promise<void>>();
+  const trackPendingRecording = (): (() => void) => {
+    let finish!: () => void;
+    const pending = new Promise<void>((r) => (finish = r));
+    pendingRecordings.add(pending);
+    let settled = false;
+    return () => {
+      if (settled) return;
+      settled = true;
+      pendingRecordings.delete(pending);
+      finish();
+    };
+  };
+  const drainRecordings = async (timeoutMs = DEFAULT_DRAIN_TIMEOUT_MS): Promise<DrainResult> => {
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    while (pendingRecordings.size > 0) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return { drained: false, pending: pendingRecordings.size };
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([
+        Promise.all([...pendingRecordings]),
+        new Promise<void>((r) => (timer = setTimeout(r, remaining))),
+      ]);
+      clearTimeout(timer);
+    }
+    return { drained: true, pending: 0 };
+  };
   // In-memory rolling cache of the most recent raw body per turnId when --no-store-body is enabled
   const ephemeralBodies = new Map<number, string>();
   const MAX_EPHEMERAL_BODIES = 32;
@@ -741,6 +784,8 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
     res.on("error", () => {
       // swallow client socket reset errors safely
     });
+    // Set for generation requests: marks this request's recording as finished (idempotent).
+    let settleRecording: () => void = () => {};
 
     try {
       const { pathname, search, normalized } = normalizeIncomingUrl(req.url ?? "/");
@@ -852,6 +897,8 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
         forwardUnchanged(req, res, upstreamUrl);
         return;
       }
+      // From here until the turn is stored (or the exchange fails) this request is a pending recording.
+      settleRecording = trackPendingRecording();
 
       const { buf: rawReqBuf, truncated: reqTruncated } = await readStreamToBuffer(req, maxRequestBytes);
       if (reqTruncated) {
@@ -862,6 +909,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
             message: `Request body exceeded kvdiff buffer limit (${maxRequestBytes} bytes).`,
           })
         );
+        settleRecording();
         return;
       }
       const reqDecoded = decodeBody(rawReqBuf, req.headers["content-encoding"], maxRequestBytes);
@@ -918,6 +966,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
       }
 
       const transport = upstreamUrl.protocol === "https:" ? https : http;
+      let gotResponse = false;
       const upstreamReq = transport.request(
         upstreamUrl,
         {
@@ -925,6 +974,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
           headers: forwardHeaders,
         },
         (upstreamRes) => {
+          gotResponse = true;
           const statusCode = upstreamRes.statusCode ?? 502;
           res.writeHead(statusCode, buildResponseHeaders(upstreamRes.headers));
 
@@ -1139,11 +1189,15 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
               }
             } catch (persistErr) {
               process.stderr.write(`[kvdiff] warning: failed to record turn: ${(persistErr as Error).message}\n`);
+            } finally {
+              settleRecording();
             }
           });
 
           upstreamRes.on("close", () => {
             if (!upstreamRes.complete) {
+              // "end" never fires for a cut stream, so nothing is left to record.
+              settleRecording();
               upstreamErrored = true;
               if (!res.destroyed) {
                 res.destroy();
@@ -1175,6 +1229,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
       });
 
       upstreamReq.on("error", (err) => {
+        if (!gotResponse) settleRecording();
         if (!res.headersSent) {
           res.writeHead(502, { "content-type": "application/json" });
           if (!res.writableEnded) {
@@ -1184,12 +1239,17 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
           res.destroy(err);
         }
       });
+      upstreamReq.on("close", () => {
+        // Closed before any response arrived (e.g. the client went away first).
+        if (!gotResponse) settleRecording();
+      });
 
       if (forwardReqBuf.length > 0) {
         upstreamReq.write(forwardReqBuf);
       }
       upstreamReq.end();
     } catch (err) {
+      settleRecording();
       if (!res.headersSent) {
         res.writeHead(500, { "content-type": "application/json" });
       }
@@ -1218,7 +1278,14 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
     url: `http://${formattedHost}:${boundPort}`,
     uiUrl: `http://${uiHost}:${boundPort}/?${TOKEN_QUERY_PARAM}=${accessToken}`,
     accessToken,
-    close: async () => {
+    drainRecordings,
+    close: async (closeOpts?: { drainTimeoutMs?: number }) => {
+      const drain = await drainRecordings(closeOpts?.drainTimeoutMs);
+      if (!drain.drained) {
+        process.stderr.write(
+          `[kvdiff] warning: closing with ${drain.pending} turn recording(s) still in progress; they are not stored.\n`
+        );
+      }
       for (const client of sseClients) {
         client.end();
       }

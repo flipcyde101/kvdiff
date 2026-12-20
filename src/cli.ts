@@ -4,7 +4,7 @@ import { basename, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { KvStore } from "./store.js";
-import { createProxyServer } from "./proxy/server.js";
+import { createProxyServer, type DrainResult } from "./proxy/server.js";
 import { removeAccessTokenFile, writeAccessTokenFile } from "./proxy/auth.js";
 import { seedDemoSession } from "./demo/fixture.js";
 import { runWrappedCommand } from "./launcher/spawn.js";
@@ -172,6 +172,7 @@ CI gate exit codes (wrap mode, when the wrapped command exits 0):
   0  every requested gate passed
   2  a gate failed: a cache break under --fail-on-break, or a measured hit rate below --min-hit-rate
   3  insufficient data: --min-hit-rate had no turn to judge (only warm-ups, or no usage reported)
+     or a turn was still being recorded 10 s after the command exited
   The hit rate is token-weighted over every turn except warm-ups (FIRST_TURN) and turns without
   measured usage. A failure outranks insufficient data; a non-zero command exit is passed through.`);
 }
@@ -456,6 +457,12 @@ export type CiGateStatus = "passed" | "failed" | "insufficient_data";
  * A failure outranks missing data. A non-zero exit from the wrapped command is passed through.
  */
 export const CI_GATE_EXIT_CODES = { failed: 2, insufficient_data: 3 } as const;
+
+/**
+ * Wrap mode: how long to wait after the wrapped command exits for turns still being recorded
+ * (a client can read the end of a streamed response before kvdiff has stored it).
+ */
+export const RECORDING_DRAIN_TIMEOUT_MS = 10_000;
 
 export interface CiGateResult {
   status: CiGateStatus;
@@ -794,6 +801,7 @@ export async function main(
       );
 
       let exitCode = 0;
+      let recordingDrain: DrainResult = { drained: true, pending: 0 };
       let commandErr: unknown;
       let hasCommandErr = false;
       try {
@@ -807,6 +815,14 @@ export async function main(
         hasCommandErr = true;
         commandErr = err;
       } finally {
+        // Turns from the command's last responses can still be in flight; read results only after.
+        recordingDrain = await proxy.drainRecordings(RECORDING_DRAIN_TIMEOUT_MS);
+        if (!recordingDrain.drained) {
+          process.stderr.write(
+            `[kvdiff] warning: ${recordingDrain.pending} turn recording(s) still in progress after ${RECORDING_DRAIN_TIMEOUT_MS} ms; ` +
+              `the summary and CI gates leave them out.\n`
+          );
+        }
         try {
           // Summaries only: the exit summary never needs (or decompresses) request bodies.
           const turns = store.getSessionTurnSummaries(sessionId);
@@ -838,6 +854,12 @@ export async function main(
           exitCode = CI_GATE_EXIT_CODES.failed;
         } else if (gate.status === "insufficient_data") {
           process.stderr.write(`[kvdiff] CI gate: insufficient data: ${gate.reasons.join("; ")}\n`);
+          exitCode = CI_GATE_EXIT_CODES.insufficient_data;
+        } else if (!recordingDrain.drained) {
+          // A pass judged without every turn is not a pass.
+          process.stderr.write(
+            `[kvdiff] CI gate: insufficient data: ${recordingDrain.pending} turn recording(s) did not finish in time\n`
+          );
           exitCode = CI_GATE_EXIT_CODES.insufficient_data;
         }
       }
