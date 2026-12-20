@@ -300,7 +300,8 @@ describe("N4: timestamp matching walks the request once", () => {
       baselineBody: body("09:00:00"),
     });
     expect(res.changes).toEqual(["pinned volatile system timestamp to baseline"]);
-    expect(jsonSpanReadCounts.arrays).toBeLessThanOrEqual(4);
-    expect(jsonSpanReadCounts.objects).toBeLessThanOrEqual(2 * 601 + 20);
+    // One validation pass over the messages (H8), then the two walks: still linear in the length.
+    expect(jsonSpanReadCounts.arrays).toBeLessThanOrEqual(5);
+    expect(jsonSpanReadCounts.objects).toBeLessThanOrEqual(3 * 601 + 20);
   });
 });

@@ -178,6 +178,9 @@ describe("H8: healing only touches supported generation requests", () => {
       ["/v1/responses", `{"model":"gpt-5","input":{"text":"hi"},${tools}}`],
       // legacy completions take no tools and no prompt_cache_key
       ["/v1/completions", `{"model":"gpt-3.5-turbo-instruct","prompt":"hi",${tools}}`],
+      // unsupported message elements (H8): the outer array alone does not make a chat request
+      ["/v1/chat/completions", `{"model":"gpt-5","messages":["hi",{"content":"no role"}],${tools}}`],
+      ["/v1/responses", `{"model":"gpt-5","input":[1,{"role":"user","content":"x"}],${tools}}`],
     ];
     for (const [path, body] of cases) await post(proxy.url, path, Buffer.from(body, "utf8"));
     expect(upstream.seen).toHaveLength(cases.length);

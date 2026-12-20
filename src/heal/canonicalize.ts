@@ -220,23 +220,47 @@ function defaultOperation(provider: ProviderKind, root: JsonObjectSpans): HealOp
   return findMember(root, "messages") ? "openai.chat" : "openai.responses";
 }
 
-/** True when the body has the request shape of `operation` (see HealOperation). */
+/** Whether `span` is an object whose member `key` is a JSON string. */
+function hasStringMember(buf: Buffer, span: JsonSpan, key: string): boolean {
+  if (!isObjectAt(buf, span)) return false;
+  const value = findMember(readObject(buf, span.start), key)?.value;
+  return value !== undefined && readString(buf, value) !== undefined;
+}
+
+/**
+ * True when the body has the request shape of `operation` (see HealOperation), down to its
+ * elements: every chat / Messages message is an object with a string `role`, every Responses input
+ * item an object with a string `role` or `type`, every Gemini content an object. Anything else is
+ * a payload kvdiff does not know, and it is forwarded byte-for-byte.
+ */
 function hasOperationShape(buf: Buffer, root: JsonObjectSpans, operation: HealOperation): boolean {
   const member = (key: string) => findMember(root, key)?.value;
-  const isArr = (span: JsonSpan | undefined) => span !== undefined && isArrayAt(buf, span);
+  const elements = (span: JsonSpan | undefined) => (span !== undefined && isArrayAt(buf, span) ? readArray(buf, span.start).elements : null);
   switch (operation) {
     case "anthropic.messages":
-    case "openai.chat":
-      return isArr(member("messages"));
+    case "openai.chat": {
+      const messages = elements(member("messages"));
+      return messages !== null && messages.every((el) => hasStringMember(buf, el, "role"));
+    }
     case "openai.responses": {
       const input = member("input");
-      return input !== undefined && (isArrayAt(buf, input) || buf[input.start] === 0x22);
+      if (input === undefined) return false;
+      if (buf[input.start] === 0x22) return true;
+      const items = elements(input);
+      return items !== null && items.every((el) => hasStringMember(buf, el, "role") || hasStringMember(buf, el, "type"));
     }
-    case "gemini.generateContent":
-      return isArr(member("contents"));
+    case "gemini.generateContent": {
+      const contents = elements(member("contents"));
+      return contents !== null && contents.every((el) => isObjectAt(buf, el));
+    }
     default:
       return false;
   }
+}
+
+/** A tool definition kvdiff can sort: an object with a non-empty name (`name` or `function.name`). */
+function isNamedDefinition(buf: Buffer, el: JsonSpan): boolean {
+  return isObjectAt(buf, el) && sortKeyOf(buf, el) !== "";
 }
 
 export interface HealOptions {
@@ -359,8 +383,11 @@ type TextSpans = Map<string, JsonSpan>;
 /**
  * System-prompt string spans keyed by their position (`system`, `system.3`, `parts.0`,
  * `instructions`, `messages.2`), found in ONE walk: each relevant array and element is read once.
+ * Only the operation's own fields are read: Chat Completions has leading system/developer
+ * messages, the Responses API has `instructions`. A gateway extension of the other name is not
+ * part of the operation and is never rewritten.
  */
-function systemTextSpans(provider: ProviderKind, buf: Buffer, root: JsonObjectSpans): TextSpans {
+function systemTextSpans(provider: ProviderKind, operation: HealOperation, buf: Buffer, root: JsonObjectSpans): TextSpans {
   const out: TextSpans = new Map();
   const member = (obj: JsonObjectSpans, key: string) => findMember(obj, key)?.value;
   const elementsOf = (span: JsonSpan | undefined) => (span && isArrayAt(buf, span) ? readArray(buf, span.start).elements : []);
@@ -383,9 +410,13 @@ function systemTextSpans(provider: ProviderKind, buf: Buffer, root: JsonObjectSp
     });
     return out;
   }
-  // OpenAI / local-openai: instructions + leading system/developer messages
-  const instructions = member(root, "instructions");
-  if (instructions) out.set("instructions", instructions);
+  // OpenAI / local-openai: Responses `instructions`, or Chat Completions leading system/developer messages
+  if (operation === "openai.responses") {
+    const instructions = member(root, "instructions");
+    if (instructions) out.set("instructions", instructions);
+    return out;
+  }
+  if (operation !== "openai.chat") return out;
   const messages = elementsOf(member(root, "messages"));
   for (let i = 0; i < messages.length; i++) {
     if (!isObjectAt(buf, messages[i])) break;
@@ -404,7 +435,13 @@ function systemTextSpans(provider: ProviderKind, buf: Buffer, root: JsonObjectSp
  * own bytes are replaced; every other byte of the string, escapes included, stays as sent. A
  * value whose bytes are escaped in the current request is left alone.
  */
-function timestampEdits(provider: ProviderKind, curr: Buffer, currRoot: JsonObjectSpans, baselineBody: string): ByteEdit[] {
+function timestampEdits(
+  provider: ProviderKind,
+  operation: HealOperation,
+  curr: Buffer,
+  currRoot: JsonObjectSpans,
+  baselineBody: string
+): ByteEdit[] {
   try {
     JSON.parse(baselineBody);
   } catch {
@@ -416,9 +453,9 @@ function timestampEdits(provider: ProviderKind, curr: Buffer, currRoot: JsonObje
   const baseRoot = readObject(base, baseStart);
   if (hasDuplicateKeys(baseRoot)) return [];
 
-  const baseSpans = systemTextSpans(provider, base, baseRoot);
+  const baseSpans = systemTextSpans(provider, operation, base, baseRoot);
   const edits: ByteEdit[] = [];
-  for (const [key, cSpan] of systemTextSpans(provider, curr, currRoot)) {
+  for (const [key, cSpan] of systemTextSpans(provider, operation, curr, currRoot)) {
     const bSpan = baseSpans.get(key);
     if (!bSpan) continue;
     const currText = readString(curr, cSpan);
@@ -472,7 +509,13 @@ export function healRequestPayload(
     if (options?.sortTools !== false && toolsMember && isArrayAt(rawBody, toolsMember.value)) {
       const toolsArr = readArray(rawBody, toolsMember.value.start);
       // Every tool must be an object (a definition); anything else is not a shape kvdiff sorts.
-      if (toolsArr.elements.length > 0 && toolsArr.elements.every((el) => isObjectAt(rawBody, el))) {
+      // Gemini tool entries hold the declarations; elsewhere each tool needs its own name, so a
+      // built-in tool (`{"type":"web_search"}`) keeps the list as sent.
+      const sortable =
+        provider === "gemini"
+          ? toolsArr.elements.every((el) => isObjectAt(rawBody, el))
+          : toolsArr.elements.every((el) => isNamedDefinition(rawBody, el));
+      if (toolsArr.elements.length > 0 && sortable) {
         if (provider === "gemini") {
           let declCount = 0;
           for (const entry of toolsArr.elements) {
@@ -483,6 +526,7 @@ export function healRequestPayload(
               if (!decls || !isArrayAt(rawBody, decls.value)) continue;
               const declArr = readArray(rawBody, decls.value.start);
               if (declArr.elements.length === 0) continue;
+              if (!declArr.elements.every((el) => isNamedDefinition(rawBody, el))) continue;
               const bytes = reorderPlain(rawBody, declArr);
               if (bytes) {
                 edits.push({ start: declArr.start, end: declArr.end, bytes });
@@ -503,7 +547,7 @@ export function healRequestPayload(
     }
 
     if (options?.healTimestamps && options.baselineBody) {
-      const tsEdits = timestampEdits(provider, rawBody, root, options.baselineBody);
+      const tsEdits = timestampEdits(provider, operation, rawBody, root, options.baselineBody);
       if (tsEdits.length > 0) {
         edits.push(...tsEdits);
         changes.push("pinned volatile system timestamp to baseline");
