@@ -27,17 +27,19 @@ function expectRates(actual: ModelRates, expected: FixtureRates, label: string):
 }
 
 function checkFixture(rows: FixtureModel[], provider: "anthropic" | "openai" | "gemini"): void {
+  // The fixture records the rate card on its date; scheduled changes after it are tested apart.
+  const atMs = Date.parse(`${FIXTURE_AS_OF}T12:00:00Z`);
   for (const row of rows) {
-    const short = lookupModelPricingInfo(row.model, provider, { promptTokens: 1_000 });
+    const short = lookupModelPricingInfo(row.model, provider, { promptTokens: 1_000, atMs });
     expect(short.known, `${row.model} known`).toBe(true);
     expect(short.tier).toBe("standard");
     expect(OFFICIAL_SOURCES).toContain(short.source);
     expectRates(short.rates, row.standard, row.model);
     if (row.long && row.longAbove) {
-      const atThreshold = lookupModelPricingInfo(row.model, provider, { promptTokens: row.longAbove });
+      const atThreshold = lookupModelPricingInfo(row.model, provider, { promptTokens: row.longAbove, atMs });
       expect(atThreshold.tier, `${row.model} at threshold`).toBe("standard");
       expectRates(atThreshold.rates, row.standard, `${row.model}@${row.longAbove}`);
-      const above = lookupModelPricingInfo(row.model, provider, { promptTokens: row.longAbove + 1 });
+      const above = lookupModelPricingInfo(row.model, provider, { promptTokens: row.longAbove + 1, atMs });
       expect(above.tier, `${row.model} above threshold`).toBe("long-context");
       expectRates(above.rates, row.long, `${row.model}@${row.longAbove + 1}`);
     }
