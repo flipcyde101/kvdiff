@@ -249,3 +249,238 @@ describe("H4: baseline candidates are constrained by provider, key and history c
     store.close();
   });
 });
+
+const responsesUsage = { input_tokens: 2_000, input_tokens_details: { cached_tokens: 0 }, output_tokens: 5 };
+
+/** The mock names each response after the request's input text: input "A1" -> id "resp_A1". */
+function inputMarker(body: Record<string, unknown>): string {
+  const input = body.input;
+  if (typeof input === "string") return input;
+  if (Array.isArray(input)) {
+    const last = input[input.length - 1] as { content?: unknown };
+    return String(last?.content ?? "");
+  }
+  return "none";
+}
+
+describe("M6: Responses API lineage and request-start ordering", () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+  afterEach(async () => {
+    while (cleanups.length > 0) await cleanups.pop()!();
+  });
+
+  async function startProxy(opts: {
+    session: string;
+    healCacheKey?: boolean;
+    delayFor?: (body: Record<string, unknown>) => number;
+    stream?: boolean;
+  }) {
+    const upstream = await startMockUpstream(async (req, res) => {
+      const body = await readJson(req);
+      const delay = opts.delayFor?.(body) ?? 0;
+      if (delay > 0) await new Promise((r) => setTimeout(r, delay));
+      const id = `resp_${inputMarker(body)}`;
+      if (opts.stream) {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(`event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id, status: "in_progress" } })}\n\n`);
+        res.write(`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "hi" })}\n\n`);
+        res.end(`data: ${JSON.stringify({ type: "response.completed", response: { id, status: "completed", usage: responsesUsage } })}\n\n`);
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ id, object: "response", model: "gpt-5", usage: responsesUsage }));
+    });
+    cleanups.push(() => closeServer(upstream.server));
+    const store = new KvStore(":memory:");
+    cleanups.push(() => store.close());
+    const proxy = await createProxyServer({
+      store,
+      port: 0,
+      heal: false,
+      healCacheKey: opts.healCacheKey,
+      defaultSessionId: opts.session,
+      upstreamOpenAi: upstream.url,
+    });
+    cleanups.push(() => proxy.close());
+    const post = (body: Record<string, unknown>) =>
+      fetch(`${proxy.url}/v1/responses`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "gpt-5", instructions: "be brief", ...body }),
+      }).then((r) => r.text());
+    return { store, post };
+  }
+
+  const prevOf = (store: KvStore, session: string, marker: string): number | null | undefined =>
+    turnFor(store, session, `"${marker}"`).diagnosis.prevTurnIndex;
+  const indexOf = (store: KvStore, session: string, marker: string): number =>
+    turnFor(store, session, `"${marker}"`).turnIndex;
+
+  it.each([false, true])("resolves previous_response_id to the turn that produced it (streaming %s)", async (stream) => {
+    const session = `s-resp-${stream}`;
+    const { store, post } = await startProxy({ session, stream });
+    await post({ input: "A1" });
+    await waitForTurns(store, session, 1);
+    await post({ input: "B1" });
+    await waitForTurns(store, session, 2);
+    await post({ previous_response_id: "resp_A1", input: "A2" });
+    await waitForTurns(store, session, 3);
+    await post({ previous_response_id: "resp_B1", input: "B2" });
+    await waitForTurns(store, session, 4);
+    await post({ previous_response_id: "resp_A2", input: "A3" });
+    await waitForTurns(store, session, 5);
+    await post({ previous_response_id: "resp_gone", input: "X" });
+    await waitForTurns(store, session, 6);
+
+    expect(turnFor(store, session, '"A1"').responseId).toBe("resp_A1");
+    expect(prevOf(store, session, "A2")).toBe(indexOf(store, session, "A1"));
+    expect(prevOf(store, session, "B2")).toBe(indexOf(store, session, "B1"));
+    expect(prevOf(store, session, "A3")).toBe(indexOf(store, session, "A2"));
+    // An unknown parent is not guessed from another chain.
+    expect(turnFor(store, session, '"X"').diagnosis.kind).toBe("FIRST_TURN");
+  });
+
+  it("isolates concurrent subagents: interleaved, reverse completion, generated keys, distinct parent chains", async () => {
+    const session = "s-concurrent";
+    // A's follow-up is slow and B's is fast, so B completes first although A was sent first.
+    const { store, post } = await startProxy({
+      session,
+      healCacheKey: true,
+      delayFor: (b) => (inputMarker(b) === "A2" ? 150 : 0),
+    });
+    await Promise.all([post({ input: "A1" }), post({ input: "B1" })]);
+    await waitForTurns(store, session, 2);
+    const a2 = post({ previous_response_id: "resp_A1", input: "A2" });
+    await new Promise((r) => setTimeout(r, 20));
+    const b2 = post({ previous_response_id: "resp_B1", input: "B2" });
+    await Promise.all([a2, b2]);
+    await waitForTurns(store, session, 4);
+    // Full-history follow-ups of both chains, sent together.
+    await Promise.all([
+      post({ input: [{ role: "user", content: "A1" }, { role: "assistant", content: "x" }, { role: "user", content: "A9" }] }),
+      post({ input: [{ role: "user", content: "B1" }, { role: "assistant", content: "x" }, { role: "user", content: "B9" }] }),
+    ]);
+    await waitForTurns(store, session, 6);
+
+    expect(indexOf(store, session, "B2")).toBeLessThan(indexOf(store, session, "A2")); // completion order reversed
+    expect(prevOf(store, session, "A2")).toBe(indexOf(store, session, "A1"));
+    expect(prevOf(store, session, "B2")).toBe(indexOf(store, session, "B1"));
+    expect(prevOf(store, session, "A9")).toBe(indexOf(store, session, "A1"));
+    expect(prevOf(store, session, "B9")).toBe(indexOf(store, session, "B1"));
+  });
+
+  it("orders baseline candidates by request start, not completion", async () => {
+    const session = "s-start-order";
+    const upstream = await startMockUpstream(async (req, res) => {
+      const body = await readJson(req);
+      const msgs = body.messages as Array<{ content: string }>;
+      if (msgs[msgs.length - 1].content === "slow") await new Promise((r) => setTimeout(r, 150));
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ id: "msg_1", model: "c", usage: { input_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 1 } }));
+    });
+    cleanups.push(() => closeServer(upstream.server));
+    const store = new KvStore(":memory:");
+    cleanups.push(() => store.close());
+    const proxy = await createProxyServer({ store, port: 0, heal: false, defaultSessionId: session, upstreamAnthropic: upstream.url });
+    cleanups.push(() => proxy.close());
+    const post = (last: string) =>
+      fetch(`${proxy.url}/v1/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" },
+        body: JSON.stringify({
+          model: "c",
+          messages: [{ role: "user", content: "root" }, { role: "assistant", content: "a" }, { role: "user", content: last }],
+        }),
+      }).then((r) => r.text());
+    await fetch(`${proxy.url}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" },
+      body: JSON.stringify({ model: "c", messages: [{ role: "user", content: "root" }] }),
+    }).then((r) => r.text());
+    await waitForTurns(store, session, 1);
+    const slow = post("slow");
+    await new Promise((r) => setTimeout(r, 30));
+    const fast = post("fast");
+    await Promise.all([slow, fast]);
+    await waitForTurns(store, session, 3);
+    // "fast" was sent after "slow" started, so it cannot be the cached prefix "slow" was sent with.
+    expect(turnFor(store, session, '"slow"').diagnosis.prevTurnIndex).toBe(1);
+    expect(turnFor(store, session, '"slow"').responseId).toBe("msg_1");
+  });
+});
+
+describe("M6: migration keeps lineage working after reopen", () => {
+  it("migrates a v0.1.2 database, backfills fingerprints and resolves continuations after reopening", () => {
+    const dir = mkdtempSync(join(tmpdir(), "kvdiff-m6-"));
+    try {
+      const dbPath = join(dir, "legacy.db");
+      const legacy = new DatabaseSync(dbPath);
+      legacy.exec(`
+        CREATE TABLE sessions (id TEXT PRIMARY KEY, label TEXT NOT NULL, command TEXT,
+          healed INTEGER NOT NULL DEFAULT 0, created_at_ms INTEGER NOT NULL);
+        CREATE TABLE turns (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, turn_index INTEGER NOT NULL,
+          timestamp_ms INTEGER NOT NULL, provider TEXT NOT NULL, endpoint TEXT NOT NULL, model TEXT NOT NULL,
+          status_code INTEGER NOT NULL, latency_ms INTEGER NOT NULL, healed INTEGER NOT NULL DEFAULT 0,
+          heal_changes_json TEXT NOT NULL, usage_json TEXT NOT NULL, cost_usd REAL NOT NULL,
+          cache_hit_rate REAL NOT NULL, wasted_usd REAL NOT NULL, break_kind TEXT NOT NULL,
+          diagnosis_json TEXT NOT NULL, raw_request_body TEXT NOT NULL);
+        INSERT INTO sessions VALUES ('old', 'legacy', NULL, 0, 1700000000000);
+        INSERT INTO turns VALUES (1, 'old', 1, 1700000000000, 'anthropic', '/v1/messages', 'claude-sonnet-4-5',
+          200, 120, 0, '[]', '{"inputTokens":100,"cacheReadTokens":0,"cacheWriteTokens":0,"outputTokens":10,"totalPromptTokens":100}',
+          0.001, 0, 0, 'FIRST_TURN',
+          '{"kind":"FIRST_TURN","byteOffset":null,"jsonPath":null,"prevSnippet":"","currSnippet":"","summary":"ok","wastedUsd":0,"cacheHitRate":0}',
+          '{"model":"claude-sonnet-4-5","system":"legacy sys","messages":[{"role":"user","content":"legacy question"}]}');
+        INSERT INTO turns VALUES (2, 'old', 2, 1700000001000, 'anthropic', '/v1/messages', 'claude-sonnet-4-5',
+          200, 120, 0, '[]', '{"inputTokens":100,"cacheReadTokens":0,"cacheWriteTokens":0,"outputTokens":10,"totalPromptTokens":100}',
+          0.001, 0, 0, 'FIRST_TURN',
+          '{"kind":"FIRST_TURN","byteOffset":null,"jsonPath":null,"prevSnippet":"","currSnippet":"","summary":"ok","wastedUsd":0,"cacheHitRate":0}',
+          '{"model":"claude-sonnet-4-5","system":"legacy sys","messages":[{"role":"user","content":"helper task"}]}');
+      `);
+      legacy.close();
+
+      const first = new KvStore(dbPath);
+      const cols = (first as unknown as { db: DatabaseSync }).db.prepare("PRAGMA table_info(turns)").all() as Array<{ name: string }>;
+      expect(cols.map((c) => c.name)).toEqual(expect.arrayContaining(["response_id", "previous_response_id", "request_started_ms"]));
+      // Record a Responses turn with its response id, then close.
+      const raw = JSON.stringify({ model: "gpt-5", input: "fresh" });
+      first.recordTurn({
+        sessionId: "old",
+        turnIndex: 3,
+        timestampMs: 1700000002000,
+        requestStartedMs: 1700000001500,
+        responseId: "resp_fresh",
+        provider: "openai",
+        endpoint: "/v1/responses",
+        model: "gpt-5",
+        statusCode: 200,
+        latencyMs: 1,
+        healed: false,
+        healChanges: [],
+        usage: { inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 1, totalPromptTokens: 10 },
+        costUsd: 0,
+        diagnosis: { kind: "FIRST_TURN", byteOffset: null, jsonPath: null, prevSnippet: "", currSnippet: "", summary: "", wastedUsd: 0, cacheHitRate: 0 },
+        rawRequestBody: raw,
+      });
+      first.close();
+
+      const reopened = new KvStore(dbPath);
+      // The legacy conversation continues: matched by its backfilled first-user hash, not the helper.
+      const cont = fp("anthropic", {
+        model: "claude-sonnet-4-5",
+        system: "legacy sys",
+        messages: [{ role: "user", content: "legacy question" }, { role: "assistant", content: "a" }, { role: "user", content: "more" }],
+      });
+      expect(reopened.findBaselineTurn("old", "anthropic", cont)?.turnIndex).toBe(1);
+      // The stored response id survives the reopen and resolves a continuation.
+      const next = fp("openai", { model: "gpt-5", previous_response_id: "resp_fresh", input: "again" });
+      const parent = reopened.findBaselineTurn("old", "openai", next);
+      expect(parent?.turnIndex).toBe(3);
+      expect(parent?.responseId).toBe("resp_fresh");
+      expect(parent?.requestStartedMs).toBe(1700000001500);
+      reopened.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

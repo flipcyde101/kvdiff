@@ -6,6 +6,11 @@ export interface ConversationFingerprint {
   firstUserHash: string | null;
   systemHash: string | null;
   messageCount: number;
+  /**
+   * OpenAI Responses API `previous_response_id`: the server keeps the history, so this names the
+   * parent turn explicitly. Absent or null for every other request shape.
+   */
+  previousResponseId?: string | null;
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -128,8 +133,14 @@ export function extractConversationFingerprint(
     }
     const systemHash = sysParts.length > 0 ? hashValue(sysParts) : null;
 
-    if (typeof parsed.previous_response_id === "string") {
-      return { explicitKey, firstUserHash: null, systemHash, messageCount: 1 };
+    if (typeof parsed.previous_response_id === "string" && parsed.previous_response_id.length > 0) {
+      return {
+        explicitKey,
+        firstUserHash: null,
+        systemHash,
+        messageCount: 1,
+        previousResponseId: parsed.previous_response_id,
+      };
     }
     if (Array.isArray(input)) {
       const nonSys = input.slice(sysEnd);
@@ -137,9 +148,11 @@ export function extractConversationFingerprint(
       return { explicitKey, firstUserHash, systemHash, messageCount: nonSys.length };
     }
     if (typeof input === "string") {
+      // `input: "hi"` is shorthand for one user message; hash it like `[{ role: "user", content: "hi" }]`
+      // so a later full-history request of the same conversation links back to it.
       return {
         explicitKey,
-        firstUserHash: input.length > 0 ? hashValue(input) : null,
+        firstUserHash: input.length > 0 ? hashValue({ role: "user", content: input }) : null,
         systemHash,
         messageCount: 1,
       };

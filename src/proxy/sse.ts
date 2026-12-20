@@ -3,6 +3,7 @@ import type { ProviderKind, TokenUsage } from "../types.js";
 import { createAnthropicUsageAccumulator, type UsageAccumulator } from "../providers/anthropic.js";
 import { createOpenAiUsageAccumulator } from "../providers/openai.js";
 import { createGeminiUsageAccumulator } from "../providers/gemini.js";
+import { ResponseIdTracker } from "../providers/response-id.js";
 
 const MAX_SSE_BUFFER_CHARS = 4 * 1024 * 1024;
 
@@ -75,6 +76,7 @@ export class SseTeeParser {
 export class StreamingUsageSseParser {
   private readonly accumulator: UsageAccumulator;
   private readonly parser: SseTeeParser;
+  private readonly ids = new ResponseIdTracker();
 
   constructor(provider: ProviderKind) {
     if (provider === "anthropic") {
@@ -84,7 +86,15 @@ export class StreamingUsageSseParser {
     } else {
       this.accumulator = createOpenAiUsageAccumulator();
     }
-    this.parser = new SseTeeParser((ev) => this.accumulator.push(ev));
+    this.parser = new SseTeeParser((ev) => {
+      this.accumulator.push(ev);
+      this.ids.push(ev);
+    });
+  }
+
+  /** First provider response ID seen in the stream (see providers/response-id.ts). */
+  get responseId(): string | null {
+    return this.ids.responseId;
   }
 
   push(chunk: Buffer): void {

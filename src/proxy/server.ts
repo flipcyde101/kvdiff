@@ -24,6 +24,7 @@ import { extractConversationFingerprint } from "../diff/thread.js";
 import { acceptsPromptCacheKey, healRequestPayload } from "../heal/canonicalize.js";
 import { estimateCost } from "../pricing.js";
 import { StreamingUsageSseParser } from "./sse.js";
+import { extractResponseId } from "../providers/response-id.js";
 import {
   buildAccessCookie,
   generateAccessToken,
@@ -710,7 +711,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
         let baselineBody: string | undefined;
         if (opts.healTimestamps) {
           const preFp = extractConversationFingerprint(provider, inspectReqBuf);
-          const baselineTurn = opts.store.findBaselineTurn(sessionId, provider, preFp);
+          const baselineTurn = opts.store.findBaselineTurn(sessionId, provider, preFp, { startedAtMs: startedAt });
           if (baselineTurn) {
             baselineBody = baselineTurn.rawRequestBody || ephemeralBodies.get(baselineTurn.id);
           }
@@ -829,8 +830,10 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
               }
 
               let usage: TokenUsage;
+              let responseId: string | null = null;
               if (sseParser) {
                 usage = sseParser.finishUsage();
+                responseId = sseParser.responseId;
               } else {
                 const rawResp = decompressIfNeeded(
                   Buffer.concat(respChunks),
@@ -844,6 +847,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
                   parsedPayload = null;
                 }
                 usage = parseProviderUsage(provider, parsedPayload);
+                responseId = extractResponseId(parsedPayload);
               }
 
               const currObj = safeParseJsonObject(recordedReqBuf);
@@ -883,6 +887,8 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
                     sessionId,
                     turnIndex,
                     timestampMs: nowMs,
+                    requestStartedMs: startedAt,
+                    responseId,
                     provider,
                     endpoint: pathname,
                     model,
@@ -896,7 +902,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
                     rawRequestBody: rawBodyStr,
                   };
                 },
-                { storeBody: !opts.noStoreBody, ttl1h }
+                { storeBody: !opts.noStoreBody, ttl1h, requestStartedMs: startedAt }
               );
 
               if (opts.noStoreBody) {

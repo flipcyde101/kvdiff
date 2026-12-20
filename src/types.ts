@@ -119,6 +119,13 @@ export interface TurnRecord {
   costStatus?: CostStatus;
   diagnosis: CacheDiagnosis;
   rawRequestBody: string;
+  /**
+   * When the request reached kvdiff (ms). Baselines are ordered by request start, so overlapping
+   * requests are compared in the order they were sent. Absent on rows recorded before kvdiff 0.2.
+   */
+  requestStartedMs?: number;
+  /** Provider response ID (OpenAI `resp_...`/`chatcmpl-...`, Anthropic `msg_...`, Gemini responseId). */
+  responseId?: string | null;
 }
 
 /** Lightweight turn representation returned to the UI and SSE stream (excludes rawRequestBody). */

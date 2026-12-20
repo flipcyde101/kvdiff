@@ -27,6 +27,9 @@ interface RawTurnSummaryRow {
   /** NULL only for a row written by an older kvdiff after this database was migrated: legacy. */
   cost_status: string | null;
   diagnosis_json: string;
+  /** NULL on rows recorded before request-start tracking. */
+  request_started_ms?: number | null;
+  response_id?: string | null;
 }
 
 interface RawTurnRow extends RawTurnSummaryRow {
@@ -38,6 +41,11 @@ interface RawTurnRow extends RawTurnSummaryRow {
  * Hit-rate turns: every turn except warm-ups (any FIRST_TURN, not only session turn 1, so a cold
  * helper conversation does not count as a miss) and turns without measured usage.
  */
+/** Turn columns every hydrated TurnSummary needs (no request body). */
+const TURN_COLUMNS = `id, session_id, turn_index, timestamp_ms, provider, endpoint, model,
+        status_code, latency_ms, healed, heal_changes_json, usage_json,
+        cost_usd, cost_status, diagnosis_json, request_started_ms, response_id`;
+
 const HIT_RATE_TURN = "t.break_kind NOT IN ('FIRST_TURN', 'USAGE_UNAVAILABLE')";
 
 /** A turn's cost status; rows from before cost status existed are legacy. NULL for the empty LEFT JOIN row. */
@@ -168,6 +176,9 @@ export class KvStore {
         cache_write_cost_usd REAL NOT NULL DEFAULT 0,
         uncached_input_cost_usd REAL NOT NULL DEFAULT 0,
         cost_status TEXT,
+        response_id TEXT,
+        previous_response_id TEXT,
+        request_started_ms INTEGER,
         FOREIGN KEY (session_id) REFERENCES sessions(id)
       );
 
@@ -222,6 +233,17 @@ export class KvStore {
         "UPDATE turns SET cost_status = CASE WHEN provider = 'local-openai' THEN 'local' ELSE 'legacy' END WHERE cost_status IS NULL;"
       );
     }
+    // Lineage (kvdiff 0.2): provider response IDs, Responses API parents and request start times.
+    // Nullable, so rows from older versions stay valid; they order by completion time instead.
+    if (!existing.has("response_id")) {
+      this.db.exec("ALTER TABLE turns ADD COLUMN response_id TEXT;");
+    }
+    if (!existing.has("previous_response_id")) {
+      this.db.exec("ALTER TABLE turns ADD COLUMN previous_response_id TEXT;");
+    }
+    if (!existing.has("request_started_ms")) {
+      this.db.exec("ALTER TABLE turns ADD COLUMN request_started_ms INTEGER;");
+    }
     const version = Number((this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version);
     if (version < 1) {
       // Older builds stored the key --heal-cache-key injected (kvdiff-<session>) as the conversation's
@@ -230,6 +252,10 @@ export class KvStore {
       this.db.exec("UPDATE turns SET explicit_key = NULL WHERE healed = 1 AND explicit_key = 'kvdiff-' || session_id;");
       this.db.exec("PRAGMA user_version = 1;");
     }
+    if (version < 2) {
+      this.backfillFingerprints();
+      this.db.exec("PRAGMA user_version = 2;");
+    }
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_turns_session_first_user
         ON turns (session_id, first_user_hash, turn_index DESC);
@@ -237,7 +263,41 @@ export class KvStore {
         ON turns (session_id, explicit_key, turn_index DESC);
       CREATE INDEX IF NOT EXISTS idx_turns_session_system_hash
         ON turns (session_id, provider, system_hash, turn_index DESC);
+      CREATE INDEX IF NOT EXISTS idx_turns_session_response_id
+        ON turns (session_id, response_id);
     `);
+  }
+
+  /**
+   * Rows from kvdiff 0.1.x got null fingerprints when the columns were added, so a resumed
+   * historical conversation looked like a new one. Recompute them from the stored body where there
+   * is one. Runs once (user_version 2).
+   */
+  private backfillFingerprints(): void {
+    const rows = this.db
+      .prepare(`
+        SELECT id, provider, raw_request_body, raw_request_body_gz FROM turns
+        WHERE first_user_hash IS NULL AND system_hash IS NULL AND explicit_key IS NULL AND message_count = 0
+          AND (length(raw_request_body) > 0 OR COALESCE(length(raw_request_body_gz), 0) > 0)
+      `)
+      .all() as unknown as Array<{ id: number; provider: string; raw_request_body: string; raw_request_body_gz: Uint8Array | null }>;
+    if (rows.length === 0) return;
+    const update = this.db.prepare(
+      "UPDATE turns SET explicit_key = ?, first_user_hash = ?, system_hash = ?, message_count = ?, previous_response_id = ? WHERE id = ?"
+    );
+    this.db.exec("BEGIN");
+    try {
+      for (const r of rows) {
+        const body = decodeStoredBody(r.raw_request_body, r.raw_request_body_gz);
+        if (body === null || body.length === 0) continue;
+        const fp = extractConversationFingerprint(r.provider as ProviderKind, Buffer.from(body, "utf8"));
+        update.run(fp.explicitKey, fp.firstUserHash, fp.systemHash, fp.messageCount, fp.previousResponseId ?? null, r.id);
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
   }
 
   createSession(meta: { id?: string; label: string; command?: string; healed: boolean; createdAtMs?: number }): SessionSummary {
@@ -314,8 +374,9 @@ export class KvStore {
         cost_usd, cache_hit_rate, wasted_usd, break_kind, diagnosis_json,
         raw_request_body, raw_request_body_gz,
         explicit_key, first_user_hash, system_hash, message_count,
-        cache_read_cost_usd, cache_write_cost_usd, uncached_input_cost_usd, cost_status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        cache_read_cost_usd, cache_write_cost_usd, uncached_input_cost_usd, cost_status,
+        response_id, previous_response_id, request_started_ms
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const res = stmt.run(
       turn.sessionId,
@@ -344,7 +405,10 @@ export class KvStore {
       costKnown ? costBreakdown.cacheReadCostUsd : 0,
       costKnown ? costBreakdown.cacheWriteCostUsd : 0,
       costKnown ? costBreakdown.inputCostUsd : 0,
-      costStatus
+      costStatus,
+      turn.responseId ?? null,
+      fp.previousResponseId ?? null,
+      turn.requestStartedMs ?? null
     );
 
     return {
@@ -365,11 +429,13 @@ export class KvStore {
     provider: ProviderKind,
     fingerprint: ConversationFingerprint,
     buildTurn: (prevTurn: TurnRecord | null, turnIndex: number) => Omit<TurnRecord, "id">,
-    options?: { storeBody?: boolean; ttl1h?: boolean }
+    options?: { storeBody?: boolean; ttl1h?: boolean; requestStartedMs?: number }
   ): TurnRecord {
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const prevTurn = this.findBaselineTurn(sessionId, provider, fingerprint);
+      const prevTurn = this.findBaselineTurn(sessionId, provider, fingerprint, {
+        startedAtMs: options?.requestStartedMs,
+      });
       const turnIndex = this.getNextTurnIndex(sessionId);
       const built = buildTurn(prevTurn, turnIndex);
       const saved = this.recordTurn(built, fingerprint, options);
@@ -385,54 +451,69 @@ export class KvStore {
     }
   }
 
+  /**
+   * Pick the earlier turn this request should be compared with. Rules, in order:
+   *
+   * 0. Candidates: same session and provider, successful (2xx) and with measured usage, and whose
+   *    request started no later than this one (`startedAtMs`), newest request start first, so
+   *    overlapping requests are compared in the order they were sent, not the order they finished.
+   * 1. A Responses API continuation (`previous_response_id`) is compared with the turn whose
+   *    response has that ID, and with nothing else: an unknown parent is not guessed from another
+   *    chain.
+   * 2. Otherwise only turns with the same client cache key qualify (null-safe: a keyed request never
+   *    matches another key's or an unkeyed turn, and back). Keys kvdiff injects are never stored.
+   * 3. Same first user message, and the candidate is a prefix-compatible ancestor (no more messages
+   *    than this request). Links follow-ups, volatile system prompts and model switches while
+   *    isolating concurrent subagents and helper calls.
+   * 4. Empty-history requests (e.g. `messages: []`) match by system prompt, else the latest
+   *    empty-history turn.
+   * 5. A multi-message request whose first message was compacted or rewritten matches by system
+   *    prompt. A single-message request with a new first message is a fresh conversation.
+   */
   findBaselineTurn(
     sessionId: string,
     provider: ProviderKind,
-    fp: ConversationFingerprint
+    fp: ConversationFingerprint,
+    opts: { startedAtMs?: number } = {}
   ): TurnRecord | null {
-    // Every candidate: same session and provider, a successful measured turn, and the same client
-    // cache key (null-safe: a keyed request never matches another key's or an unkeyed turn, and
-    // back). Only client-supplied keys are stored; a key kvdiff injects is routing, not identity.
+    const started = "COALESCE(request_started_ms, timestamp_ms)";
+    const startedBefore = opts.startedAtMs !== undefined ? `AND ${started} <= ${Math.floor(opts.startedAtMs)}` : "";
     const selectPrefix = `
-      SELECT
-        id, session_id, turn_index, timestamp_ms, provider, endpoint, model,
-        status_code, latency_ms, healed, heal_changes_json, usage_json,
-        cost_usd, cost_status, diagnosis_json, raw_request_body, raw_request_body_gz
+      SELECT ${TURN_COLUMNS}, raw_request_body, raw_request_body_gz
       FROM turns
       WHERE session_id = ? AND provider = ? AND status_code >= 200 AND status_code < 300
-        AND break_kind != 'USAGE_UNAVAILABLE'
-        AND explicit_key IS ?
+        AND break_kind != 'USAGE_UNAVAILABLE' ${startedBefore}
     `;
-    const order = "ORDER BY turn_index DESC, id DESC LIMIT 1";
-    const base = [sessionId, provider, fp.explicitKey] as const;
-    const first = (where: string, ...params: Array<string | number>): TurnRecord | null => {
-      const row = this.db.prepare(`${selectPrefix} ${where} ${order}`).get(...base, ...params) as unknown as
+    const order = `ORDER BY ${started} DESC, id DESC LIMIT 1`;
+    const first = (where: string, ...params: Array<string | number | null>): TurnRecord | null => {
+      const row = this.db.prepare(`${selectPrefix} ${where} ${order}`).get(sessionId, provider, ...params) as unknown as
         | RawTurnRow
         | undefined;
       return row ? hydrateTurn(row) : null;
     };
 
-    // 1. Same first user message, and the candidate is a prefix-compatible ancestor (no more
-    //    messages than this request). Links follow-ups, volatile system prompts and model switches
-    //    while isolating concurrent subagents and helper calls.
+    if (fp.previousResponseId) {
+      return first("AND response_id = ?", fp.previousResponseId);
+    }
+
+    const keyed = (where: string, ...params: Array<string | number>): TurnRecord | null =>
+      first(`AND explicit_key IS ? ${where}`, fp.explicitKey, ...params);
+
     if (fp.firstUserHash) {
-      const hit = first("AND first_user_hash = ? AND message_count <= ?", fp.firstUserHash, fp.messageCount);
+      const hit = keyed("AND first_user_hash = ? AND message_count <= ?", fp.firstUserHash, fp.messageCount);
       if (hit) return hit;
     }
 
-    // 2. Empty-history requests (e.g. messages: []).
     if (!fp.firstUserHash) {
       if (fp.systemHash) {
-        const hit = first("AND system_hash = ?", fp.systemHash);
+        const hit = keyed("AND system_hash = ?", fp.systemHash);
         if (hit) return hit;
       }
-      return first("AND first_user_hash IS NULL");
+      return keyed("AND first_user_hash IS NULL");
     }
 
-    // 3. Multi-turn continuation whose first message was compacted/rewritten while keeping the same system prompt.
-    //    Single-message turns with a new firstUserHash are treated as fresh conversations (e.g. subagents).
     if (fp.systemHash && fp.messageCount > 1) {
-      return first("AND system_hash = ?", fp.systemHash);
+      return keyed("AND system_hash = ?", fp.systemHash);
     }
 
     return null;
@@ -489,9 +570,7 @@ export class KvStore {
     const rows = this.db
       .prepare(`
         SELECT
-          id, session_id, turn_index, timestamp_ms, provider, endpoint, model,
-          status_code, latency_ms, healed, heal_changes_json, usage_json,
-          cost_usd, cost_status, diagnosis_json
+          ${TURN_COLUMNS}
         FROM turns
         WHERE session_id = ?
         ORDER BY turn_index ASC, id ASC
@@ -505,9 +584,7 @@ export class KvStore {
     const rows = this.db
       .prepare(`
         SELECT
-          id, session_id, turn_index, timestamp_ms, provider, endpoint, model,
-          status_code, latency_ms, healed, heal_changes_json, usage_json,
-          cost_usd, cost_status, diagnosis_json, raw_request_body, raw_request_body_gz
+          ${TURN_COLUMNS}, raw_request_body, raw_request_body_gz
         FROM turns
         WHERE session_id = ?
         ORDER BY turn_index ASC, id ASC
@@ -522,9 +599,7 @@ export class KvStore {
       ? (this.db
           .prepare(`
             SELECT
-              id, session_id, turn_index, timestamp_ms, provider, endpoint, model,
-              status_code, latency_ms, healed, heal_changes_json, usage_json,
-              cost_usd, cost_status, diagnosis_json, raw_request_body, raw_request_body_gz
+              ${TURN_COLUMNS}, raw_request_body, raw_request_body_gz
             FROM turns
             WHERE session_id = ? AND model = ? AND status_code >= 200 AND status_code < 300
             ORDER BY turn_index DESC, id DESC
@@ -534,9 +609,7 @@ export class KvStore {
       : (this.db
           .prepare(`
             SELECT
-              id, session_id, turn_index, timestamp_ms, provider, endpoint, model,
-              status_code, latency_ms, healed, heal_changes_json, usage_json,
-              cost_usd, cost_status, diagnosis_json, raw_request_body, raw_request_body_gz
+              ${TURN_COLUMNS}, raw_request_body, raw_request_body_gz
             FROM turns
             WHERE session_id = ?
             ORDER BY turn_index DESC, id DESC
@@ -805,20 +878,27 @@ function hydrateTurnSummary(row: RawTurnSummaryRow): TurnSummary {
     costUsd: isCostAvailable(costStatus) ? Number(row.cost_usd) : null,
     costStatus,
     diagnosis: normalizeDiagnosis(JSON.parse(row.diagnosis_json) as CacheDiagnosis, costStatus),
+    ...(row.request_started_ms !== null && row.request_started_ms !== undefined
+      ? { requestStartedMs: Number(row.request_started_ms) }
+      : {}),
+    responseId: row.response_id ?? null,
   };
 }
 
-function hydrateRawBody(row: RawTurnRow): string {
-  if (row.raw_request_body_gz && row.raw_request_body_gz.byteLength > 0) {
+/** The stored request body, or null when a gzip body cannot be decoded. */
+function decodeStoredBody(plain: string, gz: Uint8Array | null | undefined): string | null {
+  if (gz && gz.byteLength > 0) {
     try {
-      return gunzipSync(Buffer.from(row.raw_request_body_gz), {
-        maxOutputLength: MAX_DECOMPRESSED_BODY_BYTES,
-      }).toString("utf8");
+      return gunzipSync(Buffer.from(gz), { maxOutputLength: MAX_DECOMPRESSED_BODY_BYTES }).toString("utf8");
     } catch {
-      return row.raw_request_body;
+      return null;
     }
   }
-  return row.raw_request_body;
+  return plain;
+}
+
+function hydrateRawBody(row: RawTurnRow): string {
+  return decodeStoredBody(row.raw_request_body, row.raw_request_body_gz) ?? row.raw_request_body;
 }
 
 function hydrateTurn(row: RawTurnRow): TurnRecord {
