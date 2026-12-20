@@ -185,7 +185,10 @@ export function inspectorLocation(d: TurnSummary["diagnosis"]): {
       ? {
           title: BASELINE_UNRELIABLE_LABEL,
           detail:
-            "Earlier requests look like this one, but none is proven to be the turn it continues, so kvdiff did not compare bytes or treat this as a cache warm-up.",
+            "Earlier requests look like this one, but none is proven to be the turn it continues, so kvdiff did not compare bytes or treat this as a cache warm-up." +
+            (d.baselineSearchTruncated
+              ? " The comparison search stopped early: more earlier requests share this opening than kvdiff reads, and the parent may be among those left unread."
+              : ""),
         }
       : null;
   if (note) return { note, jsonPath: "not comparable", byteOffset: "not comparable", showCoordinates: false, showSnippets: false, inferred };

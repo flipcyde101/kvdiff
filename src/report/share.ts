@@ -309,6 +309,8 @@ export interface ShareModel {
   compactionRecache: string | null;
   /** FIRST_TURN turns with no proven parent: nothing was compared, so no location exists. */
   unreliableBaselineTurns: number[];
+  /** Of those, the turns whose bounded ancestor search stopped with candidates unread. */
+  truncatedBaselineSearchTurns: number[];
   spend: { value: string; note: string | null };
   lost: { value: string; note: string | null };
   lostIsMoney: boolean;
@@ -549,6 +551,9 @@ export function buildShareModel(
     unreliableBaselineTurns: turns
       .filter((t) => t.diagnosis.kind === "FIRST_TURN" && t.diagnosis.baselineUnreliable)
       .map((t) => t.turnIndex),
+    truncatedBaselineSearchTurns: turns
+      .filter((t) => t.diagnosis.kind === "FIRST_TURN" && t.diagnosis.baselineUnreliable && t.diagnosis.baselineSearchTruncated)
+      .map((t) => t.turnIndex),
     spend: spendText(s, turns),
     lost: { value: lost.value, note: lost.note },
     lostIsMoney: lost.money,
@@ -644,6 +649,14 @@ const MD_BREAK_LIMIT = 20;
 export const INFERRED_SHORT = BASELINE_INFERRED_LABEL.toLowerCase();
 
 /** "turn 4: … · those turns are unmeasured" for the counter-conflict row (numbers and fixed words). */
+/** "turns 2, 3 (not compared: no proven parent; comparison search stopped early for turn 3)". */
+export function unreliableBaselineText(m: Pick<ShareModel, "unreliableBaselineTurns" | "truncatedBaselineSearchTurns">): string {
+  const turnsText = (list: number[]) => `${list.length === 1 ? "turn" : "turns"} ${list.join(", ")}`;
+  const truncated = m.truncatedBaselineSearchTurns ?? [];
+  const stopped = truncated.length > 0 ? `; comparison search stopped early for ${turnsText(truncated)}` : "";
+  return `${turnsText(m.unreliableBaselineTurns)} (not compared: no proven parent${stopped})`;
+}
+
 export function usageConflictsText(m: Pick<ShareModel, "usageConflicts">): string {
   const turns = new Set(m.usageConflicts.map((c) => c.turn));
   const list = m.usageConflicts.map((c) => `turn ${c.turn}: ${c.text}`).join("; ");
@@ -672,8 +685,7 @@ export function renderMarkdown(m: ShareModel): string {
     lines.push(`| Compaction re-cache | ${mdText(m.compactionRecache)} (expected, not counted in Lost to misses) |`);
   }
   if (m.unreliableBaselineTurns.length > 0) {
-    const list = m.unreliableBaselineTurns;
-    lines.push(`| ${BASELINE_UNRELIABLE_LABEL} | ${list.length === 1 ? "turn" : "turns"} ${list.join(", ")} (not compared: no proven parent) |`);
+    lines.push(`| ${BASELINE_UNRELIABLE_LABEL} | ${unreliableBaselineText(m)} |`);
   }
   if (m.incompleteNote !== null) lines.push(`| Incomplete generations | ${mdText(m.incompleteNote)} |`);
   if (m.usageConflicts.length > 0) lines.push(`| Provider counters disagree | ${mdText(usageConflictsText(m))} |`);
