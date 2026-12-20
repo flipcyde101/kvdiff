@@ -77,7 +77,6 @@ export const ANTHROPIC_FIXTURE: FixtureModel[] = [
 
 export const OPENAI_FIXTURE: FixtureModel[] = [
   { model: "gpt-6.3-astra", standard: o(8, 0.4, 40, 10), long: o(16, 0.8, 60, 20), longAbove: 272_000 },
-  { model: "gpt-6.2-astra", standard: o(8, 0.4, 40, 10), long: o(16, 0.8, 60, 20), longAbove: 272_000 },
   { model: "gpt-6-astra", standard: o(10, 1, 50, 12.5), long: o(20, 2, 75, 25), longAbove: 272_000 },
   { model: "gpt-6.2-sol", standard: o(2, 0.1, 10, 2.5), long: o(4, 0.2, 15, 5), longAbove: 272_000 },
   { model: "gpt-6.1-sol", standard: o(2, 0.1, 10, 2.5), long: o(4, 0.2, 15, 5), longAbove: 272_000 },
@@ -140,6 +139,11 @@ export const MUST_BE_UNKNOWN: Array<{ model: string; provider?: "anthropic" | "o
   { model: "o3" },
   { model: "o4-mini" },
   { model: "gpt-6.2-sol-turbo" },
+  // Not on the OpenAI page; earlier builds aliased it to gpt-6.3-astra without verification.
+  { model: "gpt-6.2-astra" },
+  { model: "gpt-4o-9999-99-99" },
+  { model: "claude-sonnet-4-5-20251399" },
+  { model: "claude-sonnet-4-5", provider: "openai" },
   { model: "gpt-4o-audio-preview" },
   { model: "openai/gpt-4o" },
   { model: "gemini-2.5-pro" },

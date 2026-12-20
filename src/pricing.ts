@@ -118,7 +118,8 @@ const OPENAI_FAMILIES: PricingFamily[] = [
   {
     id: "openai/gpt-6.3-astra",
     provider: "openai",
-    ids: ["gpt-6.3-astra", "gpt-6.2-astra"],
+    // gpt-6.2-astra is not on the page; it stays unknown rather than borrowing 6.3's rates.
+    ids: ["gpt-6.3-astra"],
     rates: tokenRates(8, 0.4, 40, 10),
     longContext: { aboveTokens: OPENAI_LONG_ABOVE, rates: tokenRates(16, 0.8, 60, 20) },
   },
@@ -259,9 +260,19 @@ for (const family of PRICING_FAMILIES) {
 const LOCAL_PREFIX = /^(?:local|ollama|vllm)\//i;
 
 const SNAPSHOT_PATTERNS: Record<NonNullable<PricingFamily["snapshots"]>, RegExp> = {
-  "anthropic-dated": /^(.+)-(\d{8})$/,
-  "openai-dated": /^(.+)-(\d{4}-\d{2}-\d{2})$/,
+  "anthropic-dated": /^(.+)-(\d{4})(\d{2})(\d{2})$/,
+  "openai-dated": /^(.+)-(\d{4})-(\d{2})-(\d{2})$/,
 };
+
+/** A snapshot suffix must be a real calendar date (no `9999-99-99` or February 30th). */
+function isCalendarDate(y: string, m: string, d: string): boolean {
+  const year = Number(y);
+  const month = Number(m);
+  const day = Number(d);
+  if (year < 2000 || month < 1 || month > 12 || day < 1) return false;
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+}
 
 function findFamily(modelId: string): PricingFamily | undefined {
   // Gemini's REST resource name ("models/gemini-…") is the same model as the bare ID.
@@ -270,7 +281,7 @@ function findFamily(modelId: string): PricingFamily | undefined {
   if (exact) return exact;
   for (const [kind, pattern] of Object.entries(SNAPSHOT_PATTERNS)) {
     const m = pattern.exec(id);
-    if (!m) continue;
+    if (!m || !isCalendarDate(m[2], m[3], m[4])) continue;
     const family = PRICING_FAMILIES.find((f) => f.snapshots === kind && f.ids.includes(m[1]));
     if (family) return family;
   }
@@ -306,7 +317,10 @@ export function lookupModelPricingInfo(
   if (provider === "local-openai" || LOCAL_PREFIX.test(normalized)) {
     return { ...base, rates: ZERO_RATES, known: true, family: null, tier: "local", source: null };
   }
-  const family = normalized ? findFamily(normalized) : undefined;
+  const found = normalized ? findFamily(normalized) : undefined;
+  // A model reached through another provider's API (a gateway or compatibility endpoint) is billed
+  // by that provider, so the family's list price does not apply.
+  const family = found && (provider === undefined || provider === found.provider) ? found : undefined;
   if (!family) {
     return { ...base, rates: ZERO_RATES, known: false, family: null, tier: "unknown", source: null };
   }

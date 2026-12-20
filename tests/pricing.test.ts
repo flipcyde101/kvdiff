@@ -92,7 +92,7 @@ describe("dated pricing table", () => {
         cacheWriteTokens: 0,
         outputTokens: 100,
         totalPromptTokens: 10_000,
-      });
+      }, 0, { provider });
       expect(est.pricingKnown).toBe(false);
       expect(est.costUsd).toBe(0);
     }
