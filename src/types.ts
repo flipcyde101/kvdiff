@@ -55,7 +55,31 @@ export interface TokenUsage {
   promptMs?: number;
   /** Local servers (llama.cpp): prompt tokens actually evaluated this turn, i.e. not served from cache (timings.prompt_n). */
   promptEvalTokens?: number;
+  /**
+   * True when the provider's usage format has no cache-write counter (OpenAI without a write count,
+   * Gemini), so writes are billed inside input. A rate card with a cache-write premium cannot be
+   * applied exactly; the estimate is flagged CACHE_WRITE_UNREPORTED.
+   */
+  cacheWriteImplied?: boolean;
+  /**
+   * Gemini toolUsePromptTokenCount: prompt tokens of tool-use results, outside promptTokenCount and
+   * not part of the cacheable request prefix. Billed as uncached input.
+   */
+  toolUsePromptTokens?: number;
 }
+
+/** Stable codes for assumptions a cost estimate had to make (see estimateCost). */
+export type CostUncertaintyReason =
+  /** Only one of the 5m / 1h buckets was reported; the other was taken as the rest of the total. */
+  | "CACHE_WRITE_SPLIT_INFERRED"
+  /** Both buckets were reported but add up to less than the total; the rest is billed at the request's TTL rate. */
+  | "CACHE_WRITE_SPLIT_BELOW_TOTAL"
+  /** The buckets add up to more than the reported total; the buckets are billed. */
+  | "CACHE_WRITE_SPLIT_ABOVE_TOTAL"
+  /** The reported prompt and the reconciled (billed) prompt fall in different prompt-length tiers; the billed one is used. */
+  | "CONTEXT_TIER_INDETERMINATE"
+  /** The model bills a cache-write premium but the usage reports no write count, so the premium is not included. */
+  | "CACHE_WRITE_UNREPORTED";
 
 /**
  * Whether a turn's request body is kept:

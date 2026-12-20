@@ -368,9 +368,12 @@ export function diagnoseCacheBreak(params: {
   const currObj = params.currObj !== undefined ? params.currObj : safeJsonParse(currBody.toString("utf8"));
   const ttl = cacheTtlMs(provider, currObj);
   const expectedCacheable = prevTurn ? prevTurn.usage.totalPromptTokens : 0;
+  // Prices in force when the request started (a scheduled price change mid-request does not apply).
+  const atMs = params.currRequestStartMs ?? currTimestampMs;
   const costEst = estimateCost(currModel, currUsage, expectedCacheable, {
     provider,
     ttl1h: provider === "anthropic" && ttl === 60 * MINUTE_MS,
+    atMs,
   });
   const { cacheHitRate, pricingKnown } = costEst;
   // A loss in tokens is a fact; its dollar figure exists only when the turn can be priced.
@@ -471,6 +474,7 @@ export function diagnoseCacheBreak(params: {
     const recache = estimateCost(currModel, currUsage, totalPrompt, {
       provider,
       ttl1h: provider === "anthropic" && ttl === 60 * MINUTE_MS,
+      atMs,
     }).wastedUsd;
     const priced = isCostAvailable(costStatusFor(currModel, provider, currUsage));
     const recacheUsd = !priced ? null : rewrittenTokens > 0 ? recache : 0;

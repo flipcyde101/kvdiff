@@ -1,4 +1,4 @@
-import type { CostStatus, ModelRates, ProviderKind, TokenUsage } from "./types.js";
+import type { CostStatus, CostUncertaintyReason, ModelRates, ProviderKind, TokenUsage } from "./types.js";
 import { costMeasured } from "./usage.js";
 
 /**
@@ -219,10 +219,30 @@ const OPENAI_FAMILIES: PricingFamily[] = [
 // not distinguished here). Context-cache writes bill as ordinary input; hourly cache storage is
 // not modelled. Not on the page and therefore unknown: gemini-2.5-pro, gemini-2.5-flash,
 // gemini-2.0-flash and its -lite, gemini-4-argon.
+const GEMINI_4_WRITE_PREMIUM_FROM = "2027-01-12T00:00:00Z";
 const GEMINI_FAMILIES: PricingFamily[] = [
-  { id: "gemini/gemini-4-carbon", provider: "gemini", ids: ["gemini-4-carbon"], rates: tokenRates(4, 0.2, 20) },
-  { id: "gemini/gemini-4-neon", provider: "gemini", ids: ["gemini-4-neon"], rates: tokenRates(3, 0.15, 15) },
-  { id: "gemini/gemini-4-hydrogen", provider: "gemini", ids: ["gemini-4-hydrogen", "gemini-helium"], rates: tokenRates(1.5, 0.075, 7.5) },
+  // Gemini 4 cache writes cost 1.25x input from 2027-01-12 (UTC assumed); before that they bill as input.
+  {
+    id: "gemini/gemini-4-carbon",
+    provider: "gemini",
+    ids: ["gemini-4-carbon"],
+    rates: tokenRates(4, 0.2, 20),
+    scheduled: { effectiveFrom: GEMINI_4_WRITE_PREMIUM_FROM, rates: tokenRates(4, 0.2, 20, 5) },
+  },
+  {
+    id: "gemini/gemini-4-neon",
+    provider: "gemini",
+    ids: ["gemini-4-neon"],
+    rates: tokenRates(3, 0.15, 15),
+    scheduled: { effectiveFrom: GEMINI_4_WRITE_PREMIUM_FROM, rates: tokenRates(3, 0.15, 15, 3.75) },
+  },
+  {
+    id: "gemini/gemini-4-hydrogen",
+    provider: "gemini",
+    ids: ["gemini-4-hydrogen", "gemini-helium"],
+    rates: tokenRates(1.5, 0.075, 7.5),
+    scheduled: { effectiveFrom: GEMINI_4_WRITE_PREMIUM_FROM, rates: tokenRates(1.5, 0.075, 7.5, 1.875) },
+  },
   {
     id: "gemini/gemini-3.8-flash",
     provider: "gemini",
@@ -360,14 +380,7 @@ export function lookupModelPricing(model: string, provider?: ProviderKind, optio
   return lookupModelPricingInfo(model, provider, options).rates;
 }
 
-/** Stable codes for assumptions an estimate had to make. */
-export type CostUncertaintyReason =
-  /** Only one of the 5m / 1h buckets was reported; the other was taken as the rest of the total. */
-  | "CACHE_WRITE_SPLIT_INFERRED"
-  /** Both buckets were reported but add up to less than the total; the rest is billed at the request's TTL rate. */
-  | "CACHE_WRITE_SPLIT_BELOW_TOTAL"
-  /** The buckets add up to more than the reported total; the buckets are billed. */
-  | "CACHE_WRITE_SPLIT_ABOVE_TOTAL";
+export type { CostUncertaintyReason };
 
 /**
  * Reconcile Anthropic's per-TTL cache-write split with the aggregate creation count so no billed
@@ -413,6 +426,11 @@ export interface CostEstimate {
   /** True when the estimate rests on an assumption (see uncertainReasons). */
   uncertain: boolean;
   uncertainReasons: CostUncertaintyReason[];
+  /**
+   * Prompt size the estimate bills and selects its prompt-length tier with: the larger of the
+   * reported prompt and input + cache reads + reconciled cache writes. Hit rate uses it too.
+   */
+  billedPromptTokens: number;
   /** Cache-write tokens billed at the 5-minute (default TTL) rate after reconciliation. */
   billedCacheWrite5mTokens: number;
   /** Cache-write tokens billed at the 1-hour rate after reconciliation. */
@@ -429,27 +447,38 @@ export function estimateCost(
   expectedCacheableTokens = 0,
   options?: { provider?: ProviderKind; ttl1h?: boolean; atMs?: number }
 ): CostEstimate {
-  const totalPrompt =
+  const reportedPrompt =
     usage.totalPromptTokens > 0
       ? usage.totalPromptTokens
       : usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens;
-  const pricing = lookupModelPricingInfo(model, options?.provider, {
-    promptTokens: totalPrompt,
-    atMs: options?.atMs,
-  });
-  const { rates, known: pricingKnown } = pricing;
+  const atMs = options?.atMs;
   const uncertainReasons: CostUncertaintyReason[] = [];
+
+  // Reconcile the cache-write split first: the billed prompt (and so the prompt-length tier) is
+  // what the provider charges for, which can exceed the reported aggregate.
+  const familyRates = lookupModelPricingInfo(model, options?.provider, { promptTokens: 0, atMs }).rates;
+  const { write5mTokens, write1hTokens, reasons: splitReasons } = reconcileCacheWriteSplit(
+    usage,
+    Boolean(options?.ttl1h && familyRates.cacheWrite1hPer1M !== undefined)
+  );
+  uncertainReasons.push(...splitReasons);
+  const totalPrompt = Math.max(reportedPrompt, usage.inputTokens + usage.cacheReadTokens + write5mTokens + write1hTokens);
+
+  const pricing = lookupModelPricingInfo(model, options?.provider, { promptTokens: totalPrompt, atMs });
+  if (totalPrompt !== reportedPrompt && pricing.known) {
+    const reportedTier = lookupModelPricingInfo(model, options?.provider, { promptTokens: reportedPrompt, atMs }).tier;
+    if (reportedTier !== pricing.tier) uncertainReasons.push("CONTEXT_TIER_INDETERMINATE");
+  }
+  const { rates, known: pricingKnown } = pricing;
+  if (pricingKnown && usage.cacheWriteImplied && rates.cacheWritePer1M > rates.inputPer1M) {
+    uncertainReasons.push("CACHE_WRITE_UNREPORTED");
+  }
 
   const cacheHitRate = totalPrompt > 0 ? Math.min(1, Math.max(0, usage.cacheReadTokens / totalPrompt)) : 0;
 
   const write1hRate = rates.cacheWrite1hPer1M ?? rates.cacheWritePer1M;
-  const { write5mTokens, write1hTokens, reasons: splitReasons } = reconcileCacheWriteSplit(
-    usage,
-    Boolean(options?.ttl1h && rates.cacheWrite1hPer1M !== undefined)
-  );
-  uncertainReasons.push(...splitReasons);
-
-  const inputCostUsd = (usage.inputTokens * rates.inputPer1M) / 1_000_000;
+  const toolUseTokens = Math.max(0, usage.toolUsePromptTokens ?? 0);
+  const inputCostUsd = ((usage.inputTokens + toolUseTokens) * rates.inputPer1M) / 1_000_000;
   const cacheReadCostUsd = (usage.cacheReadTokens * rates.cacheReadPer1M) / 1_000_000;
   const cacheWriteCostUsd =
     (write5mTokens * rates.cacheWritePer1M + write1hTokens * write1hRate) / 1_000_000;
@@ -479,6 +508,7 @@ export function estimateCost(
     pricingAsOf: pricing.asOf,
     uncertain: uncertainReasons.length > 0,
     uncertainReasons,
+    billedPromptTokens: totalPrompt,
     billedCacheWrite5mTokens: write5mTokens,
     billedCacheWrite1hTokens: write1hTokens,
     inputCostUsd: Number.isFinite(inputCostUsd) ? inputCostUsd : 0,

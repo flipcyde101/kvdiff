@@ -538,9 +538,11 @@ export class KvStore {
     const fp =
       fingerprint ??
       extractConversationFingerprint(turn.provider, Buffer.from(turn.rawRequestBody, "utf8"));
+    // Priced at the request start: a scheduled price change that lands mid-request does not apply.
     const costBreakdown = estimateCost(turn.model, turn.usage, 0, {
       provider: turn.provider,
       ttl1h: options?.ttl1h,
+      atMs: turn.requestStartedMs ?? turn.timestampMs,
     });
     const costStatus = costStatusFor(turn.model, turn.provider, turn.usage);
     const generationStatus: GenerationStatus = turn.generationStatus ?? "complete";
