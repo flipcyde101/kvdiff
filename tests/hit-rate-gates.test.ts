@@ -160,6 +160,13 @@ describe("M5/N3: empty runs and failed recordings never pass a gate", () => {
     expect(gate.reasons[0]).toMatch(/--fail-on-break cannot be checked: no turns were recorded/);
   });
 
+  it("--fail-on-compaction alone with zero recorded turns is insufficient data, not a pass", () => {
+    const store = newStore("zero-c");
+    const gate = evaluateCiGates(store.getSessionSummary("zero-c"), { failOnBreak: false, failOnCompaction: true });
+    expect(gate.status).toBe("insufficient_data");
+    expect(gate.reasons[0]).toMatch(/--fail-on-compaction cannot be checked: no turns were recorded/);
+  });
+
   it("a recording that failed or a 2xx response that could not be read makes a passing gate insufficient", () => {
     const store = newStore("rec");
     addTurn(store, "rec", 1, "FIRST_TURN", 10_000, 0);
