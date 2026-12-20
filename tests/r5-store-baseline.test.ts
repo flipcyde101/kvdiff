@@ -68,6 +68,8 @@ function record(r: Rec): TurnRecord {
 }
 
 const claude = "claude-sonnet-4-5";
+/** The client's own conversation key: the only link from a rewritten history to its conversation (H4). */
+const KEYED = { prompt_cache_key: "conv-1" };
 const system = [{ type: "text", text: "You are Claude Code, an interactive CLI coding agent.", cache_control: { type: "ephemeral" } }];
 const bigTools = [{ name: "bash_exec", description: "Execute a shell command. " + "x".repeat(150_000), input_schema: { type: "object" } }];
 const history = (n: number) =>
@@ -82,11 +84,11 @@ for (const judge of [false, true]) {
   describe(`F01 (${judge ? "with" : "without"} a pure judge): a genuine continuation with a partial prefix loss keeps its loss`, () => {
     it("recorded as an ordinary miss against the long predecessor, with the possible-compaction note", () => {
       const store = newStore();
-      const t1 = record({ store, provider: "anthropic", model: claude, body: { model: claude, system, tools: bigTools, messages: history(20) }, usage: longUsage, judge });
+      const t1 = record({ store, provider: "anthropic", model: claude, body: { ...KEYED, model: claude, system, tools: bigTools, messages: history(20) }, usage: longUsage, judge });
       const calls = { build: 0, diagnose: 0 };
       const t2 = record({
         store, provider: "anthropic", model: claude, judge, calls,
-        body: { model: claude, system, tools: bigTools, messages: [{ role: "user", content: CC_SUMMARY }] },
+        body: { ...KEYED, model: claude, system, tools: bigTools, messages: [{ role: "user", content: CC_SUMMARY }] },
         usage: partialUsage,
       });
       expect(calls.build).toBe(1);
@@ -111,12 +113,12 @@ for (const judge of [false, true]) {
     it("when the provisional comparison is rejected (an unrelated single-message opener)", () => {
       const store = newStore();
       const ctools = [{ name: "Bash", description: "Run a shell command.", input_schema: { type: "object" } }];
-      record({ store, provider: "anthropic", model: claude, judge, body: { model: claude, system, tools: ctools, messages: history(19) }, usage: { inputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 59_900, outputTokens: 50, totalPromptTokens: 60_000 } });
-      record({ store, provider: "anthropic", model: claude, judge, body: { model: claude, system, tools: ctools, messages: history(21) }, usage: { inputTokens: 100, cacheReadTokens: 59_900, cacheWriteTokens: 6_000, outputTokens: 50, totalPromptTokens: 66_000 } });
+      record({ store, provider: "anthropic", model: claude, judge, body: { ...KEYED, model: claude, system, tools: ctools, messages: history(19) }, usage: { inputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 59_900, outputTokens: 50, totalPromptTokens: 60_000 } });
+      record({ store, provider: "anthropic", model: claude, judge, body: { ...KEYED, model: claude, system, tools: ctools, messages: history(21) }, usage: { inputTokens: 100, cacheReadTokens: 59_900, cacheWriteTokens: 6_000, outputTokens: 50, totalPromptTokens: 66_000 } });
       const calls = { build: 0, diagnose: 0 };
       const t3 = record({
         store, provider: "anthropic", model: claude, judge, calls,
-        body: { model: claude, system, tools: ctools, messages: [{ role: "user", content: "Write a CSV parser in Rust." }] },
+        body: { ...KEYED, model: claude, system, tools: ctools, messages: [{ role: "user", content: "Write a CSV parser in Rust." }] },
         usage: { inputTokens: 10_000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 50, totalPromptTokens: 10_000 },
       });
       expect(calls.build).toBe(1);
@@ -132,9 +134,9 @@ describe("D01: the public baseline helper agrees with atomic recording", () => {
   const ctools = [{ name: "Bash", description: "Run a shell command.", input_schema: { type: "object" } }];
   it("an unrelated single-message opener gets no comparison from findBaselineTurn either", () => {
     const store = newStore();
-    record({ store, provider: "anthropic", model: claude, body: { model: claude, system, tools: ctools, messages: history(19) }, usage: { inputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 59_900, outputTokens: 50, totalPromptTokens: 60_000 } });
-    record({ store, provider: "anthropic", model: claude, body: { model: claude, system, tools: ctools, messages: history(21) }, usage: { inputTokens: 100, cacheReadTokens: 59_900, cacheWriteTokens: 6_000, outputTokens: 50, totalPromptTokens: 66_000 } });
-    const body = { model: claude, system, tools: ctools, messages: [{ role: "user", content: "Write a CSV parser in Rust." }] };
+    record({ store, provider: "anthropic", model: claude, body: { ...KEYED, model: claude, system, tools: ctools, messages: history(19) }, usage: { inputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 59_900, outputTokens: 50, totalPromptTokens: 60_000 } });
+    record({ store, provider: "anthropic", model: claude, body: { ...KEYED, model: claude, system, tools: ctools, messages: history(21) }, usage: { inputTokens: 100, cacheReadTokens: 59_900, cacheWriteTokens: 6_000, outputTokens: 50, totalPromptTokens: 66_000 } });
+    const body = { ...KEYED, model: claude, system, tools: ctools, messages: [{ role: "user", content: "Write a CSV parser in Rust." }] };
     const raw = Buffer.from(JSON.stringify(body), "utf8");
     const fp = extractConversationFingerprint("anthropic", raw);
     const usage = { inputTokens: 10_000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 50, totalPromptTokens: 10_000 };
@@ -158,9 +160,9 @@ describe("D01: the public baseline helper agrees with atomic recording", () => {
       work.push({ type: "function_call_output", call_id: `c${i}`, output: `src/parse.ts:${i}: fn parse()` });
     }
     const summary = { type: "message", role: "user", content: [{ type: "input_text", text: "Another language model started to solve this problem and produced a summary of its thinking process: tokenizer done." }] };
-    record({ store, provider: "openai", model, body: { model, instructions, tools, input: [task] }, usage: { inputTokens: 2_000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 100, totalPromptTokens: 2_000 } });
-    const t2 = record({ store, provider: "openai", model, body: { model, instructions, tools, input: [task, ...work] }, usage: { inputTokens: 1_000, cacheReadTokens: 60_000, cacheWriteTokens: 0, outputTokens: 300, totalPromptTokens: 61_000 } });
-    const body = { model, instructions, tools, input: [summary] };
+    record({ store, provider: "openai", model, body: { ...KEYED, model, instructions, tools, input: [task] }, usage: { inputTokens: 2_000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 100, totalPromptTokens: 2_000 } });
+    const t2 = record({ store, provider: "openai", model, body: { ...KEYED, model, instructions, tools, input: [task, ...work] }, usage: { inputTokens: 1_000, cacheReadTokens: 60_000, cacheWriteTokens: 0, outputTokens: 300, totalPromptTokens: 61_000 } });
+    const body = { ...KEYED, model, instructions, tools, input: [summary] };
     const raw = Buffer.from(JSON.stringify(body), "utf8");
     const fp = extractConversationFingerprint("openai", raw);
     const usage = { inputTokens: 300, cacheReadTokens: 2_048, cacheWriteTokens: 0, outputTokens: 200, totalPromptTokens: 2_348 };

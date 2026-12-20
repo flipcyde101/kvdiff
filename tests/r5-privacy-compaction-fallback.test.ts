@@ -8,7 +8,8 @@ import type { TurnRecord } from "../src/types.js";
 /**
  * A request shaped like a compaction of the newest long turn, but without an agent's continuation
  * structure, falls back to its proven shorter ancestor. Under --no-store-body that ancestor's body
- * lives only in proxy memory: the fallback must still be compared with it (the store gets the pure
+ * lives only in proxy memory (the turns share a client conversation key, without which no compaction
+ * comparison exists at all, H4): the fallback must still be compared with it (the store gets the pure
  * diagnosis, `diagnose`), not re-diagnosed bodiless, and must name the ancestor it was compared with.
  */
 
@@ -61,7 +62,7 @@ async function run(noStoreBody: boolean): Promise<{ turns: TurnRecord[]; store: 
     const resp = await fetch(`${proxy.url}/v1/messages`, {
       method: "POST",
       headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" },
-      body: JSON.stringify({ model: "claude-sonnet-4-5", system, tools: bigTools, messages: history(n) }),
+      body: JSON.stringify({ prompt_cache_key: "conv-1", model: "claude-sonnet-4-5", system, tools: bigTools, messages: history(n) }),
     });
     await resp.text();
     for (let i = 0; i < 300 && recorded.length < [1, 19, 21, 3].indexOf(n) + 1; i++) await new Promise((r) => setTimeout(r, 10));
@@ -73,7 +74,7 @@ async function run(noStoreBody: boolean): Promise<{ turns: TurnRecord[]; store: 
 describe("privacy mode: a rejected compaction comparison falls back with the memory-only body", () => {
   it("the scenario has both a provisional compaction candidate and a shorter proven ancestor", async () => {
     const { turns, store } = await run(false);
-    const raw = Buffer.from(JSON.stringify({ model: "claude-sonnet-4-5", system, tools: bigTools, messages: history(3) }), "utf8");
+    const raw = Buffer.from(JSON.stringify({ prompt_cache_key: "conv-1", model: "claude-sonnet-4-5", system, tools: bigTools, messages: history(3) }), "utf8");
     const sel = store.selectBaseline("s", "anthropic", extractConversationFingerprint("anthropic", raw), { startedAtMs: turns[3].requestStartedMs });
     expect(sel.compactionCandidate?.turnIndex).toBe(turns[2].turnIndex);
     expect(sel.turn?.turnIndex).toBe(turns[0].turnIndex);

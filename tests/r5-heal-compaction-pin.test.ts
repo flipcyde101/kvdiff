@@ -72,8 +72,9 @@ async function setup() {
 describe("--heal-timestamps forwards a compaction as sent", () => {
   it("a Claude Code continuation keeps its own clock", async () => {
     const { seen, recorded, post } = await setup();
-    await post({ model: "claude-sonnet-4-5", system: sys("09:00:00"), tools: bigTools, messages: history(20) });
-    await post({ model: "claude-sonnet-4-5", system: sys("09:40:00"), tools: bigTools, messages: [{ role: "user", content: CC_SUMMARY }] });
+    // Only the client's conversation key links a rewritten history to its conversation (H4).
+    await post({ prompt_cache_key: "conv-1", model: "claude-sonnet-4-5", system: sys("09:00:00"), tools: bigTools, messages: history(20) });
+    await post({ prompt_cache_key: "conv-1", model: "claude-sonnet-4-5", system: sys("09:40:00"), tools: bigTools, messages: [{ role: "user", content: CC_SUMMARY }] });
     expect(seen).toHaveLength(2);
     expect(seen[1].system[0].text).toContain("Current time: 09:40:00");
     expect(recorded[1].healed).toBe(false);

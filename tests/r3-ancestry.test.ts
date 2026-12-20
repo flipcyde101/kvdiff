@@ -105,12 +105,14 @@ describe("H4: a sole divergent candidate is an uncertain comparison", () => {
     expect(t4.diagnosis.baselineInferred).toBe(true);
   });
 
-  it("a first message rewritten (system-prompt match) is marked inferred", () => {
+  it("a first message rewritten: a system-prompt match is no comparison at all (H4, round 6)", () => {
     const store = newStore();
     record(store, [u("<reminder>today is Monday</reminder> fix the bug"), a("looking"), u("go")]);
     const t2 = record(store, [u("<reminder>today is Tuesday</reminder> fix the bug"), a("looking"), u("go"), a("x"), u("y")]);
-    expect(t2.diagnosis.kind).toBe("HISTORY_MUTATED");
-    expect(t2.diagnosis.baselineInferred).toBe(true);
+    expect(t2.diagnosis.prevTurnIndex).toBeNull();
+    expect(t2.diagnosis.wastedTokens).toBe(0);
+    expect(t2.diagnosis.baselineUnreliable).toBe(true);
+    expect(t2.diagnosis.summary).toMatch(/No reliable comparison/);
   });
 });
 

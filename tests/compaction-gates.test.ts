@@ -14,6 +14,8 @@ afterEach(() => {
 const model = "claude-sonnet-4-5";
 const system = "You are Claude Code.";
 const tools = [{ name: "bash_exec", description: "Run a command.", input_schema: { type: "object" } }];
+/** The client's own conversation key: the only link from a rewritten history to its conversation (H4). */
+const KEYED = { prompt_cache_key: "conv-1" };
 const history = Array.from({ length: 12 }, (_, i) => ({ role: i % 2 === 0 ? "user" : "assistant", content: `step ${i}` }));
 
 /** Record a request through the same baseline lineage the proxy uses. */
@@ -59,13 +61,14 @@ function compactedSession(): { store: KvStore; turns: TurnRecord[] } {
   store.createSession({ id: "c", label: "compaction", healed: false });
   const t0 = 1_766_000_000_000;
   const turns = [
-    record(store, "c", { model, system, tools, messages: history.slice(0, 11) }, {
+    record(store, "c", { ...KEYED, model, system, tools, messages: history.slice(0, 11) }, {
       inputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 59_900, outputTokens: 200, totalPromptTokens: 60_000,
     }, t0),
-    record(store, "c", { model, system, tools, messages: history }, {
+    record(store, "c", { ...KEYED, model, system, tools, messages: history }, {
       inputTokens: 100, cacheReadTokens: 59_900, cacheWriteTokens: 1_000, outputTokens: 200, totalPromptTokens: 61_000,
     }, t0 + 20_000),
     record(store, "c", {
+      ...KEYED,
       model,
       system,
       tools,

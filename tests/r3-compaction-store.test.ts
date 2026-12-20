@@ -52,6 +52,9 @@ function record(store: KvStore, provider: ProviderKind, model: string, body: unk
   );
 }
 
+/** The client's own conversation key: the only link from a rewritten history to its conversation (H4). */
+const KEYED = { prompt_cache_key: "conv-1" };
+
 function newStore(): KvStore {
   const store = new KvStore(":memory:");
   cleanups.push(() => store.close());
@@ -85,14 +88,14 @@ describe("Codex Responses compaction through recordTurnAtomic (1 → 31 → 1 it
 
   it("compares the compacted request with the 31-item turn and confirms the compaction", () => {
     const store = newStore();
-    record(store, "openai", model, { model, instructions, tools, input: [task] }, {
+    record(store, "openai", model, { ...KEYED, model, instructions, tools, input: [task] }, {
       inputTokens: 3_000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 100, totalPromptTokens: 3_000,
     }, "/v1/responses");
-    const t2 = record(store, "openai", model, { model, instructions, tools, input: [task, ...work] }, {
+    const t2 = record(store, "openai", model, { ...KEYED, model, instructions, tools, input: [task, ...work] }, {
       inputTokens: 1_000, cacheReadTokens: 60_000, cacheWriteTokens: 0, outputTokens: 300, totalPromptTokens: 61_000,
     }, "/v1/responses");
     // The summary is longer than the original task: neither fewer bytes nor a shorter prompt than turn 1.
-    const t3 = record(store, "openai", model, { model, instructions, tools, input: [summary] }, {
+    const t3 = record(store, "openai", model, { ...KEYED, model, instructions, tools, input: [summary] }, {
       inputTokens: 2_300, cacheReadTokens: 2_048, cacheWriteTokens: 0, outputTokens: 200, totalPromptTokens: 4_348,
     }, "/v1/responses");
     expect(t3.diagnosis.prevTurnIndex).toBe(t2.turnIndex);
@@ -118,10 +121,10 @@ describe("Claude Code /compact through recordTurnAtomic", () => {
 
   function chain(store: KvStore): TurnRecord[] {
     return [
-      record(store, "anthropic", model, { model, system, tools, messages: history(9) }, {
+      record(store, "anthropic", model, { ...KEYED, model, system, tools, messages: history(9) }, {
         inputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 39_900, outputTokens: 200, totalPromptTokens: 40_000,
       }, "/v1/messages"),
-      record(store, "anthropic", model, { model, system, tools, messages: history(11) }, {
+      record(store, "anthropic", model, { ...KEYED, model, system, tools, messages: history(11) }, {
         inputTokens: 100, cacheReadTokens: 39_900, cacheWriteTokens: 1_000, outputTokens: 200, totalPromptTokens: 41_000,
       }, "/v1/messages"),
     ];
@@ -130,7 +133,7 @@ describe("Claude Code /compact through recordTurnAtomic", () => {
   it("a single-message summary that replaced the opener reaches the detector (not a fresh FIRST_TURN)", () => {
     const store = newStore();
     const [, t2] = chain(store);
-    const t3 = record(store, "anthropic", model, { model, system, tools, messages: [{ role: "user", content: SUMMARY }] }, {
+    const t3 = record(store, "anthropic", model, { ...KEYED, model, system, tools, messages: [{ role: "user", content: SUMMARY }] }, {
       inputTokens: 100, cacheReadTokens: 8_000, cacheWriteTokens: 900, outputTokens: 200, totalPromptTokens: 9_000,
     }, "/v1/messages");
     expect(t3.diagnosis.prevTurnIndex).toBe(t2.turnIndex);
@@ -141,7 +144,7 @@ describe("Claude Code /compact through recordTurnAtomic", () => {
     const store = newStore();
     const [, t2] = chain(store);
     const t3 = record(store, "anthropic", model, {
-      model, system, tools, messages: [{ role: "user", content: SUMMARY }, { role: "user", content: "now run the whole suite" }],
+      ...KEYED, model, system, tools, messages: [{ role: "user", content: SUMMARY }, { role: "user", content: "now run the whole suite" }],
     }, { inputTokens: 100, cacheReadTokens: 8_000, cacheWriteTokens: 1_900, outputTokens: 200, totalPromptTokens: 10_000 }, "/v1/messages");
     expect(t3.diagnosis.prevTurnIndex).toBe(t2.turnIndex);
     expect(t3.diagnosis.kind).toBe("COMPACTED");
@@ -151,7 +154,7 @@ describe("Claude Code /compact through recordTurnAtomic", () => {
     const store = newStore();
     chain(store);
     const t3 = record(store, "anthropic", model, {
-      model, system, tools, messages: [{ role: "user", content: "What does this regex match?" }, { role: "user", content: "/a+b/" }],
+      ...KEYED, model, system, tools, messages: [{ role: "user", content: "What does this regex match?" }, { role: "user", content: "/a+b/" }],
     }, { inputTokens: 100, cacheReadTokens: 8_000, cacheWriteTokens: 300, outputTokens: 50, totalPromptTokens: 8_400 }, "/v1/messages");
     expect(t3.diagnosis.kind).not.toBe("COMPACTED");
     const s = store.getSessionSummary("s")!;
@@ -163,10 +166,10 @@ describe("Claude Code /compact through recordTurnAtomic", () => {
     chain(store);
     // Another conversation with the same system prompt (a second agent window) records after it.
     const other = Array.from({ length: 10 }, (_, i) => ({ role: i % 2 === 0 ? "user" : "assistant", content: `other ${i}` }));
-    record(store, "anthropic", model, { model, system, tools, messages: other }, {
+    record(store, "anthropic", model, { ...KEYED, model, system, tools, messages: other }, {
       inputTokens: 100, cacheReadTokens: 30_000, cacheWriteTokens: 900, outputTokens: 50, totalPromptTokens: 31_000,
     }, "/v1/messages");
-    const t4 = record(store, "anthropic", model, { model, system, tools, messages: [{ role: "user", content: SUMMARY }] }, {
+    const t4 = record(store, "anthropic", model, { ...KEYED, model, system, tools, messages: [{ role: "user", content: SUMMARY }] }, {
       inputTokens: 100, cacheReadTokens: 8_000, cacheWriteTokens: 900, outputTokens: 200, totalPromptTokens: 9_000,
     }, "/v1/messages");
     expect(t4.diagnosis.kind).not.toBe("COMPACTED");

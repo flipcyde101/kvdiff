@@ -1140,8 +1140,11 @@ export class KvStore {
             summary: selection.searchTruncated
               ? `No reliable comparison: more than ${unreliableCandidates} earlier requests in this session start the same ` +
                 "conversation, the search stopped at its bound, and none of those read is a proven parent of this request."
-              : `No reliable comparison: ${unreliableCandidates} earlier requests in this session start the same ` +
-                "conversation, and none of their histories is a prefix of this request, so none is a proven parent.",
+              : unreliableCandidates === 0
+                ? "No reliable comparison: this request carries earlier history, but no earlier request in this session is " +
+                  "a proven parent of it, so its cache use is not compared with another conversation's."
+                : `No reliable comparison: ${unreliableCandidates} earlier requests in this session start the same ` +
+                  "conversation, and none of their histories is a prefix of this request, so none is a proven parent.",
           },
         };
       }
@@ -1175,17 +1178,17 @@ export class KvStore {
    * 3. Same first user message, no more messages than this request. With one such turn it is the
    *    baseline. With several (concurrent subagents and helpers often share an opener), see
    *    chooseAncestor(): a proven ancestor, or no reliable comparison at all, never the newest guess.
-   * 4. Empty-history requests (e.g. `messages: []`) match by system prompt, else the latest
-   *    empty-history turn.
-   * 5. A request whose history is shaped like a compaction of the newest turn with the same system
-   *    prompt and key (fewer messages, most of that turn's history gone) also gets that turn as a
-   *    provisional compaction comparison, when the recent turns with this system prompt form one
-   *    chain ("predecessor"; see compactionPredecessor()), even when a shorter proven ancestor was
-   *    found (R03). It is kept only when the request is an agent's continuation of that
-   *    conversation (see keepsCompactionComparison); otherwise the ordinary result of rules 3, 4 and
-   *    6 stands (D01).
-   * 6. A multi-message request whose first message was rewritten matches by system prompt
-   *    ("unproven"). A single-message request with a new first message is a fresh conversation.
+   * 4. A request whose history is shaped like a compaction of the newest turn with the same system
+   *    prompt and the same client conversation key (fewer messages, most of that turn's history
+   *    gone) also gets that turn as a provisional compaction comparison, when the recent turns with
+   *    this system prompt form one chain ("predecessor"; see compactionPredecessor()), even when a
+   *    shorter proven ancestor was found (R03). Without a key nothing links a rewritten history to a
+   *    conversation, so there is no such comparison (H4). It is kept only when the request is an
+   *    agent's continuation of that conversation (see keepsCompactionComparison); otherwise the
+   *    ordinary result stands (D01).
+   * 5. Nothing else: a system prompt shared with another conversation proves nothing (H4). A request
+   *    that carries history with no proven parent gets no reliable comparison (unreliableCandidates
+   *    0); a single-message request with a new opener is a fresh conversation.
    *
    * The returned turn carries `baselineRelation` (see BaselineRelation), so the diagnosis knows how
    * much the comparison is worth: only a proven predecessor can be an expected compaction.
@@ -1207,7 +1210,7 @@ export class KvStore {
    * The ordinary baseline with the reason one was withheld (`unreliableCandidates`: the number of
    * earlier turns sharing the opener when none could be proven an ancestor of this request, or the
    * bounded search was truncated, `searchTruncated`), and the provisional compaction comparison of
-   * rule 5 (`compactionCandidate`, relation "predecessor").
+   * rule 4 (`compactionCandidate`, relation "predecessor").
    */
   selectBaseline(
     sessionId: string,
@@ -1244,12 +1247,6 @@ export class KvStore {
       compactionCandidate,
       searchTruncated: truncated,
     });
-    const first = (where: string, ...params: Array<string | number | null>): TurnRecord | null => {
-      const row = this.db
-        .prepare(`SELECT id FROM turns WHERE session_id = ? ${where} ${filters} ${order} LIMIT 1`)
-        .get(sessionId, ...params, provider, ...startParams) as { id: number } | undefined;
-      return row ? byId(Number(row.id)) : null;
-    };
 
     if (fp.previousResponseId) {
       // The explicit parent is proof of ancestry, whatever the millisecond ordering says (a fast local
@@ -1318,19 +1315,9 @@ export class KvStore {
       }
     }
 
-    if (!fp.firstUserHash) {
-      if (fp.systemHash) {
-        const hit = first("AND provider = ? AND system_hash = ? AND explicit_key IS ?", provider, fp.systemHash, fp.explicitKey);
-        if (hit) return found(hit, "unproven");
-      }
-      return found(first("AND first_user_hash IS NULL AND explicit_key IS ?", fp.explicitKey), "unproven");
-    }
-
-    if (fp.systemHash && fp.messageCount > 1) {
-      return found(first("AND provider = ? AND system_hash = ? AND explicit_key IS ?", provider, fp.systemHash, fp.explicitKey), "unproven");
-    }
-
-    return { turn: null, unreliableCandidates: null, compactionCandidate, searchTruncated: false };
+    // Only a proven ancestor is a comparison (H4): a request that carries history no earlier turn is
+    // proven a parent of gets no reliable comparison, never the newest turn with its system prompt.
+    return { turn: null, unreliableCandidates: fp.messageCount > 1 ? 0 : null, compactionCandidate, searchTruncated: false };
   }
 
   /**
@@ -1349,7 +1336,9 @@ export class KvStore {
     filters: string,
     startParams: number[]
   ): { id: number; relation: BaselineRelation } | null {
-    if (!fp.systemHash || !fp.history || fp.history.kind !== "messages" || fp.messageCount < 1) return null;
+    // A rewritten history proves nothing about ancestry: only the client's own conversation key
+    // links a compaction to the conversation it continues (H4).
+    if (fp.explicitKey === null || !fp.systemHash || !fp.history || fp.history.kind !== "messages" || fp.messageCount < 1) return null;
     const rows = this.db
       .prepare(`
         SELECT id, turn_index, message_count, history_hashes, break_kind,
