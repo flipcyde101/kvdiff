@@ -9,7 +9,18 @@
  */
 import { lookupModelPricingInfo, PRICING_AS_OF } from "../pricing.js";
 import type { CacheDiagnosis, LocationUnavailableReason, SessionSummary, TurnSummary } from "../types.js";
-import { costUncertainNote, formatTokens, formatUsd, generationStatusText, sessionWastedLabel } from "./measure-labels.js";
+import {
+  BASELINE_INFERRED_LABEL,
+  costUncertainNote,
+  evidenceGapsText,
+  formatTokens,
+  formatUsd,
+  generationStatusText,
+  messageCountsText,
+  possibleCompactionFacts,
+  sessionWastedLabel,
+  usageConflictLines,
+} from "./measure-labels.js";
 
 export { formatUsd };
 
@@ -238,8 +249,15 @@ export interface ShareBreak {
    * not counted in the session totals) and the assumptions its cost rests on.
    */
   qualifiers: string[];
+  /** The comparison turn is not a proven ancestor (diagnosis.baselineInferred); shown by the location. */
+  baselineInferred: boolean;
   excerpt: ShareExcerpt | null;
   excerptNote: string | null;
+  /**
+   * With --include-excerpts only: the excerpt was saved by an older build without recording the
+   * turn it was cut from (diagnosis.excerptProvenance "unverified"); null otherwise.
+   */
+  excerptSourceNote: string | null;
 }
 
 export interface ShareKindRow {
@@ -294,6 +312,11 @@ export interface ShareModel {
   incompleteTurns: Array<{ turn: number; status: string }>;
   /** One line on the incomplete generations, or null without any. */
   incompleteNote: string | null;
+  /**
+   * Turns whose provider counters contradict each other (usage.conflicts): unmeasured, with the
+   * reported and used values. Numbers and fixed words only.
+   */
+  usageConflicts: Array<{ turn: number; text: string }>;
   excerptsIncluded: boolean;
   /** "raw" when --include-excerpts copied prompt text in; such a report is not redacted. */
   excerpts: "none" | "raw";
@@ -386,6 +409,14 @@ function breakQualifiers(t: TurnSummary): string[] {
   const out: string[] = [];
   const status = generationStatusText(t.generationStatus);
   if (status) out.push(`${status}: partial usage, not counted in the session totals`);
+  const possible = possibleCompactionFacts(t.diagnosis);
+  if (possible) {
+    const counts = messageCountsText(possible);
+    const gaps = evidenceGapsText(possible.evidenceGaps);
+    out.push(
+      `possible compaction${counts ? ` (${counts})` : ""}, evidence partial${gaps ? `: ${gaps}` : ""}; counted as an ordinary miss`
+    );
+  }
   const assumed = costUncertainNote(t.costUncertainReasons);
   if (assumed) out.push(assumed);
   return out;
@@ -450,10 +481,14 @@ export function buildShareModel(
     const noLocation = Boolean(d.locationUnavailable || d.baselineUnreliable);
     let excerpt: ShareExcerpt | null = null;
     let excerptNote: string | null = null;
+    let excerptSourceNote: string | null = null;
     if (opts.includeExcerpts) {
       if (d.excerptRedacted === "pruned") excerptNote = "excerpt pruned";
       else if (noLocation || (!d.prevSnippet && !d.currSnippet)) excerptNote = "no excerpt";
-      else excerpt = { prev: clip(d.prevSnippet), curr: clip(d.currSnippet) };
+      else {
+        excerpt = { prev: clip(d.prevSnippet), curr: clip(d.currSnippet) };
+        if (d.excerptProvenance === "unverified") excerptSourceNote = "excerpt source turn not recorded (older kvdiff build)";
+      }
     }
     const tokens = typeof d.wastedTokens === "number" ? d.wastedTokens : null;
     return {
@@ -474,8 +509,10 @@ export function buildShareModel(
       costText: cost.text,
       costUnknown: cost.unknown,
       qualifiers: breakQualifiers(t),
+      baselineInferred: d.baselineInferred === true,
       excerpt,
       excerptNote,
+      excerptSourceNote,
     };
   });
   const excerptCount = breaks.filter((b) => b.excerpt !== null).length;
@@ -538,6 +575,7 @@ export function buildShareModel(
         : `${plural(incompleteTurns.length, "incomplete generation")} (${incompleteTurns
             .map((x) => `turn ${x.turn}: ${x.status}`)
             .join(", ")}) left out of the hit rate, breaks and losses: partial usage counters.`,
+    usageConflicts: turns.flatMap((t) => usageConflictLines(t.usage).map((text) => ({ turn: t.turnIndex, text }))),
     excerptsIncluded: raw,
     excerpts: raw ? "raw" : "none",
     excerptCount,
@@ -583,6 +621,16 @@ function fence(text: string): string[] {
 
 const MD_BREAK_LIMIT = 20;
 
+/** The inferred-baseline label as it sits next to a location. */
+export const INFERRED_SHORT = BASELINE_INFERRED_LABEL.toLowerCase();
+
+/** "turn 4: … · those turns are unmeasured" for the counter-conflict row (numbers and fixed words). */
+export function usageConflictsText(m: Pick<ShareModel, "usageConflicts">): string {
+  const turns = new Set(m.usageConflicts.map((c) => c.turn));
+  const list = m.usageConflicts.map((c) => `turn ${c.turn}: ${c.text}`).join("; ");
+  return `${list} · ${turns.size === 1 ? "that turn is" : "those turns are"} unmeasured (no exact price or hit rate)`;
+}
+
 export function renderMarkdown(m: ShareModel): string {
   const lines: string[] = [];
   const title = [m.providers.join(", "), m.models.join(", ")].filter(Boolean).map(mdText).join(" · ");
@@ -609,6 +657,7 @@ export function renderMarkdown(m: ShareModel): string {
     lines.push(`| ${BASELINE_UNRELIABLE_LABEL} | ${list.length === 1 ? "turn" : "turns"} ${list.join(", ")} (not compared: no proven parent) |`);
   }
   if (m.incompleteNote !== null) lines.push(`| Incomplete generations | ${mdText(m.incompleteNote)} |`);
+  if (m.usageConflicts.length > 0) lines.push(`| Provider counters disagree | ${mdText(usageConflictsText(m))} |`);
 
   if (m.kinds.length > 0) {
     lines.push("");
@@ -620,7 +669,9 @@ export function renderMarkdown(m: ShareModel): string {
     lines.push("| Turn | What broke | Byte | JSON path | Re-read | Cost |");
     lines.push("|---:|---|---:|---|---:|---|");
     for (const b of m.breaks.slice(0, MD_BREAK_LIMIT)) {
-      const where = b.locationNote ? mdText(b.locationNote) : b.jsonPath ? mdCode(b.jsonPath) : "–";
+      const where =
+        (b.locationNote ? mdText(b.locationNote) : b.jsonPath ? mdCode(b.jsonPath) : "–") +
+        (b.baselineInferred ? ` · ${mdText(INFERRED_SHORT)}` : "");
       lines.push(
         `| ${b.turn} | ${mdText(b.label)} | ${b.byteOffset === null ? "–" : fmtInt(b.byteOffset)} | ${where} | ${mdText(b.tokensText)} | ${mdText(b.costText)} |`
       );
@@ -640,6 +691,7 @@ export function renderMarkdown(m: ShareModel): string {
       lines.push(`<details><summary>Turn ${b.turn} excerpt (raw, not scrubbed)</summary>`);
       lines.push("");
       if (b.excerpt) {
+        if (b.excerptSourceNote) lines.push(mdText(b.excerptSourceNote), "");
         lines.push("Before:", "", ...fence(b.excerpt.prev), "", "After:", "", ...fence(b.excerpt.curr));
       } else {
         lines.push(mdText(b.excerptNote ?? "no excerpt"));
