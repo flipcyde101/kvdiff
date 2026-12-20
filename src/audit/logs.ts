@@ -463,7 +463,12 @@ function parseClaudeFile(out: SourceRows, scan: ScanState, logFile: LogFile): vo
         inputTokens: inp, cacheReadTokens: cr, cacheWriteTokens: cw, cacheWrite5mTokens: w5, cacheWrite1hTokens: w1,
         outputTokens: 0, totalPromptTokens: cr + cw + inp,
       });
-      if (total === 0) continue;
+      // A request always has a prompt: zero prompt counters beside output are no measurement, and the
+      // request still happened, so it interrupts the comparison around it (M4).
+      if (total === 0) {
+        if (num(usage.output_tokens) > 0) putUnmeasured(out, dedupeKey, { timestampMs: ts, streamKey, model }, false);
+        continue;
+      }
 
       const row: Omit<NormalizedLogRow, "ordinal"> = {
         timestampMs: ts,

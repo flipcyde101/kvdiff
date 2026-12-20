@@ -85,3 +85,18 @@ describe("F03: compatible copies are reconciled field by field", () => {
   });
 });
 
+describe("M4: zero prompt counters with output are an unmeasured request, not dropped", () => {
+  it("the marker survives and interrupts the comparison between the measured requests around it", () => {
+    const big = { input_tokens: 1_000, cache_read_input_tokens: 99_000, cache_creation_input_tokens: 0, output_tokens: 5 };
+    const cold = { input_tokens: 100_000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 5 };
+    const s = claudeOf(
+      logDir([
+        claudeRaw("2026-12-17T10:00:00Z", "r1", big),
+        claudeRaw("2026-12-17T10:00:01Z", "r2", { input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 12 }),
+        claudeRaw("2026-12-17T10:00:02Z", "r3", cold),
+      ])
+    );
+    expect(s.unmeasuredRequests).toBe(1);
+    expect(s.lostEvents).toBe(0);
+  });
+});
