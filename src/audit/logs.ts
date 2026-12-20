@@ -24,6 +24,8 @@ interface NormalizedLogRow {
   cacheWriteImplied?: boolean;
   /** Order in which the request was first seen in its source (breaks timestamp ties, R05). */
   ordinal: number;
+  /** Copies of this request named different models: the model stays unknown whatever arrives later (F02). */
+  modelConflict?: boolean;
 }
 
 export interface LogAuditCauseSummary {
@@ -291,6 +293,10 @@ interface UnmeasuredMarker {
   /** The model the request was made with, as far as its first copy says ("" when unknown, D04). */
   model: string;
   ordinal: number;
+  /** See NormalizedLogRow.modelConflict. */
+  modelConflict?: boolean;
+  /** Measured copies of this request contradicted each other: it stays unmeasured (F03). */
+  contradictory?: boolean;
 }
 
 /**
@@ -309,44 +315,93 @@ function newSourceRows(): SourceRows {
   return { rows: new Map(), unmeasured: new Map(), seen: 0 };
 }
 
-/** How many of a measured copy's counters were reported (R12): a richer copy is never replaced by a poorer one. */
-function richness(r: NormalizedLogRow): number {
-  return (r.cacheWriteImplied ? 0 : 1) + (r.cacheWrite5mTokens !== undefined ? 1 : 0) + (r.cacheWrite1hTokens !== undefined ? 1 : 0);
+/**
+ * The model of a request after one more copy (D04, F02): a model taken from the surrounding context
+ * (Codex turn_context) never overrides the first copy's; two copies naming different models leave
+ * it unknown, and once they have, no later copy (richer, poorer or agreeing with one side) brings a
+ * model back.
+ */
+function mergeModel(
+  first: { model: string; modelConflict?: boolean } | undefined,
+  incoming: string,
+  modelFromContext: boolean
+): { model: string; conflict: boolean } {
+  if (!first) return { model: incoming, conflict: false };
+  if (first.modelConflict) return { model: "", conflict: true };
+  if (modelFromContext) return { model: first.model, conflict: false };
+  if (first.model && incoming && first.model !== incoming) return { model: "", conflict: true };
+  return { model: first.model || incoming, conflict: false };
 }
 
 /**
- * Record a measured copy of a request. It keeps the time, order and model the request was first
- * seen with (D04): a model taken from the surrounding context (Codex turn_context) never overrides
- * the first copy's, and two copies that name different models leave the model unknown. A poorer copy
- * never replaces a richer one; of two equally rich copies the one with more output wins (R12).
+ * Two measured copies of one request, reconciled counter by counter (F03): the prompt counters must
+ * agree (null when they contradict each other), an explicit write count beats a missing one, each
+ * TTL bucket is taken from whichever copy reported it, and output is the larger (final) count.
+ */
+function reconcileCopies(a: NormalizedLogRow, b: Omit<NormalizedLogRow, "ordinal">): Omit<NormalizedLogRow, "ordinal"> | null {
+  if (a.inputTokens !== b.inputTokens || a.cacheReadTokens !== b.cacheReadTokens) return null;
+  if (!a.cacheWriteImplied && !b.cacheWriteImplied && a.cacheWriteTokens !== b.cacheWriteTokens) return null;
+  const bucket = (x: number | undefined, y: number | undefined): number | undefined | null =>
+    x !== undefined && y !== undefined && x !== y ? null : (x ?? y);
+  const w5 = bucket(a.cacheWrite5mTokens, b.cacheWrite5mTokens);
+  const w1 = bucket(a.cacheWrite1hTokens, b.cacheWrite1hTokens);
+  if (w5 === null || w1 === null) return null;
+  const explicit = !a.cacheWriteImplied ? a : b;
+  const write = explicit.cacheWriteTokens;
+  const split = w5 !== undefined || w1 !== undefined ? (w5 ?? 0) + (w1 ?? 0) : 0;
+  const { cacheWriteImplied: _a, ordinal: _o, ...rest } = a;
+  return {
+    ...rest,
+    cacheWriteTokens: write,
+    cacheWrite5mTokens: w5,
+    cacheWrite1hTokens: w1,
+    outputTokens: Math.max(a.outputTokens, b.outputTokens),
+    totalPromptTokens: Math.max(a.totalPromptTokens, b.totalPromptTokens, split > write ? a.inputTokens + a.cacheReadTokens + split : 0),
+    ...(a.cacheWriteImplied && b.cacheWriteImplied ? { cacheWriteImplied: true } : {}),
+  };
+}
+
+/**
+ * Record a measured copy of a request. It keeps the time and order the request was first seen with
+ * (D04) and the model by mergeModel(). A second measured copy is reconciled with the first counter
+ * by counter (reconcileCopies); contradictory copies make the request unmeasured (R12, F03).
  */
 function putMeasured(out: SourceRows, key: string, row: Omit<NormalizedLogRow, "ordinal">, modelFromContext: boolean): void {
   const prev = out.rows.get(key);
-  const first = prev ?? out.unmeasured.get(key);
-  const next: NormalizedLogRow = { ...row, ordinal: first?.ordinal ?? out.seen++ };
-  if (first) {
-    next.timestampMs = first.timestampMs;
-    if (modelFromContext) next.model = first.model;
-    else if (first.model && next.model && first.model !== next.model) next.model = "";
-    else next.model ||= first.model;
+  const marker = out.unmeasured.get(key);
+  const first = prev ?? marker;
+  const { model, conflict } = mergeModel(first, row.model, modelFromContext);
+  const ordinal = first?.ordinal ?? out.seen++;
+  const timestampMs = first?.timestampMs ?? row.timestampMs;
+  const flags = conflict ? { modelConflict: true } : {};
+  if (marker?.contradictory) {
+    Object.assign(marker, { model }, flags);
+    return;
   }
   if (prev) {
-    const better = richness(next) > richness(prev) || (richness(next) === richness(prev) && next.outputTokens >= prev.outputTokens);
-    if (!better) {
-      prev.model = next.model;
+    const merged = reconcileCopies(prev, row);
+    out.rows.delete(key);
+    if (merged === null) {
+      out.unmeasured.set(key, { timestampMs, streamKey: prev.streamKey, model, ordinal, contradictory: true, ...flags });
       return;
     }
+    out.rows.set(key, { ...merged, timestampMs, model, ordinal, ...flags });
+    return;
   }
   out.unmeasured.delete(key);
-  out.rows.set(key, next);
+  out.rows.set(key, { ...row, timestampMs, model, ordinal, ...flags });
 }
 
 /** Record an unmeasured copy of a request, unless some copy of it is already known. */
 function putUnmeasured(out: SourceRows, key: string, marker: Omit<UnmeasuredMarker, "ordinal">, modelFromContext: boolean): void {
   const known = out.rows.get(key) ?? out.unmeasured.get(key);
   if (known) {
-    // Conflicting model evidence from the request itself leaves the model unknown (D04).
-    if (!modelFromContext && known.model && marker.model && known.model !== marker.model) known.model = "";
+    // Conflicting model evidence from the request itself leaves the model unknown (D04, F02).
+    if (!modelFromContext) {
+      const m = mergeModel(known, marker.model, false);
+      known.model = m.model;
+      if (m.conflict) known.modelConflict = true;
+    }
     return;
   }
   out.unmeasured.set(key, { ...marker, ordinal: out.seen++ });
