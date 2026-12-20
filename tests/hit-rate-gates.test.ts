@@ -205,7 +205,7 @@ describe("M5: wrapper exit codes from the built CLI", () => {
       req.on("end", () => {
         const usage = usages[Math.min(call++, usages.length - 1)];
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ id: `r${call}`, choices: [{ message: { role: "assistant", content: "ok" } }], ...(usage ? { usage } : {}) }));
+        res.end(JSON.stringify({ id: `r${call}`, choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "ok" } }], ...(usage ? { usage } : {}) }));
       });
     });
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
