@@ -454,8 +454,8 @@ describe("fallbacks and formatting boundaries", () => {
     expect(formatSeconds(9_999)).toBe("10.0 s");
     const prev1h = JSON.stringify({ model: "m", system: [{ type: "text", text: "s", cache_control: { type: "ephemeral", ttl: "1h" } }], messages: [] });
     const d = run("anthropic", "m", prev1h, prev1h, usage(2_000, 0), 1_900, 61 * 60_000);
-    expect(d.summary).toContain("(>1h anthropic cache TTL)");
+    expect(d.summary).toContain("(>1h anthropic cache TTL of the previous prefix)");
     const d5 = run("anthropic", "m", JSON.stringify({ messages: [] }), JSON.stringify({ messages: [] }), usage(2_000, 0), 1_900, 6 * 60_000);
-    expect(d5.summary).toContain("(>5m anthropic cache TTL)");
+    expect(d5.summary).toContain("(>5m anthropic cache TTL of the previous prefix)");
   });
 });

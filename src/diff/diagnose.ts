@@ -153,6 +153,67 @@ export function cacheTtlMs(provider: ProviderKind, body: Record<string, unknown>
   return 5 * MINUTE_MS;
 }
 
+/** Lifetime range of the cache prefix a request writes or refreshes. */
+export interface CacheTtlPolicy {
+  minMs: number;
+  maxMs: number;
+}
+
+/** Every Anthropic cache_control breakpoint in the request, in render order. */
+function anthropicBreakpoints(body: Record<string, unknown>): unknown[] {
+  const out: unknown[] = [];
+  const visit = (v: unknown): void => {
+    if (v && typeof v === "object" && !Array.isArray(v)) {
+      const cc = (v as Record<string, unknown>).cache_control;
+      if (cc && typeof cc === "object" && !Array.isArray(cc)) out.push(cc);
+    }
+  };
+  visit(body);
+  if (Array.isArray(body.tools)) body.tools.forEach(visit);
+  if (Array.isArray(body.system)) body.system.forEach(visit);
+  if (Array.isArray(body.messages)) {
+    for (const msg of body.messages) {
+      visit(msg);
+      if (msg && typeof msg === "object" && Array.isArray((msg as Record<string, unknown>).content)) {
+        ((msg as Record<string, unknown>).content as unknown[]).forEach(visit);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * The lifetime of the cache prefix a request writes or refreshes, or null when the provider has
+ * no time-based expiry (local servers). Anthropic breakpoints can mix 1h and 5m lifetimes (1h
+ * ones first): the prefix up to the last 1h breakpoint lives an hour, the rest five minutes, so
+ * the policy is a range.
+ */
+export function cacheTtlPolicy(provider: ProviderKind, body: Record<string, unknown> | null): CacheTtlPolicy | null {
+  if (provider === "local-openai") return null;
+  if (provider === "anthropic") {
+    const ttls = (body ? anthropicBreakpoints(body) : []).map((cc) =>
+      isAnthropic1hCacheControl(cc) ? 60 * MINUTE_MS : 5 * MINUTE_MS
+    );
+    if (ttls.length === 0) return { minMs: 5 * MINUTE_MS, maxMs: 5 * MINUTE_MS };
+    return { minMs: Math.min(...ttls), maxMs: Math.max(...ttls) };
+  }
+  const ttl = cacheTtlMs(provider, body) ?? 5 * MINUTE_MS;
+  return { minMs: ttl, maxMs: ttl };
+}
+
+type TtlVerdict = "expired" | "partly_expired" | null;
+
+/**
+ * Whether the previous prefix's lifetime ran out between the two requests' starts. "partly_expired":
+ * the gap is past the shorter lifetime of a mixed policy but not the longer one.
+ */
+function ttlVerdict(policy: CacheTtlPolicy | null, gapMs: number, cacheReadTokens: number): TtlVerdict {
+  if (!policy) return null;
+  if (gapMs > policy.maxMs) return cacheReadTokens === 0 ? "expired" : null;
+  if (policy.minMs < policy.maxMs && gapMs > policy.minMs) return "partly_expired";
+  return null;
+}
+
 function formatTtl(ms: number): string {
   return ms >= 60 * MINUTE_MS ? `${Math.round(ms / (60 * MINUTE_MS))}h` : `${Math.round(ms / MINUTE_MS)}m`;
 }
@@ -249,6 +310,12 @@ export function diagnoseCacheBreak(params: {
   currModel: string;
   currTimestampMs: number;
   currUsage: TokenUsage;
+  /**
+   * When the current request reached kvdiff. Cache age is measured between the two requests'
+   * starts (the prefix is written and read during prefill), not their completions. Defaults to
+   * currTimestampMs.
+   */
+  currRequestStartMs?: number;
   /**
    * The baseline's request body is not available (and why). When set, or when the baseline body is
    * empty, no byte comparison is run: the diagnosis uses token counts and timing only.
@@ -396,8 +463,18 @@ export function diagnoseCacheBreak(params: {
     : lead(`Cache miss at ${where}.`);
   let fullReprocess = false;
 
-  const effectiveTtl = cacheTtlMs(provider, currObj ?? prevObj);
-  const gapMs = currTimestampMs - prevTurn.timestampMs;
+  // The prefix that could have expired is the one the previous request wrote, so its policy applies
+  // (from its body, else the policy stored with it). Age runs from request start to request start.
+  const prevPolicy = prevObj
+    ? cacheTtlPolicy(provider, prevObj)
+    : prevTurn.cacheTtl !== undefined
+      ? prevTurn.cacheTtl
+      : cacheTtlPolicy(provider, null);
+  const policyKnown = prevObj !== null || prevTurn.cacheTtl !== undefined;
+  const gapMs = (params.currRequestStartMs ?? currTimestampMs) - (prevTurn.requestStartedMs ?? prevTurn.timestampMs);
+  const verdict = ttlVerdict(prevPolicy, gapMs, currUsage.cacheReadTokens);
+  const gapText = `${Math.round(gapMs / 1000)}s elapsed between the two requests' starts`;
+  let ttlUncertain = false;
 
   if (currModel !== prevTurn.model) {
     kind = "MODEL_CHANGED";
@@ -416,6 +493,13 @@ export function diagnoseCacheBreak(params: {
   ) {
     kind = "PREFIX_TOO_SHORT";
     summary = `Prompt (${totalPrompt} tokens) is below ${provider} minimum cacheable prefix threshold.`;
+  } else if (unavailable && verdict && prevPolicy) {
+    kind = "TTL_EXPIRED";
+    ttlUncertain = true;
+    summary =
+      `${gapText}, past the ${formatTtl(verdict === "expired" ? prevPolicy.maxMs : prevPolicy.minMs)} ${provider} cache TTL ` +
+      `of the previous prefix, so it most likely expired. Uncertain: location unavailable (${unavailable}), the prompts ` +
+      `could not be compared, so an edit could also explain the miss.`;
   } else if (located.section === "tools") {
     const prevTools = extractToolNames(provider, prevObj);
     const currTools = extractToolNames(provider, currObj);
@@ -434,9 +518,18 @@ export function diagnoseCacheBreak(params: {
     summary = lead(`Earlier conversation history mutated at ${where}.`);
   } else if (located.appendOnly) {
     // The cached prefix is byte-identical; the miss came from outside the request body.
-    if (effectiveTtl !== null && gapMs > effectiveTtl && currUsage.cacheReadTokens === 0) {
+    if (verdict === "expired" && prevPolicy) {
       kind = "TTL_EXPIRED";
-      summary = `Prefix bytes matched, but ${Math.round(gapMs / 1000)}s elapsed since previous turn (>${formatTtl(effectiveTtl)} ${provider} cache TTL).`;
+      ttlUncertain = !policyKnown;
+      summary = `Prefix bytes matched, but ${gapText} (>${formatTtl(prevPolicy.maxMs)} ${provider} cache TTL of the previous prefix).`;
+    } else if (verdict === "partly_expired" && prevPolicy) {
+      kind = "TTL_EXPIRED";
+      ttlUncertain = true;
+      summary = lead(
+        `Prefix bytes matched, but ${gapText}: past the ${formatTtl(prevPolicy.minMs)} lifetime of part of the cached prefix ` +
+          `(its breakpoints mix ${formatTtl(prevPolicy.minMs)} and ${formatTtl(prevPolicy.maxMs)} lifetimes), so the ` +
+          `shorter-lived part likely expired. Uncertain: the provider does not report which breakpoint it served.`
+      );
     } else if (isLocal) {
       const dropped = expectedCacheable > 0 && currUsage.cacheReadTokens < expectedCacheable * LOCAL_DROPPED_FRACTION;
       if (dropped) {
@@ -493,5 +586,6 @@ export function diagnoseCacheBreak(params: {
     wastedTokens: kind === "PREFIX_TOO_SHORT" ? 0 : wastedTokens,
     wastedMs: kind === "PREFIX_TOO_SHORT" ? null : wastedMs,
     ...(fullReprocess ? { fullReprocess: true } : {}),
+    ...(kind === "TTL_EXPIRED" && ttlUncertain ? { ttlUncertain: true } : {}),
   };
 }

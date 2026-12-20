@@ -6,6 +6,7 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import type { BodyStatus, CacheDiagnosis, CostStatus, ProviderKind, SessionSummary, TokenUsage, TurnRecord, TurnSummary } from "./types.js";
 import { extractConversationFingerprint, type ConversationFingerprint } from "./diff/thread.js";
 import { costStatusFor, estimateCost, isCostAvailable } from "./pricing.js";
+import { cacheTtlPolicy } from "./diff/diagnose.js";
 
 const GZIP_MIN_BYTES = 256;
 const MAX_DECOMPRESSED_BODY_BYTES = 32 * 1024 * 1024;
@@ -32,6 +33,8 @@ interface RawTurnSummaryRow {
   response_id?: string | null;
   /** NULL on rows recorded before body status was tracked. */
   body_status?: string | null;
+  cache_ttl_min_ms?: number | null;
+  cache_ttl_max_ms?: number | null;
   /** 1 when a plain or compressed body is stored. */
   has_body?: number | null;
 }
@@ -49,6 +52,7 @@ interface RawTurnRow extends RawTurnSummaryRow {
 const TURN_COLUMNS = `id, session_id, turn_index, timestamp_ms, provider, endpoint, model,
         status_code, latency_ms, healed, heal_changes_json, usage_json,
         cost_usd, cost_status, diagnosis_json, request_started_ms, response_id, body_status,
+        cache_ttl_min_ms, cache_ttl_max_ms,
         (length(raw_request_body) > 0 OR COALESCE(length(raw_request_body_gz), 0) > 0) AS has_body`;
 
 const HIT_RATE_TURN = "t.break_kind NOT IN ('FIRST_TURN', 'USAGE_UNAVAILABLE')";
@@ -185,6 +189,8 @@ export class KvStore {
         previous_response_id TEXT,
         request_started_ms INTEGER,
         body_status TEXT,
+        cache_ttl_min_ms INTEGER,
+        cache_ttl_max_ms INTEGER,
         FOREIGN KEY (session_id) REFERENCES sessions(id)
       );
 
@@ -252,6 +258,13 @@ export class KvStore {
     }
     if (!existing.has("body_status")) {
       this.db.exec("ALTER TABLE turns ADD COLUMN body_status TEXT;");
+    }
+    // The cache lifetime the turn's prefix was written with, so an expiry can be judged after its body is gone.
+    if (!existing.has("cache_ttl_min_ms")) {
+      this.db.exec("ALTER TABLE turns ADD COLUMN cache_ttl_min_ms INTEGER;");
+    }
+    if (!existing.has("cache_ttl_max_ms")) {
+      this.db.exec("ALTER TABLE turns ADD COLUMN cache_ttl_max_ms INTEGER;");
     }
     const version = Number((this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version);
     if (version < 1) {
@@ -367,6 +380,7 @@ export class KvStore {
     const costKnown = isCostAvailable(costStatus);
     const costUsd = costKnown ? (turn.costUsd ?? costBreakdown.costUsd) : null;
     const persistBody = options?.storeBody !== false;
+    const cacheTtl = turn.cacheTtl !== undefined ? turn.cacheTtl : cacheTtlPolicy(turn.provider, parseObject(turn.rawRequestBody));
     const normalized = normalizeDiagnosis(turn.diagnosis, costStatus);
     // Privacy mode: excerpts are cut from request text, so they are never written or returned.
     const diagnosis = persistBody ? normalized : redactDiagnosisExcerpts(normalized, "privacy");
@@ -384,8 +398,9 @@ export class KvStore {
         raw_request_body, raw_request_body_gz,
         explicit_key, first_user_hash, system_hash, message_count,
         cache_read_cost_usd, cache_write_cost_usd, uncached_input_cost_usd, cost_status,
-        response_id, previous_response_id, request_started_ms, body_status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        response_id, previous_response_id, request_started_ms, body_status,
+        cache_ttl_min_ms, cache_ttl_max_ms
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const res = stmt.run(
       turn.sessionId,
@@ -418,7 +433,9 @@ export class KvStore {
       turn.responseId ?? null,
       fp.previousResponseId ?? null,
       turn.requestStartedMs ?? null,
-      persistBody ? "stored" : "not_stored"
+      persistBody ? "stored" : "not_stored",
+      cacheTtl?.minMs ?? null,
+      cacheTtl?.maxMs ?? null
     );
 
     return {
@@ -428,6 +445,7 @@ export class KvStore {
       costStatus,
       diagnosis,
       bodyStatus: persistBody ? "stored" : "not_stored",
+      cacheTtl,
     };
   }
 
@@ -894,7 +912,20 @@ function hydrateTurnSummary(row: RawTurnSummaryRow): TurnSummary {
       : {}),
     responseId: row.response_id ?? null,
     bodyStatus: bodyStatusOf(row),
+    ...(row.cache_ttl_min_ms !== null && row.cache_ttl_min_ms !== undefined &&
+    row.cache_ttl_max_ms !== null && row.cache_ttl_max_ms !== undefined
+      ? { cacheTtl: { minMs: Number(row.cache_ttl_min_ms), maxMs: Number(row.cache_ttl_max_ms) } }
+      : {}),
   };
+}
+
+function parseObject(raw: string): Record<string, unknown> | null {
+  try {
+    const v = JSON.parse(raw) as unknown;
+    return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
 }
 
 const BODY_STATUSES: ReadonlySet<string> = new Set(["stored", "not_stored", "pruned", "decode_failed", "missing"]);

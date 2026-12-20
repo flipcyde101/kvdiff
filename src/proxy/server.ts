@@ -19,7 +19,7 @@ import { detectProvider } from "../providers/detect.js";
 import { parseAnthropicUsage } from "../providers/anthropic.js";
 import { parseOpenAiUsage } from "../providers/openai.js";
 import { extractGeminiModel, parseGeminiUsage } from "../providers/gemini.js";
-import { cacheTtlMs, diagnoseCacheBreak } from "../diff/diagnose.js";
+import { cacheTtlMs, cacheTtlPolicy, diagnoseCacheBreak } from "../diff/diagnose.js";
 import { extractConversationFingerprint } from "../diff/thread.js";
 import { acceptsPromptCacheKey, healRequestPayload } from "../heal/canonicalize.js";
 import { estimateCost } from "../pricing.js";
@@ -885,6 +885,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
                     currModel: model,
                     currTimestampMs: nowMs,
                     currUsage: usage,
+                    currRequestStartMs: startedAt,
                     prevBodyUnavailable,
                   });
                   const { costUsd } = estimateCost(model, usage, prevTurn?.usage.totalPromptTokens ?? 0, {
@@ -897,6 +898,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
                     timestampMs: nowMs,
                     requestStartedMs: startedAt,
                     responseId,
+                    cacheTtl: cacheTtlPolicy(provider, currObj),
                     provider,
                     endpoint: pathname,
                     model,

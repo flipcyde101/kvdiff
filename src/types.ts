@@ -114,6 +114,12 @@ export interface CacheDiagnosis {
    * kind and token counts come from usage and timing only, and byteOffset/jsonPath are null.
    */
   locationUnavailable?: LocationUnavailableReason;
+  /**
+   * TTL_EXPIRED only: the expiry is likely but not certain, e.g. the previous prefix mixed 5m and
+   * 1h breakpoints and only the shorter-lived part can have expired, or the prompts could not be
+   * compared.
+   */
+  ttlUncertain?: boolean;
 }
 
 /**
@@ -153,6 +159,11 @@ export interface TurnRecord {
   requestStartedMs?: number;
   /** Provider response ID (OpenAI `resp_...`/`chatcmpl-...`, Anthropic `msg_...`, Gemini responseId). */
   responseId?: string | null;
+  /**
+   * Lifetime range of the cache prefix this request wrote or refreshed (see cacheTtlPolicy); null
+   * for providers without time-based expiry. Absent on rows recorded before it was stored.
+   */
+  cacheTtl?: { minMs: number; maxMs: number } | null;
   /** Whether the request body is kept; see BodyStatus. Set by the store on every turn it returns. */
   bodyStatus?: BodyStatus;
 }
