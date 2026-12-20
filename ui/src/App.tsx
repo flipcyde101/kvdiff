@@ -14,6 +14,7 @@ import {
   createTurnsLoader,
   EMPTY_TURNS_VIEW,
   mergeSessions,
+  sessionsNeedFollowUp,
   turnsFor,
   type SessionTurnsView,
   type TurnsLoader,
@@ -84,18 +85,23 @@ export function App() {
   const scrollToInspectorPending = useRef(false);
   const streamWasDown = useRef(false);
 
-  const loadAll = async (preserveSelection = true) => {
+  const loadAll = async (preserveSelection = true, followUp = false): Promise<void> => {
     sessionsRequest.current?.abort();
     const ctrl = new AbortController();
     sessionsRequest.current = ctrl;
     const liveDuring = new Map<string, SessionSummary>();
     liveSessionsDuringRequest.current = liveDuring;
     setRefreshing(true);
+    // M16: set when live updates overlapped this snapshot ambiguously; one follow-up refresh then
+    // settles deletions and reused session IDs (a follow-up never schedules another).
+    let refreshAgain = false;
     try {
       const snapshot = await fetchSessions(ctrl.signal);
       if (sessionsRequest.current !== ctrl) return;
       // An older snapshot must not undo totals a live event already showed.
-      const list = mergeSessions(snapshot, [...liveDuring.values()]);
+      const live = [...liveDuring.values()];
+      const list = mergeSessions(snapshot, live);
+      refreshAgain = !followUp && sessionsNeedFollowUp(snapshot, live);
       if (liveSessionsDuringRequest.current === liveDuring) liveSessionsDuringRequest.current = null;
       setErrorMsg(null);
       setSessions(list);
@@ -139,6 +145,7 @@ export function App() {
         sessionsRequest.current = null;
         setLoaded(true);
         setRefreshing(false);
+        if (refreshAgain && !ctrl.signal.aborted) void loadAll(true, true);
       }
     }
   };

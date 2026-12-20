@@ -51,6 +51,21 @@ export function mergeSessions<S extends { id: string; turnCount: number }>(snaps
   return [...added.reverse(), ...merged];
 }
 
+/**
+ * M16: whether a sessions snapshot overlapped live updates in a way the merge cannot order. A live
+ * session the snapshot does not list may be new, or may have been deleted after the update; a live
+ * session whose turn count differs from the snapshot's may be newer, or a replaced session that
+ * reused the ID. Turn counts cannot tell these apart, so the caller refreshes once more, and that
+ * follow-up snapshot (taken after the overlap) is the authority.
+ */
+export function sessionsNeedFollowUp<S extends { id: string; turnCount: number }>(snapshot: S[], liveDuringRequest: S[]): boolean {
+  const byId = new Map(snapshot.map((s) => [s.id, s]));
+  return liveDuringRequest.some((l) => {
+    const s = byId.get(l.id);
+    return !s || s.turnCount !== l.turnCount;
+  });
+}
+
 export interface TurnsLoader {
   /**
    * Load a session's turns, cancelling any load still running. Resolves with the resulting view,
