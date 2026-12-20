@@ -208,7 +208,7 @@ describe("R10: an exhausted ancestor search is distinguishable from a truncated 
     put(store, [u("U"), a("A"), u("X")], 10_001);
     const sel = store.selectBaseline("s", "anthropic", fpOf(target), { startedAtMs: 1e9 });
     expect(sel.searchTruncated).toBe(true);
-    expect(sel.turn?.baselineRelation === "edited").toBe(false);
-    expect(sel.turn?.baselineRelation === "ancestor").toBe(false);
+    // Round 6: nothing read is a comparison, not even an "unproven" one.
+    expect(sel.turn).toBeNull();
   });
 });

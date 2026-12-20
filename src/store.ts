@@ -1130,13 +1130,14 @@ export class KvStore {
         prevTurn = selection.turn;
         built = buildTurn(prevTurn, turnIndex);
       }
+      // A truncated search is recorded whatever the diagnosis (R10).
+      if (selection.searchTruncated) built = { ...built, diagnosis: { ...built.diagnosis, baselineSearchTruncated: true } };
       if (unreliableCandidates !== null && prevTurn === null && built.diagnosis.kind === "FIRST_TURN") {
         built = {
           ...built,
           diagnosis: {
             ...built.diagnosis,
             baselineUnreliable: true,
-            ...(selection.searchTruncated ? { baselineSearchTruncated: true as const } : {}),
             summary: selection.searchTruncated
               ? `No reliable comparison: more than ${unreliableCandidates} earlier requests in this session start the same ` +
                 "conversation, the search stopped at its bound, and none of those read is a proven parent of this request."
@@ -1263,7 +1264,7 @@ export class KvStore {
       // a proven ancestor with no other candidate sharing its start (nothing older can change the
       // choice, see chooseAncestor); otherwise every candidate is read, since an older one can be a
       // longer ancestor or a closer edit. The search is bounded: one that ends at the bound gives no
-      // proven best comparison (relation "unproven"), never a claim that none exists.
+      // comparison at all (searchTruncated), never a claim that none exists.
       const page = this.db.prepare(`
           SELECT id, history_hashes, ${STARTED} AS started FROM turns
           WHERE session_id = ? AND first_user_hash = ? AND explicit_key IS ? AND message_count <= ? ${filters}
@@ -1303,14 +1304,13 @@ export class KvStore {
         const t = byId(pick.id);
         compactionCandidate = t ? { ...t, baselineRelation: "predecessor" } : null;
       }
-      if (chosen?.relation === "ancestor") {
-        // A truncated search proves this turn is an ancestor, not that it is the best comparison.
-        return found(byId(chosen.id), truncated && !newestDecides(candidates, fp) ? "unproven" : "ancestor");
-      }
       if (candidates.length > 0) {
-        // An inferred edit is only the closest of the turns read: behind a truncated search an unseen
-        // stronger ancestor may exist, so there is no reliable comparison (R10).
-        if (chosen === null || truncated) return { turn: null, unreliableCandidates: candidates.length, compactionCandidate, searchTruncated: truncated };
+        // Behind a truncated search the turns read are not all the candidates: an unseen stronger
+        // ancestor or closer edit may exist, so nothing read is a reliable comparison unless the
+        // newest candidate decides it on its own (R10).
+        if (chosen === null || (truncated && !newestDecides(candidates, fp))) {
+          return { turn: null, unreliableCandidates: candidates.length, compactionCandidate, searchTruncated: truncated };
+        }
         return found(byId(chosen.id), chosen.relation);
       }
     }
