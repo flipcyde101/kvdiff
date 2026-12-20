@@ -75,7 +75,7 @@ All notable changes to kvdiff are recorded here. The format follows [Keep a Chan
 ### Changed
 
 - `kvdiff sessions --json` and `kvdiff report --json` are now `schemaVersion: 2`. Turns add `costStatus`; `costUsd`, `diagnosis.wastedUsd` and `diagnosis.cacheHitRate` are nullable; `usage.reported` lists the counters the provider sent. Sessions add `knownCostUsd`, `pricedTurnCount`, `localTurnCount`, `unpricedTurnCount`, `unpricedByReason` (`unpriced`, `unmeasured`, `legacy`), `priceCoverage`, `knownWastedUsd`, `unpricedWasteTurnCount` and `hitRateTurnCount`. `totalCostUsd` and `totalWastedUsd` are `null` unless every turn's figure is known; `avgCacheHitRate`, `weightedCacheHitRate` and the cost components are `null` when nothing backs them. `breaksByKind` entries add `unpricedTurns`, and their `wastedUsd` is `null` when no turn of that kind has a known dollar loss. The session API (`/__kvdiff/api/sessions`) and the live event stream carry the same session and turn fields.
-- `kvdiff audit-logs --json` is now `schemaVersion: 3` (fields above; error payloads use the same version).
+- `kvdiff audit-logs --json` is now `schemaVersion: 4` (error payloads use the same version). Version 3 brought the price fields above. Version 4: a record missing a cache counter is counted in `unmeasuredRequests` instead of as 0; `weightedCacheHitRate` is `null` without a measured prompt; a loss where either request's model is unknown has the cause `UNKNOWN_MODEL`, never `MODEL_CHANGED` or `RAPID_SAME_MODEL_MISS`.
 
 ## [0.1.2] - 2026-12-04
 
