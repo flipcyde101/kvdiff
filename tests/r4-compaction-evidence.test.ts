@@ -151,3 +151,44 @@ describe("D07/H4: a healthy hit never claims a counted miss and keeps the infere
     expect(d.baselineInferred).toBe(true);
   });
 });
+
+describe("M12: counter provenance on the TTL path", () => {
+  const MIN = 60_000;
+  const CLAUDE = "claude-sonnet-4-5";
+  const body = (extra: boolean) => ({
+    model: CLAUDE,
+    system: "You are a coding agent.",
+    messages: [
+      { role: "user", content: [{ type: "text", text: "first question", cache_control: { type: "ephemeral" } }] },
+      ...(extra ? [{ role: "assistant", content: "answer" }, { role: "user", content: "follow-up" }] : []),
+    ],
+  });
+  const zero = (reported: TokenUsage["reported"], extra: Partial<TokenUsage> = {}): TokenUsage => ({
+    inputTokens: 5_000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 10, totalPromptTokens: 5_000, reported, ...extra,
+  });
+  const run = (provider: ProviderKind, m: string, p: TurnRecord, curr: unknown) =>
+    diagnoseCacheBreak({
+      provider,
+      prevTurn: p,
+      currBody: Buffer.from(JSON.stringify(curr), "utf8"),
+      currModel: m,
+      currTimestampMs: p.timestampMs + 10 * MIN + 1_000,
+      currRequestStartMs: p.timestampMs + 10 * MIN,
+      currUsage: { inputTokens: 5_200, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 10, totalPromptTokens: 5_200, reported: { prompt: true, cacheRead: true, cacheWrite: true, output: true } },
+    });
+
+  it("an Anthropic baseline whose provenance says a cache counter was missing is an uncertain expiry", () => {
+    const p = prev("anthropic", CLAUDE, body(false), zero({ prompt: true, cacheRead: false, cacheWrite: true, output: true }), "ancestor");
+    const d = run("anthropic", CLAUDE, p, body(true));
+    expect(d.kind).toBe("TTL_EXPIRED");
+    expect(d.ttlUncertain).toBe(true);
+  });
+
+  it("an explicit OpenAI zero write is not described as a missing write count", () => {
+    const ob = { model: "gpt-5.4", messages: [{ role: "user", content: "x".repeat(5_000) }] };
+    const p = prev("openai", "gpt-5.4", ob, zero({ prompt: true, cacheRead: true, cacheWrite: true, output: true }), "ancestor");
+    const d = run("openai", "gpt-5.4", p, { ...ob, messages: [...ob.messages, { role: "assistant", content: "a" }, { role: "user", content: "b" }] });
+    expect(d.summary).not.toMatch(/no cache-write count/);
+    expect(d.ttlUncertain ?? true).toBe(true);
+  });
+});

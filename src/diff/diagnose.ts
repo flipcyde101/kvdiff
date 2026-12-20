@@ -686,10 +686,17 @@ export function diagnoseCacheBreak(params: {
     provider === "anthropic" && prevCountersReported && prevUsage.cacheReadTokens === 0 && prevUsage.cacheWriteTokens === 0;
   const prevWritesExplicit = prevUsage.cacheWriteImplied !== true && prevUsage.cacheWriteTokens > 0;
   const prevWritesUnreported = (provider === "openai" || provider === "gemini") && prevUsage.cacheReadTokens === 0 && !prevWritesExplicit;
+  // A write count the provider did report as zero (not an absent count), so the text says so (M12).
+  const prevWritesZeroReported =
+    prevWritesUnreported && prevUsage.cacheWriteImplied !== true && prevUsage.reported?.cacheWrite === true && prevUsage.cacheWriteTokens === 0;
   // An Anthropic baseline with zero reads and writes whose counter provenance was not recorded
-  // (older rows): whether it cached anything is unknown.
+  // (older rows), or whose provenance says a cache counter was missing: whether it cached anything
+  // is unknown.
   const prevProvenanceMissing =
-    provider === "anthropic" && !prevUsage.reported && prevUsage.cacheReadTokens === 0 && prevUsage.cacheWriteTokens === 0;
+    provider === "anthropic" &&
+    (!prevUsage.reported || prevUsage.reported.cacheRead !== true || prevUsage.reported.cacheWrite !== true) &&
+    prevUsage.cacheReadTokens === 0 &&
+    prevUsage.cacheWriteTokens === 0;
   const prevCacheUnconfirmed = prevWritesUnreported || prevProvenanceMissing;
   const verdict = prevCachedNothing ? null : ttlVerdict(prevPolicy, gapMs, currUsage.cacheReadTokens);
   const gapText =
@@ -746,10 +753,14 @@ export function diagnoseCacheBreak(params: {
       kind = "TTL_EXPIRED";
       ttlUncertain = !policyKnown || startEstimated || currStartMissing || prevCacheUnconfirmed;
       summary = `Prefix bytes matched, but ${gapText} (>${formatTtl(prevPolicy.maxMs)} ${provider} cache TTL of the previous prefix).`;
-      if (prevWritesUnreported) {
+      if (prevWritesZeroReported) {
+        summary += ` Uncertain: the previous request reported no cache reads and zero cache writes, so whether it left a cached prefix is unknown.`;
+      } else if (prevWritesUnreported) {
         summary += ` Uncertain: the previous request reported no cache reads and no cache-write count.`;
       } else if (prevProvenanceMissing) {
-        summary += ` Uncertain: the previous request reported no cache reads or writes, and which counters it reported was not recorded.`;
+        summary += prevUsage.reported
+          ? ` Uncertain: the previous request reported no cache reads or writes, and not every cache counter was reported.`
+          : ` Uncertain: the previous request reported no cache reads or writes, and which counters it reported was not recorded.`;
       } else if (currStartMissing || startEstimated) {
         summary += " Uncertain: the elapsed time is estimated.";
       }
