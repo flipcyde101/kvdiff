@@ -664,11 +664,35 @@ function extractModelFromRequest(
   return `${provider}-unknown`;
 }
 
-/** Usage and provider error of a non-streaming body (an array is a Gemini JSON stream). */
-function parseProviderBody(provider: ProviderKind, payload: unknown): { usage: TokenUsage; providerError: string | null } {
+/**
+ * What a buffered (non-SSE) 2xx response body says about the generation:
+ * - `readable`: a JSON object (one whole response) or array (a Gemini JSON stream). An object is
+ *   complete unless it is a provider error object. An array keeps the stream's own outcome, as the
+ *   SSE path does: complete only with its terminal chunk (finishReason / blockReason), else
+ *   unterminated, or provider_error when a chunk carried an error.
+ * - `malformed`: not JSON, cut off (including past the inspection buffer), empty, or a JSON
+ *   scalar. Nothing reliable about usage or completion can be read from it.
+ */
+export type ProviderBodyOutcome =
+  | { kind: "readable"; payload: object; usage: TokenUsage; providerError: string | null; generationStatus: GenerationStatus }
+  | { kind: "malformed" };
+
+export function parseProviderBody(provider: ProviderKind, bodyText: string): ProviderBodyOutcome {
+  let payload: unknown;
+  try {
+    payload = JSON.parse(bodyText);
+  } catch {
+    return { kind: "malformed" };
+  }
+  if (payload === null || typeof payload !== "object") return { kind: "malformed" };
   const acc = createUsageAccumulator(provider);
-  for (const item of Array.isArray(payload) ? payload : [payload]) acc.push(item);
-  return { usage: acc.finish(), providerError: acc.outcome().providerError };
+  const items: unknown[] = Array.isArray(payload) ? payload : [payload];
+  const isStream = Array.isArray(payload);
+  for (const item of items) acc.push(item);
+  const outcome = acc.outcome();
+  const generationStatus: GenerationStatus =
+    outcome.providerError !== null ? "provider_error" : isStream ? generationStatusOf(outcome) : "complete";
+  return { kind: "readable", payload, usage: acc.finish(), providerError: outcome.providerError, generationStatus };
 }
 
 function generationStatusOf(outcome: StreamOutcome): GenerationStatus {
@@ -1215,24 +1239,27 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
                   upstreamRes.headers["content-encoding"],
                   maxRequestBytes
                 );
-                let parsedPayload: unknown = null;
-                if (respDecoded.status === "identity" || respDecoded.status === "decoded") {
-                  try {
-                    parsedPayload = JSON.parse(respDecoded.body.toString("utf8"));
-                  } catch {
-                    parsedPayload = null;
-                  }
-                } else {
+                if (respDecoded.status !== "identity" && respDecoded.status !== "decoded") {
                   // Compressed bytes are never parsed as JSON; without a readable body there is no turn.
                   logSkippedInspection(`response to ${req.method} ${pathname}`, `response_${respDecoded.reason}`, describeDecodeFailure(respDecoded));
                   return;
                 }
-                const parsedBody = parseProviderBody(provider, parsedPayload);
+                const parsedBody = parseProviderBody(provider, respDecoded.body.toString("utf8"));
+                if (parsedBody.kind === "malformed") {
+                  // An HTTP 2xx alone is not a complete generation: an unreadable body is no turn.
+                  logSkippedInspection(
+                    `response to ${req.method} ${pathname}`,
+                    "response_malformed",
+                    respBytes >= maxBufferedBytes
+                      ? `body exceeds the ${maxBufferedBytes}-byte inspection buffer`
+                      : "body is not a JSON object or array"
+                  );
+                  return;
+                }
                 usage = parsedBody.usage;
-                responseId = extractResponseId(parsedPayload);
+                responseId = extractResponseId(parsedBody.payload);
                 providerError = parsedBody.providerError;
-                // A whole 2xx body is complete unless it is a provider error object.
-                generationStatus = providerError !== null ? "provider_error" : "complete";
+                generationStatus = parsedBody.generationStatus;
               }
               if (generationStatus !== "complete") {
                 process.stderr.write(

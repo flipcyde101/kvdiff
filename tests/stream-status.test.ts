@@ -206,4 +206,70 @@ describe("M3: incomplete generations are recorded but never used as a baseline",
     await waitFor(() => recorded.length === 1, 3000, "the turn");
     expect(recorded[0].generationStatus).toBe("provider_error");
   });
+  async function geminiProxy(sessionId: string, body: string) {
+    const upstream = await startMockUpstream(async (req, res) => {
+      await readBody(req);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(body);
+    });
+    cleanups.push(() => closeServer(upstream.server));
+    const store = new KvStore(":memory:");
+    cleanups.push(() => store.close());
+    const recorded: TurnRecord[] = [];
+    const proxy = await createProxyServer({
+      store,
+      port: 0,
+      heal: false,
+      defaultSessionId: sessionId,
+      upstreamGemini: upstream.url,
+      onTurnRecorded: (t) => recorded.push(t),
+    });
+    cleanups.push(() => proxy.close());
+    const req = { contents: [{ role: "user", parts: [{ text: "hi" }] }] };
+    const r = await fetch(`${proxy.url}/v1beta/models/gemini-2.5-pro:streamGenerateContent`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(req),
+    });
+    await r.text();
+    await proxy.drainRecordings(3000);
+    const baseline = store.findBaselineTurn(sessionId, "gemini", extractConversationFingerprint("gemini", Buffer.from(JSON.stringify(req))));
+    return { recorded, baseline };
+  }
+
+  it("gemini JSON-array stream without a finishReason is unterminated and never a baseline (same as SSE)", async () => {
+    const partial = JSON.stringify([
+      { candidates: [{ content: { parts: [{ text: "Hel" }] } }], usageMetadata: { promptTokenCount: 4000, cachedContentTokenCount: 3000 } },
+    ]);
+    const { recorded, baseline } = await geminiProxy("s-m3g", partial);
+    expect(recorded).toHaveLength(1);
+    expect(recorded[0].generationStatus).toBe("unterminated");
+    expect(recorded[0].usage.usageAvailable).toBe(true);
+    expect(baseline).toBeNull();
+  });
+
+  it("gemini JSON-array stream that ends with a finishReason is complete; an error chunk is a provider error", async () => {
+    const done = JSON.stringify([
+      { candidates: [{ content: { parts: [{ text: "Hel" }] } }] },
+      { candidates: [{ content: { parts: [{ text: "lo" }] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 4000 } },
+    ]);
+    const ok = await geminiProxy("s-m3g2", done);
+    expect(ok.recorded[0].generationStatus).toBe("complete");
+    expect(ok.baseline?.id).toBe(ok.recorded[0].id);
+    const failed = JSON.stringify([
+      { candidates: [{ content: { parts: [{ text: "Hel" }] } }], usageMetadata: { promptTokenCount: 4000 } },
+      { error: { code: 503, status: "UNAVAILABLE", message: "overloaded" } },
+    ]);
+    const bad = await geminiProxy("s-m3g3", failed);
+    expect(bad.recorded[0].generationStatus).toBe("provider_error");
+    expect(bad.baseline).toBeNull();
+  });
+
+  it("a 200 response whose body is not readable JSON is never recorded as a complete generation", async () => {
+    for (const [i, body] of ['{"candidates":[{"content":', "", '"just a string"'].entries()) {
+      const { recorded, baseline } = await geminiProxy(`s-m3bad${i}`, body);
+      expect(recorded, JSON.stringify(body)).toEqual([]);
+      expect(baseline).toBeNull();
+    }
+  });
 });
