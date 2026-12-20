@@ -737,13 +737,19 @@ function extractModelFromRequest(
  * - `malformed`: not JSON, cut off (including past the inspection buffer), empty, or a JSON
  *   scalar. Nothing reliable about usage or completion can be read from it.
  * `generationRoute` is the provider route without the proxy's route prefix (see
- * `healOperationForRoute`); without it, any provider's completion evidence is accepted.
+ * `healOperationForRoute`); without it, the evidence of whichever operation the body's shape
+ * shows is read. `requestedChoices` is the request's `n` (see `requestedChoiceCount`).
  */
 export type ProviderBodyOutcome =
   | { kind: "readable"; payload: object; usage: TokenUsage; providerError: string | null; generationStatus: GenerationStatus }
   | { kind: "malformed" };
 
-export function parseProviderBody(provider: ProviderKind, bodyText: string, generationRoute?: string): ProviderBodyOutcome {
+export function parseProviderBody(
+  provider: ProviderKind,
+  bodyText: string,
+  generationRoute?: string,
+  requestedChoices?: number | null
+): ProviderBodyOutcome {
   let payload: unknown;
   try {
     payload = JSON.parse(bodyText);
@@ -762,7 +768,7 @@ export function parseProviderBody(provider: ProviderKind, bodyText: string, gene
       ? "provider_error"
       : isStream
         ? generationStatusOf(outcome)
-        : bufferedObjectStatus(provider, operation, payload as Record<string, unknown>);
+        : bufferedObjectStatus(provider, operation, payload as Record<string, unknown>, requestedChoices ?? null);
   return { kind: "readable", payload, usage: acc.finish(), providerError: outcome.providerError, generationStatus };
 }
 
@@ -770,9 +776,12 @@ type JsonObj = Record<string, unknown>;
 const asObj = (v: unknown): JsonObj | null => (v !== null && typeof v === "object" && !Array.isArray(v) ? (v as JsonObj) : null);
 const isCount = (v: unknown): boolean => typeof v === "number" && Number.isFinite(v) && v >= 0;
 
-/** `status` words that end a generation normally (Responses `incomplete`: output cut, prompt read). */
-const TERMINAL_STATUS = new Set(["completed", "complete", "incomplete", "succeeded", "success", "done"]);
+/** `status` words that say a generation has not finished yet, on any operation (a known nonterminal state). */
+const NONTERMINAL_STATUS = new Set(["queued", "in_progress", "pending", "running", "processing", "scheduled"]);
+/** `status` words that say a generation failed, on any operation. */
 const FAILED_STATUS = new Set(["failed", "cancelled", "canceled", "expired"]);
+/** Responses API statuses that end a response normally (`incomplete`: output cut, prompt read). */
+const RESPONSES_TERMINAL_STATUS = new Set(["completed", "incomplete"]);
 
 /** Real prompt counters of the provider's usage object (a minimal compatible server's evidence). */
 function hasPromptCounters(provider: ProviderKind, obj: JsonObj): boolean {
@@ -790,40 +799,79 @@ function hasPromptCounters(provider: ProviderKind, obj: JsonObj): boolean {
 }
 
 /**
- * M3: completion evidence for one buffered response object, for the recognized provider and
- * operation (null: unknown route, any provider's evidence counts).
- * 1. An explicit nonterminal state wins: a `status` that is not a terminal word (queued,
- *    in_progress, an ack's own words), Anthropic `stop_reason: null`, a choice whose
- *    `finish_reason` is null, llama.cpp `stop: false`. `failed`/`cancelled` is a provider error.
- * 2. Then provider-specific evidence: a terminal Responses status; an Anthropic message's string
- *    `stop_reason`; a string `finish_reason` on every choice; a Gemini candidate's `finishReason`
- *    or a `promptFeedback.blockReason`; llama.cpp `stop: true`.
- * 3. Otherwise only real prompt counters (a minimal compatible server that sends just `usage`).
- * Generic members (`status`, `type`, `object`, an empty `usage`) are never evidence on their own.
+ * One operation's reading of a buffered object: null when the object carries none of that
+ * operation's generation container (a minimal body), else what the container's own terminal
+ * evidence says. `known`: the route named this operation (a Responses `status` is then the
+ * response's own; on an unknown route only an `output` list or `object: "response"` shows one).
  */
-function bufferedObjectStatus(provider: ProviderKind, operation: HealOperation | null, obj: JsonObj): GenerationStatus {
+type Classifier = (obj: JsonObj, known: boolean, requestedChoices: number | null) => GenerationStatus | null;
+
+const responsesEvidence: Classifier = (obj, known) => {
+  const status = typeof obj.status === "string" ? obj.status.toLowerCase() : null;
+  const container = Array.isArray(obj.output) || (status !== null && (known || obj.object === "response"));
+  if (!container) return null;
+  return status !== null && RESPONSES_TERMINAL_STATUS.has(status) ? "complete" : "unterminated";
+};
+
+const choicesEvidence: Classifier = (obj, _known, requestedChoices) => {
+  if (!("choices" in obj)) return null;
+  const choices = Array.isArray(obj.choices) ? obj.choices.map(asObj) : null;
+  if (choices === null || choices.length === 0) return "unterminated";
+  if (!choices.every((c) => c !== null && typeof c.finish_reason === "string")) return "unterminated";
+  if (requestedChoices !== null) {
+    const indexes = new Set(choices.map((c, i) => (typeof c!.index === "number" ? c!.index : i)));
+    if (indexes.size < requestedChoices) return "unterminated";
+  }
+  return "complete";
+};
+
+const anthropicEvidence: Classifier = (obj) => {
+  if (!Array.isArray(obj.content) && !("stop_reason" in obj)) return null;
+  return typeof obj.stop_reason === "string" ? "complete" : "unterminated";
+};
+
+const geminiEvidence: Classifier = (obj) => {
+  if (typeof asObj(obj.promptFeedback)?.blockReason === "string") return "complete";
+  if (!("candidates" in obj)) return null;
+  const candidates = Array.isArray(obj.candidates) ? obj.candidates.map(asObj) : null;
+  if (candidates === null || candidates.length === 0) return "unterminated";
+  return candidates.every((c) => c !== null && typeof c.finishReason === "string") ? "complete" : "unterminated";
+};
+
+const llamaEvidence: Classifier = (obj) => (typeof obj.stop === "boolean" ? (obj.stop ? "complete" : "unterminated") : null);
+
+const CLASSIFIERS: Record<HealOperation, Classifier> = {
+  "openai.responses": responsesEvidence,
+  "openai.chat": choicesEvidence,
+  "openai.completions": choicesEvidence,
+  "anthropic.messages": anthropicEvidence,
+  "gemini.generateContent": geminiEvidence,
+  "llamacpp.completion": llamaEvidence,
+};
+/** Unknown route: the first operation whose container the body carries (most specific first). */
+const SHAPE_ORDER: Classifier[] = [responsesEvidence, anthropicEvidence, choicesEvidence, geminiEvidence, llamaEvidence];
+
+/**
+ * M3 / C02: completion evidence for one buffered response object, provider-specific and positive.
+ * 1. A known nonterminal `status` (queued, in_progress, ...) wins on any operation, and a failed or
+ *    cancelled one is a provider error. Any other `status` word is the operation's business only:
+ *    the Responses API's own `status` must be `completed` or `incomplete`; elsewhere it is
+ *    unrelated metadata (a gateway's `"status": "ok"`) and neither completes nor invalidates.
+ * 2. The recognized operation's container, when present, decides (see the classifiers): every
+ *    chat choice has a string `finish_reason` (and at least the requested `n` distinct choices);
+ *    an Anthropic message has a string `stop_reason`; every Gemini candidate has a `finishReason`,
+ *    or the prompt was blocked; llama.cpp says `stop: true`. Another provider's fields are not read.
+ * 3. Only a minimal body without any such container falls back to real prompt counters.
+ */
+function bufferedObjectStatus(provider: ProviderKind, operation: HealOperation | null, obj: JsonObj, requestedChoices: number | null): GenerationStatus {
   const status = typeof obj.status === "string" ? obj.status.toLowerCase() : null;
   if (status !== null && FAILED_STATUS.has(status)) return "provider_error";
-  if (status !== null && !TERMINAL_STATUS.has(status)) return "unterminated";
-  if ("stop_reason" in obj && obj.stop_reason === null) return "unterminated";
-  if (obj.stop === false) return "unterminated";
-  const choices = Array.isArray(obj.choices) ? obj.choices.map(asObj) : null;
-  if (choices?.some((c) => c !== null && "finish_reason" in c && c.finish_reason === null)) return "unterminated";
-
-  const any = operation === null;
-  const responses = operation === "openai.responses" || (any && (obj.object === "response" || Array.isArray(obj.output)));
-  if (responses && status !== null) return "complete";
-  if ((any || operation === "anthropic.messages") && obj.type === "message" && typeof obj.stop_reason === "string") return "complete";
-  const choiceOps = any || operation === "openai.chat" || operation === "openai.completions";
-  if (choiceOps && choices !== null && choices.length > 0 && choices.every((c) => c !== null && typeof c.finish_reason === "string")) {
-    return "complete";
+  if (status !== null && NONTERMINAL_STATUS.has(status)) return "unterminated";
+  const classifiers = operation === null ? SHAPE_ORDER : [CLASSIFIERS[operation]];
+  for (const classify of classifiers) {
+    const evidence = classify(obj, operation !== null, requestedChoices);
+    if (evidence !== null) return evidence;
   }
-  if (any || operation === "gemini.generateContent") {
-    const candidates = Array.isArray(obj.candidates) ? obj.candidates.map(asObj) : null;
-    if (candidates !== null && candidates.length > 0 && candidates.every((c) => c !== null && typeof c.finishReason === "string")) return "complete";
-    if (typeof asObj(obj.promptFeedback)?.blockReason === "string") return "complete";
-  }
-  if ((any || operation === "llamacpp.completion") && obj.stop === true) return "complete";
   return hasPromptCounters(provider, obj) ? "complete" : "unterminated";
 }
 
@@ -1718,7 +1766,12 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
                   logSkippedInspection(`response to ${req.method} ${pathname}`, `response_${respDecoded.reason}`, describeDecodeFailure(respDecoded));
                   return;
                 }
-                const parsedBody = parseProviderBody(provider, respDecoded.body.toString("utf8"), route);
+                const parsedBody = parseProviderBody(
+                  provider,
+                  respDecoded.body.toString("utf8"),
+                  route,
+                  hasChoiceStream(provider, route) ? requestedChoiceCount(provider, route, requestObject()) : null
+                );
                 if (parsedBody.kind === "malformed") {
                   // An HTTP 2xx alone is not a complete generation: an unreadable body is no turn.
                   countOutcome(sessionId, "unreadable");
