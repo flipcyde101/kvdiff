@@ -1,4 +1,5 @@
 import type { ProviderKind } from "../types.js";
+import { isGeminiGenerationPath } from "./gemini.js";
 
 export function detectProvider(
   urlPath: string,
@@ -11,10 +12,9 @@ export function detectProvider(
     return "anthropic";
   }
 
-  if (
-    /^\/v1(?:beta)?\/models\/[^/]+:(?:streamGenerateContent|generateContent)/i.test(cleanPath) ||
-    headers["x-goog-api-key"] !== undefined
-  ) {
+  // The path decides on its own: Vertex AI and Gemini OAuth requests carry a Bearer token, not an
+  // x-goog-api-key header (N14).
+  if (isGeminiGenerationPath(cleanPath) || headers["x-goog-api-key"] !== undefined) {
     return "gemini";
   }
 

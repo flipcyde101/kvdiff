@@ -15,10 +15,24 @@ function isFiniteNum(v: unknown): v is number {
   return typeof v === "number" && Number.isFinite(v);
 }
 
+/**
+ * The model part of a Gemini route, as the proxy records generations (GENERATION_ROUTES.gemini in
+ * src/proxy/server.ts): `/v1`, `/v1beta` or `/v1alpha`, optionally the Vertex AI
+ * `projects/<p>/locations/<l>/publishers/google/` segment, then `models/<model>`. Not anchored at
+ * the start of the path: a route prefix may come before the API version (N14).
+ */
+const GEMINI_MODEL_ROUTE = String.raw`(?:^|\/)v1(?:beta|alpha)?\/(?:projects\/[^/]+\/locations\/[^/]+\/publishers\/google\/)?models\/([^/:]+)`;
+const GEMINI_MODEL = new RegExp(GEMINI_MODEL_ROUTE, "i");
+const GEMINI_GENERATION = new RegExp(`${GEMINI_MODEL_ROUTE}:(?:streamGenerateContent|generateContent)`, "i");
+
 export function extractGeminiModel(urlPath: string): string {
   const cleanPath = urlPath.split("?")[0] || "";
-  const match = /\/v1(?:beta)?\/models\/([^/:]+)/i.exec(cleanPath);
-  return match?.[1] ?? "gemini-unknown";
+  return GEMINI_MODEL.exec(cleanPath)?.[1] ?? "gemini-unknown";
+}
+
+/** A Gemini generation route (generateContent or streamGenerateContent), with or without a route prefix. */
+export function isGeminiGenerationPath(urlPath: string): boolean {
+  return GEMINI_GENERATION.test(urlPath.split("?")[0] || "");
 }
 
 export function createGeminiUsageAccumulator(): UsageAccumulator {
