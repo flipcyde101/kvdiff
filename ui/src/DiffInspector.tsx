@@ -2,15 +2,16 @@ import { useState } from "preact/hooks";
 import type { TurnSummary } from "./api.js";
 import { highlightSnippetAt } from "../../src/diff/highlight.js";
 import {
+  diagnosisLabel,
   formatTokens,
   generationLabel,
   hitLabel,
+  inspectorHitText,
+  inspectorLocation,
   isBreakTurn,
-  locationUnavailableNote,
   promptCountersLabel,
   snippetDiffs,
   turnCostLabel,
-  turnKindLabel,
   turnLossLabel,
 } from "./labels.js";
 
@@ -37,18 +38,13 @@ export function DiffInspector({ turn }: Props) {
   const prevTurnLabel = typeof d.prevTurnIndex === "number" ? `Turn ${d.prevTurnIndex}` : `Turn ${turn.turnIndex - 1}`;
   const gen = generationLabel(turn);
   const hitCell = hitLabel(turn);
-  const hit =
-    d.kind === "FIRST_TURN"
-      ? d.cacheHitRate === null
-        ? "n/a"
-        : "warm-up"
-      : gen && hitCell.text !== "n/a"
-        ? `${hitCell.text} · partial`
-        : hitCell.text;
+  const hit = inspectorHitText(turn);
   const cost = turnCostLabel(turn);
   const compaction = d.kind === "COMPACTED" ? d.compaction : undefined;
   const loss = turnLossLabel(turn);
-  const location = d.locationUnavailable ? locationUnavailableNote(d.locationUnavailable) : null;
+  // A11: an unavailable location (or unreliable baseline) hides stray stored coordinates too.
+  const where = inspectorLocation(d);
+  const location = where.note;
   const knownLoss = d.wastedUsd !== null && d.wastedUsd > 0;
   const lossLabel = compaction ? "One-time re-cache" : knownLoss ? "Lost to this miss" : "Re-read";
   const lossHot = !compaction && (knownLoss || (d.wastedTokens ?? 0) > 0);
@@ -67,7 +63,8 @@ export function DiffInspector({ turn }: Props) {
     <div class="inspector-card">
       <div class="insp-top">
         <h2 class="insp-title">
-          Turn {turn.turnIndex} · {turnKindLabel(turn)}
+          Turn {turn.turnIndex} · {diagnosisLabel(turn)}
+          {turn.healed && <span class="tag healed insp-tag">Healed</span>}
           {gen && <span class="tag incomplete insp-tag">{gen.text}</span>}
           <small>
             {turn.provider} · {turn.model}
@@ -107,13 +104,11 @@ export function DiffInspector({ turn }: Props) {
         </div>
         <div class="figure">
           <dt>JSONPath</dt>
-          <dd class={d.jsonPath === null ? "muted" : ""}>{d.jsonPath ?? (location ? "not comparable" : "n/a")}</dd>
+          <dd class={where.showCoordinates && d.jsonPath !== null ? "" : "muted"}>{where.jsonPath}</dd>
         </div>
         <div class="figure">
           <dt>Byte offset</dt>
-          <dd class={d.byteOffset === null ? "muted" : ""}>
-            {d.byteOffset !== null ? d.byteOffset.toLocaleString("en-US") : location ? "not comparable" : "n/a"}
-          </dd>
+          <dd class={where.showCoordinates ? "" : "muted"}>{where.byteOffset}</dd>
         </div>
         <div class="figure">
           <dt>Prompt tokens</dt>
@@ -174,7 +169,7 @@ export function DiffInspector({ turn }: Props) {
         </p>
       )}
 
-      {d.excerptRedacted && !d.prevSnippet && !d.currSnippet && d.byteOffset !== null && (
+      {!location && d.excerptRedacted && !d.prevSnippet && !d.currSnippet && d.byteOffset !== null && (
         <p class="snip-hidden">
           {d.excerptRedacted === "privacy"
             ? "Excerpt hidden (privacy mode). kvdiff ran with --no-store-body, so no request text is stored or sent; the byte offset and JSON path above still show where the prompt changed."
@@ -182,7 +177,7 @@ export function DiffInspector({ turn }: Props) {
         </p>
       )}
 
-      {d.byteOffset !== null && (d.prevSnippet || d.currSnippet) && (
+      {where.showSnippets && (
         <div class="snips">
           <div>
             <div class="snip-label">

@@ -38,8 +38,77 @@ export const BASELINE_UNRELIABLE_LABEL = "No reliable comparison turn";
 /** The name shown in tags and the inspector title: healed, no reliable baseline, or the kind. */
 export function turnKindLabel(t: TurnSummary): string {
   if (t.healed) return "Healed";
+  return diagnosisLabel(t);
+}
+
+/** The diagnosis alone (no healing precedence): no reliable baseline, or the kind's name. */
+export function diagnosisLabel(t: TurnSummary): string {
   if (t.diagnosis.kind === "FIRST_TURN" && t.diagnosis.baselineUnreliable) return BASELINE_UNRELIABLE_LABEL;
-  return KIND_LABEL[t.diagnosis.kind];
+  return KIND_LABEL[t.diagnosis.kind] ?? "Unrecognised miss";
+}
+
+export type TurnTagTone = "incomplete" | "healed" | "hot" | "expected" | "plain";
+
+/**
+ * A12: the waterfall tags of a turn, each judged on its own: generation status, healing and the
+ * diagnosis. A healed turn that was also compacted shows both "Healed" and "Context compacted";
+ * a plain cache hit with nothing else to say has no tags.
+ */
+export function turnTags(t: TurnSummary): Array<{ text: string; tone: TurnTagTone }> {
+  const tags: Array<{ text: string; tone: TurnTagTone }> = [];
+  const gen = generationLabel(t);
+  if (gen) tags.push({ text: gen.text, tone: "incomplete" });
+  if (t.healed) tags.push({ text: "Healed", tone: "healed" });
+  if (t.diagnosis.kind !== "NONE") {
+    tags.push({ text: diagnosisLabel(t), tone: isBreakTurn(t) ? "hot" : isCompactedTurn(t) ? "expected" : "plain" });
+  }
+  return tags;
+}
+
+/**
+ * A13: the inspector's cache-hit figure. An unreliable baseline was never compared, so it gets
+ * its own "not compared" text before warm-up formatting; a real warm-up reads "warm-up"; an
+ * incomplete generation's rate is marked partial.
+ */
+export function inspectorHitText(t: TurnSummary): string {
+  const d = t.diagnosis;
+  if (d.kind === "FIRST_TURN") {
+    if (d.baselineUnreliable) return "not compared";
+    return d.cacheHitRate === null ? "n/a" : "warm-up";
+  }
+  const cell = hitLabel(t);
+  return generationLabel(t) && cell.text !== "n/a" ? `${cell.text} · partial` : cell.text;
+}
+
+/**
+ * A11: what the inspector may show about where the prompt changed. When the location is
+ * unavailable, or the comparison turn is unreliable, no stored offset, path or excerpt is shown,
+ * even if a record carries stray coordinates: the same precedence the share reports apply.
+ */
+export function inspectorLocation(d: TurnSummary["diagnosis"]): {
+  note: { title: string; detail: string } | null;
+  jsonPath: string;
+  byteOffset: string;
+  showCoordinates: boolean;
+  showSnippets: boolean;
+} {
+  const note = d.locationUnavailable
+    ? locationUnavailableNote(d.locationUnavailable)
+    : d.baselineUnreliable
+      ? {
+          title: BASELINE_UNRELIABLE_LABEL,
+          detail:
+            "Earlier requests look like this one, but none is proven to be the turn it continues, so kvdiff did not compare bytes or treat this as a cache warm-up.",
+        }
+      : null;
+  if (note) return { note, jsonPath: "not comparable", byteOffset: "not comparable", showCoordinates: false, showSnippets: false };
+  return {
+    note: null,
+    jsonPath: d.jsonPath ?? "n/a",
+    byteOffset: d.byteOffset !== null ? d.byteOffset.toLocaleString("en-US") : "n/a",
+    showCoordinates: d.byteOffset !== null,
+    showSnippets: d.byteOffset !== null && Boolean(d.prevSnippet || d.currSnippet),
+  };
 }
 
 const BODY_UNAVAILABLE: Record<Exclude<LocationUnavailableReason, "server_side_history">, string> = {

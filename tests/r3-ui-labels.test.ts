@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { turnLossLabel } from "../ui/src/labels.js";
+import { inspectorHitText, inspectorLocation, turnLossLabel, turnTags } from "../ui/src/labels.js";
 import type { CacheDiagnosis, TurnSummary } from "../src/types.js";
 
 function turn(over: Partial<TurnSummary> = {}, d: Partial<CacheDiagnosis> = {}): TurnSummary {
@@ -55,5 +55,54 @@ describe("H3: loss availability is established apart from prompt counters", () =
 
   it("missing usage stays unknown even with zero stand-in figures", () => {
     expect(turnLossLabel(turn({}, { kind: "USAGE_UNAVAILABLE", wastedUsd: null, wastedTokens: 0, cacheHitRate: null }))).toBe("unknown");
+  });
+});
+
+describe("A11: an unavailable location hides stray stored coordinates", () => {
+  const stray = { byteOffset: 812, jsonPath: "$.input[3]", prevSnippet: "abc", currSnippet: "abd" };
+
+  it("server-side history with stray coordinates shows no offset, path or excerpt", () => {
+    const where = inspectorLocation(turn({}, { ...stray, locationUnavailable: "server_side_history" }).diagnosis);
+    expect(where.note?.title).toMatch(/Server-side history/);
+    expect(where).toMatchObject({ jsonPath: "not comparable", byteOffset: "not comparable", showCoordinates: false, showSnippets: false });
+  });
+
+  it("an unreliable baseline with stray coordinates shows the no-comparison note instead", () => {
+    const where = inspectorLocation(turn({}, { ...stray, kind: "FIRST_TURN", baselineUnreliable: true }).diagnosis);
+    expect(where.note?.title).toBe("No reliable comparison turn");
+    expect(where.showSnippets).toBe(false);
+    expect(where.byteOffset).toBe("not comparable");
+  });
+
+  it("an ordinary located break still shows its coordinates and excerpt", () => {
+    const where = inspectorLocation(turn({}, stray).diagnosis);
+    expect(where).toEqual({ note: null, jsonPath: "$.input[3]", byteOffset: "812", showCoordinates: true, showSnippets: true });
+  });
+});
+
+describe("A12: healing is tagged apart from the diagnosis", () => {
+  it("a healed compaction shows both Healed and Context compacted", () => {
+    expect(turnTags(turn({ healed: true }, { kind: "COMPACTED" }))).toEqual([
+      { text: "Healed", tone: "healed" },
+      { text: "Context compacted", tone: "expected" },
+    ]);
+  });
+
+  it("a healed hit shows only Healed; a plain hit shows nothing; an incomplete break shows all it has", () => {
+    expect(turnTags(turn({ healed: true }, { kind: "NONE" }))).toEqual([{ text: "Healed", tone: "healed" }]);
+    expect(turnTags(turn({}, { kind: "NONE" }))).toEqual([]);
+    expect(turnTags(turn({ generationStatus: "unterminated" }, { kind: "TOOL_REORDER" }))).toEqual([
+      { text: "Stream cut off", tone: "incomplete" },
+      { text: "Tool order changed", tone: "hot" },
+    ]);
+  });
+});
+
+describe("A13: an unreliable baseline is not read as a warm-up", () => {
+  it("names the comparison as missing before warm-up formatting", () => {
+    expect(inspectorHitText(turn({}, { kind: "FIRST_TURN", baselineUnreliable: true, cacheHitRate: 0.4 }))).toBe("not compared");
+    expect(inspectorHitText(turn({}, { kind: "FIRST_TURN", cacheHitRate: 0.4 }))).toBe("warm-up");
+    expect(inspectorHitText(turn({}, { kind: "FIRST_TURN", cacheHitRate: null }))).toBe("n/a");
+    expect(inspectorHitText(turn({ generationStatus: "provider_error" }, { kind: "HISTORY_MUTATED", cacheHitRate: 0.4 }))).toBe("~40% · partial");
   });
 });
