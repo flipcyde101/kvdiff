@@ -3,7 +3,6 @@ import {
   fetchSessions,
   fetchSessionTurns,
   subscribeEvents,
-  UnauthorizedError,
   type SessionSummary,
   type TurnEventPayload,
   type TurnSummary,
@@ -11,12 +10,11 @@ import {
 import { DiffInspector } from "./DiffInspector.js";
 import { shouldScrollToInspector } from "./layout.js";
 import { startRecoveryProbe } from "./recoveryProbe.js";
+import { createSessionsRefresher, type SessionsRefresher } from "./sessionsRefresh.js";
 import {
   createReconcileScheduler,
   createTurnsLoader,
   EMPTY_TURNS_VIEW,
-  mergeSessions,
-  sessionsNeedFollowUp,
   turnsFor,
   type ReconcileScheduler,
   type SessionTurnsView,
@@ -69,9 +67,6 @@ export function App() {
   const loaderRef = useRef<TurnsLoader | null>(null);
   if (!loaderRef.current) loaderRef.current = createTurnsLoader(fetchSessionTurns, setTurnsView);
   const loader = loaderRef.current;
-  const sessionsRequest = useRef<AbortController | null>(null);
-  // Session summaries the event stream delivered while the sessions request was in flight (M16).
-  const liveSessionsDuringRequest = useRef<Map<string, SessionSummary> | null>(null);
   const [selectedTurnId, setSelectedTurnId] = useState<number | null>(null);
   const [breaksOnly, setBreaksOnly] = useState(false);
   const [modelFilter, setModelFilter] = useState<string>("all");
@@ -92,75 +87,37 @@ export function App() {
   const reconcileRef = useRef<ReconcileScheduler | null>(null);
   // C05: a run that comes due during an active sessions fetch leaves it alone (see the scheduler).
   if (!reconcileRef.current) {
-    reconcileRef.current = createReconcileScheduler(() => void loadAll(true), { busy: () => sessionsRequest.current !== null });
+    reconcileRef.current = createReconcileScheduler(() => void loadAll(true), { busy: () => refresher.busy() });
   }
   const reconcile = reconcileRef.current;
 
-  const loadAll = async (preserveSelection = true): Promise<void> => {
-    sessionsRequest.current?.abort();
-    const ctrl = new AbortController();
-    sessionsRequest.current = ctrl;
-    const liveDuring = new Map<string, SessionSummary>();
-    liveSessionsDuringRequest.current = liveDuring;
-    setRefreshing(true);
-    // M16: set when live updates overlapped this snapshot ambiguously (deletions, reused session
-    // IDs); another refresh is then scheduled, and so on until a snapshot is unambiguous.
-    let ambiguous: boolean | null = null;
-    try {
-      const snapshot = await fetchSessions(ctrl.signal);
-      if (sessionsRequest.current !== ctrl) return;
-      // An older snapshot must not undo totals a live event already showed.
-      const live = [...liveDuring.values()];
-      const list = mergeSessions(snapshot, live);
-      ambiguous = sessionsNeedFollowUp(snapshot, live);
-      if (liveSessionsDuringRequest.current === liveDuring) liveSessionsDuringRequest.current = null;
-      setErrorMsg(null);
-      setSessions(list);
-      const currentActive = activeSessionIdRef.current;
-      const targetId =
-        preserveSelection && currentActive && list.some((s) => s.id === currentActive)
-          ? currentActive
-          : list[0]?.id ?? null;
-
-      activeSessionIdRef.current = targetId;
-      setActiveSessionId(targetId);
-      const view = await loader.load(targetId);
-      // Null: a newer selection or refresh replaced this load; its answer is dropped.
-      if (!view) return;
-      if (view.status === "unauthorized") {
-        setAuthNeeded(true);
-        return;
-      }
-      if (view.status === "error") {
-        setErrorMsg(`Can't reach the kvdiff proxy (${view.error}). Showing the last data received.`);
-        return;
-      }
-      const tList = view.turns;
-      setSelectedTurnId((prev) => {
-        if (preserveSelection && prev && tList.some((t) => t.id === prev)) return prev;
-        return pickWorstBreak(tList)?.id ?? tList[tList.length - 1]?.id ?? null;
-      });
-      setLastUpdate(Date.now());
-      setAuthNeeded(false);
-    } catch (err) {
-      if (ctrl.signal.aborted) return;
-      if (err instanceof UnauthorizedError) {
-        setAuthNeeded(true);
-        return;
-      }
-      // Keep the last good data on screen and say what failed.
-      setErrorMsg(`Can't reach the kvdiff proxy (${(err as Error).message}). Showing the last data received.`);
-    } finally {
-      if (liveSessionsDuringRequest.current === liveDuring) liveSessionsDuringRequest.current = null;
-      if (sessionsRequest.current === ctrl) {
-        sessionsRequest.current = null;
-        setLoaded(true);
-        setRefreshing(false);
-        if (ambiguous === true && !ctrl.signal.aborted) reconcile.ambiguous();
-        else if (ambiguous === false) reconcile.settled();
-      }
-    }
-  };
+  // The refresh itself lives in sessionsRefresh.ts (N20: only the newest one may change the screen).
+  const refresherRef = useRef<SessionsRefresher | null>(null);
+  if (!refresherRef.current) {
+    refresherRef.current = createSessionsRefresher({
+      fetchSessions,
+      loadTurns: (id) => loader.load(id),
+      getActiveSessionId: () => activeSessionIdRef.current,
+      setActiveSessionId: (id) => {
+        activeSessionIdRef.current = id;
+        setActiveSessionId(id);
+      },
+      setSessions,
+      selectTurn: (tList, keepCurrent) =>
+        setSelectedTurnId((prev) => {
+          if (keepCurrent && prev && tList.some((t) => t.id === prev)) return prev;
+          return pickWorstBreak(tList)?.id ?? tList[tList.length - 1]?.id ?? null;
+        }),
+      setErrorMsg,
+      setAuthNeeded,
+      setRefreshing,
+      setLoaded: () => setLoaded(true),
+      setUpdated: () => setLastUpdate(Date.now()),
+      reconcile,
+    });
+  }
+  const refresher = refresherRef.current;
+  const loadAll = refresher.refresh;
 
   useEffect(() => {
     void loadAll(false);
@@ -175,7 +132,7 @@ export function App() {
         }
         const incomingSession = ev.session;
         const incomingTurn = ev.turn;
-        liveSessionsDuringRequest.current?.set(incomingSession.id, incomingSession);
+        refresher.noteLive(incomingSession);
 
         setSessions((prev) => {
           const idx = prev.findIndex((s) => s.id === incomingSession.id);
@@ -215,7 +172,7 @@ export function App() {
       unsubscribe();
       loader.cancel();
       reconcile.cancel();
-      sessionsRequest.current?.abort();
+      refresher.abort();
     };
   }, []);
 
@@ -225,7 +182,7 @@ export function App() {
   useEffect(() => {
     if (!streamDisconnected || authNeeded) return;
     // A09: a tick is skipped while any sessions request is still outstanding.
-    return startRecoveryProbe(() => loadAll(true), { intervalMs: 5_000, isBusy: () => sessionsRequest.current !== null });
+    return startRecoveryProbe(() => loadAll(true), { intervalMs: 5_000, isBusy: () => refresher.busy() });
   }, [streamDisconnected, authNeeded]);
 
   const selectSession = async (id: string) => {

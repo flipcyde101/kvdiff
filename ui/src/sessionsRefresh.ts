@@ -1,0 +1,115 @@
+import { UnauthorizedError, type SessionSummary, type TurnSummary } from "./api.js";
+import { mergeSessions, sessionsNeedFollowUp, type SessionTurnsView } from "./sessionTurns.js";
+
+/** What a refresh reads and changes on the screen. The App passes its state setters. */
+export interface RefreshTarget {
+  fetchSessions(signal: AbortSignal): Promise<SessionSummary[]>;
+  /** Load a session's turns; null when a newer load replaced this one (see `TurnsLoader.load`). */
+  loadTurns(sessionId: string | null): Promise<SessionTurnsView | null>;
+  getActiveSessionId(): string | null;
+  setActiveSessionId(id: string | null): void;
+  setSessions(sessions: SessionSummary[]): void;
+  /** Choose the turn to show from a freshly loaded list; `keepCurrent`: the one on screen may stay. */
+  selectTurn(turns: TurnSummary[], keepCurrent: boolean): void;
+  setErrorMsg(message: string | null): void;
+  setAuthNeeded(needed: boolean): void;
+  setRefreshing(refreshing: boolean): void;
+  /** The first refresh has finished, whatever its outcome. */
+  setLoaded(): void;
+  /** Fresh data is on screen. */
+  setUpdated(): void;
+  reconcile: { ambiguous(): void; settled(): void };
+}
+
+export interface SessionsRefresher {
+  /** Reload the session list and the active session's turns. A newer call replaces an older one. */
+  refresh(preserveSelection?: boolean): Promise<void>;
+  /** True while a sessions request is in flight. */
+  busy(): boolean;
+  /** A session summary the event stream delivered: kept for a refresh that is in flight (M16). */
+  noteLive(session: SessionSummary): void;
+  /** Abort the refresh in flight (on unmount). */
+  abort(): void;
+}
+
+/**
+ * Owner of the session list refresh. Only the newest refresh may change the screen: N20, a refresh
+ * that a newer one replaced (or that was aborted) checks again after everything it waited for,
+ * the turns load included. Without that, an old refresh whose turns arrived late cleared the
+ * sign-in notice a newer refresh had just raised (HTTP 401 after a restart) and stamped stale data
+ * as fresh.
+ */
+export function createSessionsRefresher(t: RefreshTarget): SessionsRefresher {
+  let request: AbortController | null = null;
+  // Session summaries the event stream delivered while the sessions request was in flight (M16).
+  let liveDuringRequest: Map<string, SessionSummary> | null = null;
+
+  const refresh = async (preserveSelection = true): Promise<void> => {
+    request?.abort();
+    const ctrl = new AbortController();
+    request = ctrl;
+    const liveDuring = new Map<string, SessionSummary>();
+    liveDuringRequest = liveDuring;
+    t.setRefreshing(true);
+    // M16: set when live updates overlapped this snapshot ambiguously (deletions, reused session
+    // IDs); another refresh is then scheduled, and so on until a snapshot is unambiguous.
+    let ambiguous: boolean | null = null;
+    const replaced = () => request !== ctrl || ctrl.signal.aborted;
+    try {
+      const snapshot = await t.fetchSessions(ctrl.signal);
+      if (replaced()) return;
+      // An older snapshot must not undo totals a live event already showed.
+      const live = [...liveDuring.values()];
+      const list = mergeSessions(snapshot, live);
+      ambiguous = sessionsNeedFollowUp(snapshot, live);
+      if (liveDuringRequest === liveDuring) liveDuringRequest = null;
+      t.setErrorMsg(null);
+      t.setSessions(list);
+      const currentActive = t.getActiveSessionId();
+      const targetId =
+        preserveSelection && currentActive && list.some((s) => s.id === currentActive)
+          ? currentActive
+          : list[0]?.id ?? null;
+
+      t.setActiveSessionId(targetId);
+      const view = await t.loadTurns(targetId);
+      // Null: a newer selection or refresh replaced this load; its answer is dropped.
+      if (!view || replaced()) return;
+      if (view.status === "unauthorized") {
+        t.setAuthNeeded(true);
+        return;
+      }
+      if (view.status === "error") {
+        t.setErrorMsg(`Can't reach the kvdiff proxy (${view.error}). Showing the last data received.`);
+        return;
+      }
+      t.selectTurn(view.turns, preserveSelection);
+      t.setUpdated();
+      t.setAuthNeeded(false);
+    } catch (err) {
+      if (ctrl.signal.aborted) return;
+      if (err instanceof UnauthorizedError) {
+        t.setAuthNeeded(true);
+        return;
+      }
+      // Keep the last good data on screen and say what failed.
+      t.setErrorMsg(`Can't reach the kvdiff proxy (${(err as Error).message}). Showing the last data received.`);
+    } finally {
+      if (liveDuringRequest === liveDuring) liveDuringRequest = null;
+      if (request === ctrl) {
+        request = null;
+        t.setLoaded();
+        t.setRefreshing(false);
+        if (ambiguous === true && !ctrl.signal.aborted) t.reconcile.ambiguous();
+        else if (ambiguous === false) t.reconcile.settled();
+      }
+    }
+  };
+
+  return {
+    refresh,
+    busy: () => request !== null,
+    noteLive: (session) => void liveDuringRequest?.set(session.id, session),
+    abort: () => request?.abort(),
+  };
+}
