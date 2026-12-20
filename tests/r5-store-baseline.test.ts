@@ -69,7 +69,7 @@ function record(r: Rec): TurnRecord {
 
 const claude = "claude-sonnet-4-5";
 const system = [{ type: "text", text: "You are Claude Code, an interactive CLI coding agent.", cache_control: { type: "ephemeral" } }];
-const bigTools = [{ name: "bash_exec", description: "Execute a shell command. " + "x".repeat(15_000), input_schema: { type: "object" } }];
+const bigTools = [{ name: "bash_exec", description: "Execute a shell command. " + "x".repeat(150_000), input_schema: { type: "object" } }];
 const history = (n: number) =>
   Array.from({ length: n }, (_, i) => ({ role: i % 2 === 0 ? "user" : "assistant", content: i === 0 ? "Fix the duplicate charge race." : `Step ${i}: ran the tests again.` }));
 const CC_SUMMARY =

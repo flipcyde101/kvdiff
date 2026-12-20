@@ -107,7 +107,7 @@ describe("R02: a summary request after a rewind is never a confirmed compaction"
 
 describe("R04: an independent prefix loss is never folded into the compaction exemption", () => {
   // Tools and system prompt carry most of the bytes, so the kept prefix is about 94% of the prompt.
-  const bigTools = [{ name: "bash_exec", description: "Execute a shell command. " + "x".repeat(15_000), input_schema: { type: "object" } }];
+  const bigTools = [{ name: "bash_exec", description: "Execute a shell command. " + "x".repeat(60_000), input_schema: { type: "object" } }];
 
   it("78,000-token stable prefix, 45,000 reads and a 4,800-token summary: loss stays visible", () => {
     const p = prev("anthropic", model, { model, system, tools: bigTools, messages: history(20) }, {

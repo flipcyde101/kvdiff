@@ -40,16 +40,11 @@ export interface CompactionShape {
   replacedMessages: number;
   /** Structural evidence that is missing; empty when the shape alone confirms a compaction. */
   gaps: CompactionEvidenceGap[];
-  /** Bytes of the replacement item (the first new one) and of every new item from it on. */
-  summaryBytes: number;
-  rewrittenBytes: number;
   /**
-   * Canonical bytes of the current request's cacheable content (tools, system prompt, every item)
-   * and of the part in front of the rewrite (tools, system prompt, kept items). Their ratio
-   * estimates the kept prefix's share of the prompt; raw request bytes (whitespace, options outside
-   * the prompt) never enter it (R04).
+   * Canonical bytes of the part in front of the rewrite (tools, system prompt, kept items). A token
+   * spans at least one byte, so the kept part holds at most this many tokens (R04): a bound, not an
+   * estimate of its size.
    */
-  contentBytes: number;
   keptPrefixBytes: number;
 }
 
@@ -201,16 +196,12 @@ export function detectCompaction(
   if (currTail.length - 1 > MAX_NEW_ITEMS) gaps.push("too_many_new_items");
 
   const bytes = (k: string): number => Buffer.byteLength(k, "utf8");
-  const keptPrefixBytes = bytes(currContext) + currKeys.slice(0, b).reduce((acc, k) => acc + bytes(k), 0);
   return {
     messagesBefore: prev.length,
     messagesAfter: curr.length,
     keptMessages: b,
     replacedMessages: replaced,
     gaps,
-    summaryBytes: bytes(currTail[0]),
-    rewrittenBytes: currTail.reduce((acc, k) => acc + bytes(k), 0),
-    keptPrefixBytes,
-    contentBytes: keptPrefixBytes + currTail.reduce((acc, k) => acc + bytes(k), 0),
+    keptPrefixBytes: bytes(currContext) + currKeys.slice(0, b).reduce((acc, k) => acc + bytes(k), 0),
   };
 }

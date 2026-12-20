@@ -33,8 +33,6 @@ const LOSS_FLOOR_TOKENS: Record<ProviderKind, number> = {
   "local-openai": 64,
 };
 const LOSS_FRACTION = 0.05;
-/** Share of a compaction's estimated kept prefix that may go unread before part of the miss is not the compaction's. */
-const PREFIX_ESTIMATE_MARGIN = 0.05;
 
 /** Below this share of the previous prompt, a turn counts as a full miss (local: "the whole cache was dropped"). */
 const LOCAL_DROPPED_FRACTION = 0.1;
@@ -348,18 +346,14 @@ function compactionSummary(provider: ProviderKind, facts: CompactionFacts, waste
   const replaced =
     `${fmtInt(n)} earlier ${n === 1 ? "message was" : "messages were"} replaced by a summary` +
     (facts.keptMessages > 0 ? ` after ${fmtInt(facts.keptMessages)} kept ${facts.keptMessages === 1 ? "message" : "messages"}` : "");
-  const kept = `Tools and system prompt were unchanged, and ${fmtInt(facts.keptPrefixTokens)} prompt tokens in front of the rewritten history were still read from cache.`;
+  const kept = `Tools and system prompt were unchanged and fully served from cache (${fmtInt(facts.keptPrefixTokens)} prompt tokens).`;
   const cost =
     facts.recacheUsd === null ? "price unknown" : `$${facts.recacheUsd.toFixed(4)} over cache reads, a counterfactual estimate`;
   const time = wastedMs !== null ? `, ${formatSeconds(wastedMs)}` : "";
-  const rest =
-    (facts.newContentTokens ?? 0) > 0
-      ? ` The other ${fmtInt(facts.newContentTokens ?? 0)} are the new items after the summary, uncached on any turn.`
-      : "";
   return (
     `Context compacted (${fmtInt(facts.messagesBefore)} → ${fmtInt(facts.messagesAfter)} messages): ${replaced}. ${kept} ` +
-    `${fmtInt(facts.uncachedTokens ?? 0)} prompt tokens were not read from cache; by its byte share the summary is an estimated ` +
-    `${fmtInt(facts.rewrittenTokens)} of them, a one-time re-cache (${cost}${time}).${rest} ` +
+    `The other ${fmtInt(facts.uncachedTokens ?? facts.rewrittenTokens)} prompt tokens, the summary and what follows it, were cached ` +
+    `once more: a one-time re-cache (${cost}${time}). ` +
     `One miss per compaction is expected; only repeated misses on the turns after it are a problem. ${compactionAdvice(provider)}`
   );
 }
@@ -371,7 +365,7 @@ const GAP_TEXT: Record<CompactionEvidenceGap, string> = {
   too_many_new_items: "too many new messages follow the replacement",
   context_changed: "the tools or system prompt changed too",
   baseline_not_proven: "the baseline is not the proven predecessor of this request",
-  prefix_not_served: "the unchanged prefix in front of the rewrite was not read from cache, so part of the miss has another cause",
+  prefix_not_served: "the unchanged tools and system prompt were not fully served from cache, so part of the miss may have another cause",
 };
 
 const INFERRED_TEXT =
@@ -540,21 +534,17 @@ export function diagnoseCacheBreak(params: {
     const gaps: CompactionEvidenceGap[] = [...compactionShape.gaps];
     // Continuity: only the store's selection can prove the baseline is this request's predecessor.
     if (prevTurn.baselineRelation !== "predecessor") gaps.push("baseline_not_proven");
-    // The prefix in front of the rewrite (tools, system, kept items) was cached before; when it is
-    // not served now, that loss is not the compaction's. Its size is estimated from its share of the
-    // request's canonical cacheable content, so bytes outside the prompt cannot shrink it (R04).
-    const keptPrefixEstimate =
-      compactionShape.contentBytes > 0 ? (totalPrompt * compactionShape.keptPrefixBytes) / compactionShape.contentBytes : 0;
-    // Any material shortfall against that estimate is a loss the compaction does not explain (R04):
-    // the exemption is withheld and the turn keeps ordinary accounting. The estimate is a byte share,
-    // so the healthy-hit margin applies on top of the provider floor.
-    const prefixShortfall = Math.max(0, keptPrefixEstimate - currUsage.cacheReadTokens);
-    const prefixMargin = Math.max(LOSS_FLOOR_TOKENS[provider], keptPrefixEstimate * PREFIX_ESTIMATE_MARGIN);
-    if (currUsage.cacheReadTokens === 0 || prefixShortfall > prefixMargin) gaps.push("prefix_not_served");
+    // The prefix in front of the rewrite (tools, system prompt) was cached before. The exemption needs
+    // it fully served now (R04): the reads reach what the baseline could have cached of it, the
+    // smaller of the baseline's prompt and the kept part's bound (a token spans at least one byte),
+    // less the provider's fixed floor. Nothing estimates how a shortfall splits; any shortfall
+    // keeps ordinary accounting.
+    const keptCachedBound = Math.min(expectedCacheable, compactionShape.keptPrefixBytes);
+    if (currUsage.cacheReadTokens === 0 || currUsage.cacheReadTokens + LOSS_FLOOR_TOKENS[provider] < keptCachedBound) {
+      gaps.push("prefix_not_served");
+    }
+    // Served in full, every uncached token is the rewritten history's one-time re-cache.
     const uncachedTokens = Math.max(0, totalPrompt - currUsage.cacheReadTokens);
-    const share =
-      compactionShape.rewrittenBytes > 0 ? Math.min(1, compactionShape.summaryBytes / compactionShape.rewrittenBytes) : 1;
-    const rewrittenTokens = Math.round(uncachedTokens * share);
     const shapeFacts = {
       messagesBefore: compactionShape.messagesBefore,
       messagesAfter: compactionShape.messagesAfter,
@@ -562,31 +552,27 @@ export function diagnoseCacheBreak(params: {
       replacedMessages: compactionShape.replacedMessages,
       keptPrefixTokens: currUsage.cacheReadTokens,
       uncachedTokens,
-      rewrittenTokens,
-      newContentTokens: uncachedTokens - rewrittenTokens,
-      attribution: "estimated" as const,
+      rewrittenTokens: uncachedTokens,
     };
     if (gaps.length > 0) {
       possibleCompaction = { ...shapeFacts, recacheUsd: null, confidence: "possible", evidenceGaps: gaps, expected: false };
     } else {
-      // Counterfactual premium: what processing the summary's tokens cost over reading them from
-      // cache, priced like any miss and scaled to the summary's share of the uncached tokens.
-      const allUncachedPremium = estimateCost(currModel, currUsage, totalPrompt, {
+      // Counterfactual premium: what processing the uncached tokens cost over reading them from cache.
+      const premium = estimateCost(currModel, currUsage, totalPrompt, {
         provider,
         ttl1h: provider === "anthropic" && ttl === 60 * MINUTE_MS,
         atMs,
       }).wastedUsd;
-      const priced = isCostAvailable(costStatusFor(currModel, provider, currUsage));
-      const recacheUsd = !priced ? null : uncachedTokens > 0 ? allUncachedPremium * (rewrittenTokens / uncachedTokens) : 0;
+      const recacheUsd = isCostAvailable(costStatusFor(currModel, provider, currUsage)) ? premium : null;
       let compactionMs: number | null = null;
       if (
-        rewrittenTokens > 0 &&
+        uncachedTokens > 0 &&
         typeof currUsage.promptMs === "number" &&
         currUsage.promptMs > 0 &&
         typeof currUsage.promptEvalTokens === "number" &&
         currUsage.promptEvalTokens > 0
       ) {
-        compactionMs = Math.round(currUsage.promptMs * Math.min(1, rewrittenTokens / currUsage.promptEvalTokens));
+        compactionMs = Math.round(currUsage.promptMs * Math.min(1, uncachedTokens / currUsage.promptEvalTokens));
       }
       const facts: CompactionFacts = { ...shapeFacts, recacheUsd, confidence: "confirmed", expected: true };
       return {
@@ -594,7 +580,7 @@ export function diagnoseCacheBreak(params: {
         kind: "COMPACTED",
         summary: compactionSummary(provider, facts, compactionMs),
         wastedUsd: recacheUsd,
-        wastedTokens: rewrittenTokens,
+        wastedTokens: uncachedTokens,
         wastedMs: compactionMs,
         compaction: facts,
       };

@@ -67,13 +67,12 @@ describe("seedDemoSession (--demo fixture)", () => {
       confidence: "confirmed",
       expected: true,
     });
-    // The second message is the next task: new content, not the compaction's re-cache.
+    // Tools and system prompt were fully served, so every uncached token is the one-time re-cache.
     const c = turn17.diagnosis.compaction!;
-    expect(c.newContentTokens).toBeGreaterThan(0);
-    expect(c.rewrittenTokens + (c.newContentTokens ?? 0)).toBe(4_800);
-    // claude-sonnet-4-5: 4,640 written at $3.75/M and 160 uncached at $3/M, over the $0.30/M cache read,
-    // scaled to the summary's estimated share (a counterfactual).
-    expect(c.recacheUsd).toBeCloseTo(((4_640 * 3.45 + 160 * 2.7) / 1_000_000) * (c.rewrittenTokens / 4_800), 10);
+    expect(c.rewrittenTokens).toBe(4_800);
+    expect(c.newContentTokens).toBeUndefined();
+    // claude-sonnet-4-5: 4,640 written at $3.75/M and 160 uncached at $3/M, over the $0.30/M cache read (a counterfactual).
+    expect(c.recacheUsd).toBeCloseTo((4_640 * 3.45 + 160 * 2.7) / 1_000_000, 10);
 
     const summary = store.getSessionSummary(sessionId)!;
     expect(summary.compactionCount).toBe(1);

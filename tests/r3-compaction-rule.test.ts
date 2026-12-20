@@ -154,7 +154,7 @@ describe("R04: the uncached prompt is not all compaction cost", () => {
     expect(d.wastedUsd).toBeGreaterThan(0);
   });
 
-  it("a confirmed compaction reports the observed uncached tokens apart from the estimated summary share", () => {
+  it("a confirmed compaction counts every uncached token as its re-cache: no estimated split (R04, round 6)", () => {
     const d = diagnose("anthropic", model, p, curr, {
       inputTokens: 160, cacheReadTokens: 78_000, cacheWriteTokens: 4_640, outputTokens: 50, totalPromptTokens: 82_800,
     });
@@ -163,17 +163,14 @@ describe("R04: the uncached prompt is not all compaction cost", () => {
     expect(c.confidence).toBe("confirmed");
     expect(c.expected).toBe(true);
     expect(c.uncachedTokens).toBe(4_800);
-    expect(c.attribution).toBe("estimated");
-    // The new task after the summary is new content, as on any turn: not part of the re-cache.
-    expect(c.newContentTokens).toBeGreaterThan(0);
-    expect(c.rewrittenTokens + (c.newContentTokens ?? 0)).toBe(4_800);
-    expect(c.rewrittenTokens).toBeLessThan(4_800);
-    expect(d.wastedTokens).toBe(c.rewrittenTokens);
-    // Counterfactual premium over reading the summary tokens from cache, proportional to its share.
-    const allPremium = (4_640 * (3.75 - 0.3) + 160 * (3 - 0.3)) / 1_000_000;
-    expect(c.recacheUsd!).toBeCloseTo(allPremium * (c.rewrittenTokens / 4_800), 8);
-    expect(d.summary).toMatch(/4,800 prompt tokens were not read from cache/);
-    expect(d.summary).toMatch(/estimate/i);
+    expect(c.rewrittenTokens).toBe(4_800);
+    expect(c.attribution).toBeUndefined();
+    expect(c.newContentTokens).toBeUndefined();
+    expect(d.wastedTokens).toBe(4_800);
+    // Counterfactual premium over reading every uncached token from cache.
+    expect(c.recacheUsd!).toBeCloseTo((4_640 * (3.75 - 0.3) + 160 * (3 - 0.3)) / 1_000_000, 8);
+    expect(d.summary).toMatch(/4,800 prompt tokens/);
+    expect(d.summary).not.toMatch(/byte share/);
   });
 });
 

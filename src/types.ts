@@ -149,8 +149,9 @@ export type LocationUnavailableReason =
  * - too_many_new_items: more new items follow the replacement than a compaction produces.
  * - context_changed: the tools or system prompt differ (the caller's section break says history).
  * - baseline_not_proven: the baseline is not the proven predecessor of this request in its conversation.
- * - prefix_not_served: a material part of the unchanged prefix in front of the rewrite was not read
- *   from cache, so part of the miss has another cause (an expired or evicted prefix).
+ * - prefix_not_served: the unchanged prefix in front of the rewrite was not fully served from cache
+ *   (reads short of what the baseline could have cached of it, by more than a fixed tolerance), so
+ *   part of the miss may have another cause (an expired or evicted prefix).
  */
 export type CompactionEvidenceGap =
   | "no_summary_marker"
@@ -182,13 +183,14 @@ export interface CompactionFacts {
   /** Observed: prompt tokens not read from cache this turn (written to cache or uncached). */
   uncachedTokens?: number;
   /**
-   * Estimated share of uncachedTokens that is the replacement summary (the compaction's re-cache),
-   * by its byte share of the rewritten history. The provider does not report per-item tokens.
+   * The compaction's re-cache: since round 6 all of uncachedTokens (a compaction is confirmed only
+   * when the kept prefix was fully served, so nothing else was missed). Earlier 0.2 development rows
+   * hold a byte-share estimate here, with newContentTokens and attribution "estimated".
    */
   rewrittenTokens: number;
-  /** The rest of uncachedTokens: items after the summary (the next prompt), new on any turn. */
+  /** Development rows only: the rest of uncachedTokens under the old byte-share split. */
   newContentTokens?: number;
-  /** How rewrittenTokens was split from uncachedTokens: always a byte-share estimate. */
+  /** Development rows only: rewrittenTokens was a byte-share estimate. */
   attribution?: "estimated";
   /**
    * Counterfactual: dollars the summary's re-cache cost over reading the same tokens from cache;
