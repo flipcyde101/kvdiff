@@ -1339,6 +1339,8 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
    * B03: the candidate set is built ONCE per wait and then updated in place from each change
    * notification (a reveal moves or drops one entry, a settlement drops it), with one listener and
    * one timer per waiting continuation: linear in the number of candidates, however they settle.
+   * 6A06: a parent that already revealed its ID is found through the response-ID index, and the
+   * unidentified recordings are collected only if every named candidate settles without it.
    * Returns false when the wait timed out with the parent still unavailable.
    */
   const waitForParentRecording = async (
@@ -1358,31 +1360,43 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
         previousResponseId,
       }) !== null;
     if (parentStored()) return true;
+    const eligible = (e: PendingEntry) => e.seq < selfSeq && e.provider === provider && e.operation === "openai.responses";
+    // 6A06: the response-ID index first. A pending recording that already revealed the parent's ID
+    // is the only candidate while it is pending; the unidentified ones are collected only when no
+    // such recording is (left) pending, so concurrent continuations of a known parent never hold
+    // each other as candidates.
     const named = new Set<PendingEntry>();
-    const unnamed = new Set<PendingEntry>();
-    for (const e of pendingBySession.get(sessionId) ?? []) {
+    for (const e of pendingByResponseId.get(responseKey(sessionId, provider, previousResponseId)) ?? []) {
       parentWaitStats.candidateChecks++;
-      if (e.seq >= selfSeq || e.provider !== provider || e.operation !== "openai.responses") continue;
-      if (e.responseId === previousResponseId) named.add(e);
-      else if (e.responseId === null) unnamed.add(e);
+      if (eligible(e)) named.add(e);
     }
-    // Revealed parents first; only while none is known can an unidentified recording be it.
-    const remaining = () => (named.size > 0 ? named.size : unnamed.size);
+    let unnamed: Set<PendingEntry> | null = null;
+    const collectUnnamed = (): Set<PendingEntry> => {
+      const set = new Set<PendingEntry>();
+      for (const e of pendingBySession.get(sessionId) ?? []) {
+        parentWaitStats.candidateChecks++;
+        if (eligible(e) && !e.settled && e.responseId === null) set.add(e);
+      }
+      return set;
+    };
+    if (named.size === 0) unnamed = collectUnnamed();
+    const remaining = () => (named.size > 0 ? named.size : (unnamed?.size ?? 0));
     // Nothing earlier can still produce the parent: it is unknown here, not late.
     if (remaining() === 0) return true;
 
     let wake: (() => void) | null = null;
     const listener = (changed: PendingEntry) => {
-      if (!named.has(changed) && !unnamed.has(changed)) return;
+      const revealsParent = !changed.settled && changed.responseId === previousResponseId && eligible(changed);
+      if (!named.has(changed) && !unnamed?.has(changed) && !revealsParent) return;
       parentWaitStats.candidateChecks++;
       if (changed.settled) {
         named.delete(changed);
-        unnamed.delete(changed);
-      } else if (changed.responseId === previousResponseId) {
-        unnamed.delete(changed);
+        unnamed?.delete(changed);
+      } else if (revealsParent) {
+        unnamed?.delete(changed);
         named.add(changed);
       } else if (changed.responseId !== null) {
-        unnamed.delete(changed);
+        unnamed?.delete(changed);
       }
       wake?.();
     };
@@ -1400,6 +1414,9 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
         wake = null;
         if (parentStored()) return true;
         if (timedOut) return false;
+        // Every named candidate settled without storing the parent: only now can an unidentified
+        // earlier recording be it.
+        if (named.size === 0 && unnamed === null) unnamed = collectUnnamed();
         if (remaining() === 0) return true;
       }
     } finally {
