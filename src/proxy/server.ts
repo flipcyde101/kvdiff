@@ -1411,6 +1411,32 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
   // First turn this proxy kept in memory: an older privacy-mode turn was recorded by an earlier run.
   let firstEphemeralTurnId: number | null = null;
 
+  /**
+   * --heal-timestamps: the turn a compaction should be pinned against when its clock moved. The store
+   * links a compaction to the turn it compacts by an identical system prompt, which a changed clock
+   * line breaks before the heal can pin it. So the request's clock is pinned to the session's newest
+   * turn on trial and the selection repeated: only when that turn is then the compaction comparison
+   * is it the baseline. Nothing is recorded or forwarded here.
+   */
+  const clockShiftedCompaction = (
+    sessionId: string,
+    provider: ProviderKind,
+    operation: HealOperation,
+    body: Buffer,
+    startedAtMs: number,
+    selectedId: number | null
+  ): TurnRecord | null => {
+    const newest = opts.store.getLastTurn(sessionId);
+    if (!newest || newest.provider !== provider || newest.id === selectedId) return null;
+    const newestBody = newest.rawRequestBody || ephemeralBodies.get(newest.id);
+    if (!newestBody) return null;
+    const trial = healRequestPayload(provider, body, { operation, sortTools: false, healTimestamps: true, baselineBody: newestBody });
+    if (trial.changes.length === 0) return null;
+    const fp = extractConversationFingerprint(provider, trial.body);
+    const candidate = opts.store.selectBaseline(sessionId, provider, fp, { startedAtMs }).compactionCandidate;
+    return candidate?.id === newest.id ? candidate : null;
+  };
+
   const broadcastEvent = (payload: unknown): void => {
     const msg = `data: ${JSON.stringify(payload)}\n\n`;
     for (const client of sseClients) {
@@ -1637,11 +1663,19 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
       // Mutations apply only to supported generation calls; all other traffic is forwarded byte-for-byte
       if (anyHealEnabled && inspectReqBuf.length > 0) {
         let baselineBody: string | undefined;
+        const operation = healOperationForRoute(provider, generationPath(pathname, opts.routePrefix));
         if (opts.healTimestamps) {
           const preFp = extractConversationFingerprint(provider, inspectReqBuf);
           // A continuation pins against its parent's body, which may still be being recorded.
           const parentReady = await waitForParentRecording(sessionId, provider, preFp.previousResponseId, recordingSeq, PARENT_HEAL_WAIT_MS);
-          const baselineTurn = opts.store.findBaselineTurn(sessionId, provider, preFp, { startedAtMs: startedAt });
+          // A compaction pins against the long turn it compacts: that turn is only a provisional
+          // comparison (the store's ordinary baseline for a new opener is none), so take it first.
+          const selection = opts.store.selectBaseline(sessionId, provider, preFp, { startedAtMs: startedAt });
+          let baselineTurn = selection.compactionCandidate ?? selection.turn;
+          if (!selection.compactionCandidate && operation !== null) {
+            baselineTurn =
+              clockShiftedCompaction(sessionId, provider, operation, inspectReqBuf, startedAt, baselineTurn?.id ?? null) ?? baselineTurn;
+          }
           // A08: the message follows the baseline actually selected, not the wait alone.
           if (!parentReady && !baselineTurn) {
             logParentWait(pathname, PARENT_HEAL_WAIT_MS, "timestamps are not pinned for this request");
@@ -1651,7 +1685,6 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
           }
         }
         const cacheKey = opts.healCacheKey && acceptsPromptCacheKey(provider, pathname) ? `kvdiff-${sessionId}` : undefined;
-        const operation = healOperationForRoute(provider, generationPath(pathname, opts.routePrefix));
         const healRes: { body: Buffer; changes: string[]; skipped?: string } =
           operation === null
             ? { body: inspectReqBuf, changes: [], skipped: "this route has no supported healing" }
