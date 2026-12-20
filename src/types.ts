@@ -301,7 +301,7 @@ export type CostStatus = "priced" | "local" | "unpriced" | "unmeasured" | "legac
  *   `error` frame or response.failed, Gemini `error` chunk). Its usage can be partial.
  * - unterminated: the stream ended without the provider's terminal event.
  * Baseline selection must use complete turns only. Rows recorded before this field existed have no
- * stored status and read as complete.
+ * stored status and read as complete on a 2xx response, otherwise as provider_error.
  */
 export type GenerationStatus = "complete" | "provider_error" | "unterminated";
 

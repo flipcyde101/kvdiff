@@ -121,10 +121,16 @@ const TURN_COLUMNS = `id, session_id, turn_index, timestamp_ms, provider, endpoi
         (length(raw_request_body) > 0 OR COALESCE(length(raw_request_body_gz), 0) > 0) AS has_body`;
 
 /**
- * Only a generation the provider completed is a measurement: a provider_error or unterminated
- * stream carries preliminary counters (rows without a status are complete). Must match foldTurn().
+ * A turn's generation status; a row without one (older builds) is complete only when its HTTP status
+ * was 2xx, else a provider error (N04). Must match generationStatusOf().
  */
-const GENERATION_COMPLETE = "COALESCE(t.generation_status, 'complete') = 'complete'";
+const GENERATION_STATUS = (t: string) =>
+  `COALESCE(${t}.generation_status, CASE WHEN ${t}.status_code >= 200 AND ${t}.status_code < 300 THEN 'complete' ELSE 'provider_error' END)`;
+/**
+ * Only a generation the provider completed is a measurement: a provider_error or unterminated
+ * stream carries preliminary counters. Must match foldTurn().
+ */
+const GENERATION_COMPLETE = `${GENERATION_STATUS("t")} = 'complete'`;
 /** A hit rate needs a prompt: a zero-token denominator is no rate at all. */
 /** The effective (billed) prompt size the hit rates use; must match effectivePromptTokens(). */
 const EFFECTIVE_PROMPT = "COALESCE(json_extract(t.usage_json, '$.effectivePromptTokens'), json_extract(t.usage_json, '$.totalPromptTokens'), 0)";
@@ -142,7 +148,7 @@ const BREAK_TURN = `(t.break_kind NOT IN ('NONE', 'FIRST_TURN', 'USAGE_UNAVAILAB
  * NULL for the empty LEFT JOIN row. Must match costStatusOf().
  */
 const COST_STATUS = `(CASE WHEN t.id IS NULL THEN NULL
-  WHEN COALESCE(t.generation_status, 'complete') != 'complete' AND COALESCE(t.cost_status, 'legacy') != 'local' THEN 'unmeasured'
+  WHEN ${GENERATION_STATUS("t")} != 'complete' AND COALESCE(t.cost_status, 'legacy') != 'local' THEN 'unmeasured'
   ELSE COALESCE(t.cost_status, 'legacy') END)`;
 const COST_KNOWN = `${COST_STATUS} IN ('priced', 'local')`;
 const WASTED_TOKENS = "COALESCE(json_extract(t.diagnosis_json, '$.wastedTokens'), 0)";
@@ -356,6 +362,7 @@ const UNREADABLE_DIAGNOSIS = {
 interface RepriceRow {
   id: number;
   session_id: string;
+  status_code: number;
   provider: string;
   model: string;
   usage_json: string;
@@ -519,7 +526,7 @@ export class KvStore {
       this.db.exec("ALTER TABLE turns ADD COLUMN cache_ttl_max_ms INTEGER;");
     }
     if (!existing.has("generation_status")) {
-      // NULL on older rows reads as complete (see GenerationStatus).
+      // NULL on older rows reads as complete on a 2xx response, else provider_error (see GenerationStatus).
       this.db.exec("ALTER TABLE turns ADD COLUMN generation_status TEXT;");
     }
     if (!existing.has("cost_uncertain")) {
@@ -673,7 +680,7 @@ export class KvStore {
    */
   private repriceOlderRows(): void {
     const select = this.db.prepare(`
-      SELECT id, session_id, provider, model, usage_json, diagnosis_json, timestamp_ms, request_started_ms, generation_status,
+      SELECT id, session_id, provider, model, status_code, usage_json, diagnosis_json, timestamp_ms, request_started_ms, generation_status,
         cost_status, cache_ttl_max_ms
       FROM turns WHERE cost_version IS NULL AND id > ? ORDER BY id LIMIT ${MIGRATION_BATCH}
     `);
@@ -710,7 +717,7 @@ export class KvStore {
         ? { ...parsedUsage, cacheWriteImplied: true }
         : parsedUsage;
     const diagnosis = (parseObject(r.diagnosis_json) ?? {}) as Partial<CacheDiagnosis>;
-    const complete = !r.generation_status || r.generation_status === "complete";
+    const complete = generationStatusOf(r) === "complete";
     let status: CostStatus;
     let est: ReturnType<typeof estimateCost> | null = null;
     let ttl1h = false;
@@ -846,7 +853,7 @@ export class KvStore {
       .prepare(`
         SELECT usage_json FROM turns
         WHERE session_id = ? AND turn_index = ? AND status_code >= 200 AND status_code < 300
-          AND COALESCE(generation_status, 'complete') = 'complete' AND break_kind != 'USAGE_UNAVAILABLE'
+          AND (generation_status IS NULL OR generation_status = 'complete') AND break_kind != 'USAGE_UNAVAILABLE'
         ORDER BY id LIMIT 1
       `)
       .get(sessionId, prevTurnIndex) as { usage_json: string } | undefined;
@@ -915,7 +922,9 @@ export class KvStore {
       ttl1h: options?.ttl1h,
       atMs: turn.requestStartedMs ?? turn.timestampMs,
     });
-    const generationStatus: GenerationStatus = turn.generationStatus ?? "complete";
+    // A turn recorded without a generation status is complete only on a 2xx response (N04).
+    const generationStatus: GenerationStatus =
+      turn.generationStatus ?? (turn.statusCode >= 200 && turn.statusCode < 300 ? "complete" : "provider_error");
     const measuredStatus = costStatusFor(turn.model, turn.provider, turn.usage);
     // A failed or unterminated generation carries preliminary counters, so its price is not known
     // (local inference stays a real $0).
@@ -1790,10 +1799,21 @@ function normalizeDiagnosis(d: CacheDiagnosis, status: CostStatus): CacheDiagnos
   return d.compaction ? { ...d, wastedUsd: null, compaction: { ...d.compaction, recacheUsd: null } } : { ...d, wastedUsd: null };
 }
 
+/**
+ * A row's generation status, by the same rule as GENERATION_STATUS: a row without one (older builds)
+ * is complete only when its HTTP status was 2xx, else a provider error (N04).
+ */
+function generationStatusOf(row: { generation_status?: string | null; status_code: number | string }): GenerationStatus {
+  if (row.generation_status && GENERATION_STATUSES.has(row.generation_status)) return row.generation_status as GenerationStatus;
+  if (row.generation_status) return "provider_error";
+  const code = Number(row.status_code);
+  return code >= 200 && code < 300 ? "complete" : "provider_error";
+}
+
 /** The row's cost status, by the same rule as COST_STATUS (failed generations are unmeasured). */
 function costStatusOf(row: RawTurnSummaryRow): CostStatus {
   const stored = (row.cost_status && COST_STATUSES.has(row.cost_status) ? row.cost_status : "legacy") as CostStatus;
-  const complete = !row.generation_status || row.generation_status === "complete";
+  const complete = generationStatusOf(row) === "complete";
   return !complete && stored !== "local" ? "unmeasured" : stored;
 }
 
@@ -1836,10 +1856,7 @@ function hydrateTurnSummary(row: RawTurnSummaryRow): TurnSummary {
               : { minMs: Number(row.cache_ttl_min_ms), maxMs: Number(row.cache_ttl_max_ms) },
         }
       : {}),
-    generationStatus:
-      row.generation_status && GENERATION_STATUSES.has(row.generation_status)
-        ? (row.generation_status as GenerationStatus)
-        : "complete",
+    generationStatus: generationStatusOf(row),
   };
 }
 
