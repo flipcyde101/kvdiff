@@ -1398,13 +1398,14 @@ export class KvStore {
 
   /**
    * The turn a request that looks like a context compaction may continue: the newest eligible turn
-   * with the same system prompt and key, when its history is longer than this request and most of
-   * it is gone here (its stored history hashes against this request's: fewer messages and at least
-   * two of them no longer in front). It is the proven "predecessor" only when the key is a
-   * conversation identity (H4: a cache-routing key or no key links nothing) and the turn before it
-   * with the same system prompt is its ancestor or the turn it compacted, so the recent traffic with
-   * this system prompt is one conversation; otherwise the relation is "unproven" and the turn is
-   * never a baseline. Rows without comparable history are never used.
+   * with the same system prompt (or, like this request, none: N25) and key, when its history is
+   * longer than this request and most of it is gone here (its stored history hashes against this
+   * request's: fewer messages and at least two of them no longer in front). It is the proven
+   * "predecessor" only when the key is a conversation identity (H4: a cache-routing key or no key
+   * links nothing) and the turn before it with the same system prompt is its ancestor or the turn it
+   * compacted, so the recent traffic with this system prompt is one conversation; otherwise the
+   * relation is "unproven" and the turn is never a baseline. Rows without comparable history are
+   * never used.
    */
   private compactionPredecessor(
     sessionId: string,
@@ -1413,14 +1414,14 @@ export class KvStore {
     filters: string,
     startParams: number[]
   ): { id: number; relation: BaselineRelation } | null {
-    if (!fp.systemHash || !fp.history || fp.history.kind !== "messages" || fp.messageCount < 1) return null;
+    if (!fp.history || fp.history.kind !== "messages" || fp.messageCount < 1) return null;
     const rows = this.db
       .prepare(`
         SELECT id, turn_index, message_count, history_hashes, break_kind,
           CASE WHEN json_valid(diagnosis_json) THEN json_extract(diagnosis_json, '$.prevTurnIndex') END AS prev_turn_index,
           CASE WHEN json_valid(diagnosis_json) THEN json_extract(diagnosis_json, '$.compaction') END AS compaction_json
         FROM turns
-        WHERE session_id = ? AND system_hash = ? AND explicit_key IS ? ${filters}
+        WHERE session_id = ? AND system_hash IS ? AND explicit_key IS ? ${filters}
         ORDER BY ${STARTED} DESC, id DESC LIMIT 2
       `)
       .all(sessionId, fp.systemHash, fp.explicitKey, provider, ...startParams) as Array<{

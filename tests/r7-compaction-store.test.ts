@@ -92,3 +92,61 @@ describe("R04: the session counts compactions whose re-cache figure is an upper 
     expect(store.getSessionSummary("s")!.compactionRecacheUpperBoundCount).toBe(0);
   });
 });
+
+/**
+ * Seventh review, N25: a request without a system prompt has no system hash. The compaction lookup
+ * required one, so a tool-only conversation could never be compared with the turn it compacted.
+ */
+describe("N25: a conversation without a system prompt can be compacted too", () => {
+  const toolOnly = (messages: unknown[]) => ({ model: "claude-sonnet-4-5", max_tokens: 4096, metadata: claudeCodeMetadata(SESSION_A), tools, messages });
+  const fpOf = (b: unknown) => extractConversationFingerprint("anthropic", Buffer.from(JSON.stringify(b), "utf8"));
+
+  it("the fingerprint of such a request has no system hash", () => {
+    expect(fpOf(toolOnly(history(3))).systemHash).toBeNull();
+    expect(fpOf(body(history(3))).systemHash).not.toBeNull();
+  });
+
+  it("a Claude Code session with tools and no system field: the compaction is compared with its predecessor", () => {
+    const store = newStore();
+    record(store, toolOnly(history(1)), warm(80_400));
+    const before = record(store, toolOnly(history(16)), hit(116_400));
+    const compacted = toolOnly([summary, next]);
+    const sel = store.selectBaseline("s", "anthropic", fpOf(compacted));
+    expect(sel.compactionCandidate?.turnIndex).toBe(before.turnIndex);
+    expect(sel.compactionCandidate?.baselineRelation).toBe("predecessor");
+    const c = record(store, compacted, afterCompaction);
+    expect(c.diagnosis.kind).toBe("COMPACTED");
+    expect(c.diagnosis.prevTurnIndex).toBe(before.turnIndex);
+    expect(store.getSessionSummary("s")!.compactionCount).toBe(1);
+  });
+
+  it("a request without a system prompt is not a compaction of a turn that had one, nor the reverse", () => {
+    const store = newStore();
+    record(store, body(history(1)), warm(80_400));
+    record(store, body(history(16)), hit(116_400));
+    const sel = store.selectBaseline("s", "anthropic", fpOf(toolOnly([summary, next])));
+    expect(sel.compactionCandidate).toBeNull();
+    expect(sel.possiblePredecessor).toBeNull();
+
+    const other = newStore();
+    record(other, toolOnly(history(1)), warm(80_400));
+    record(other, toolOnly(history(16)), hit(116_400));
+    const back = other.selectBaseline("s", "anthropic", fpOf(body([summary, next])));
+    expect(back.compactionCandidate).toBeNull();
+    expect(back.possiblePredecessor).toBeNull();
+  });
+
+  it("without a conversation identity the systemless turn is only a possible predecessor", () => {
+    const store = newStore();
+    const anonymous = (messages: unknown[]) => ({ model: "claude-sonnet-4-5", max_tokens: 4096, tools, messages });
+    record(store, anonymous(history(1)), warm(80_400));
+    const before = record(store, anonymous(history(16)), hit(116_400));
+    const sel = store.selectBaseline("s", "anthropic", fpOf(anonymous([summary, next])));
+    expect(sel.compactionCandidate).toBeNull();
+    expect(sel.possiblePredecessor?.turnIndex).toBe(before.turnIndex);
+    const c = record(store, anonymous([summary, next]), afterCompaction);
+    expect(c.diagnosis.kind).not.toBe("COMPACTED");
+    expect(c.diagnosis.compaction).toMatchObject({ confidence: "possible", predecessorTurnIndex: before.turnIndex });
+    expect(store.getSessionSummary("s")!).toMatchObject({ compactionCount: 0, breakCount: 0 });
+  });
+});
