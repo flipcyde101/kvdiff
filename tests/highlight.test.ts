@@ -18,9 +18,9 @@ describe("highlightSnippetAt", () => {
     expect(p.prefix).toBe("Current time: 10:0");
   });
 
-  it("highlights at least one character when the divergence is a delimiter", () => {
+  it("highlights the inserted text when the divergence is a delimiter (L1: only what changed)", () => {
     const p = highlightSnippetAt('{"a":1,"b":2}', '{"a":1}');
-    expect(p.changed).toBe(",");
+    expect(p.changed).toBe(',"b":2');
   });
 
   it("caps very long changed runs", () => {
