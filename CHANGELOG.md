@@ -43,7 +43,10 @@ All notable changes to kvdiff are recorded here. The format follows [Keep a Chan
 
 ### Known limitations
 
-- A Responses API continuation (`previous_response_id`) whose parent response is still being recorded after 5 seconds is recorded without that parent as its baseline (kvdiff logs a warning naming the request). Its diagnosis then comes from the closest earlier turn, not the parent. This needs a parent that kvdiff is still storing 5 seconds after the client sent the continuation.
+- Responses API continuations wait at most 5 seconds for their parent. If kvdiff is still storing the parent (`previous_response_id`) by then, the continuation is compared with the closest earlier turn instead, and kvdiff logs a warning naming the request.
+- Rows stored by builds before 0.2.0 kept only the clipped cache-write count, so a contradiction between their counters cannot be found: they are priced from the counts they kept, and only new turns get `usage.conflicts`.
+- A diagnosis an older build stored as unreadable JSON is replaced with `UNKNOWN`: no location, an unknown loss and a summary saying it could not be read.
+- Choosing a baseline can be slow in a session with very many earlier turns that are rejected as candidates (incomplete generations, other conversations sharing the system prompt), because each one is checked in turn.
 
 ### Changed
 
