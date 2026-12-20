@@ -10,8 +10,11 @@ import { runWrappedCommand } from "./launcher/spawn.js";
 import { formatExitSummary, formatTurnLine } from "./launcher/hud.js";
 import { auditLocalLogs, formatLogAuditReport } from "./audit/logs.js";
 import type { SessionSummary, TurnSummary } from "./types.js";
+// Single source of truth: tsup inlines package.json's version into dist/cli.js at build time,
+// and vitest resolves the same file when tests import src/cli.ts.
+import packageJson from "../package.json" with { type: "json" };
 
-export const KVDIFF_VERSION = "0.1.2";
+export const KVDIFF_VERSION: string = packageJson.version;
 
 export interface ParsedArgs {
   mode: "help" | "version" | "demo" | "serve" | "ui" | "wrap" | "sessions" | "report" | "prune" | "audit-logs";
