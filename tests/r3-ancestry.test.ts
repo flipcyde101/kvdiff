@@ -128,3 +128,15 @@ describe("R09: an explicit Responses parent wins over millisecond ordering", () 
     expect(child.diagnosis.prevTurnIndex).toBe(parent.turnIndex);
   });
 });
+
+describe("R10: a valid ancestor behind more than 64 newer helper branches", () => {
+  it("pages through the candidates instead of giving up after the newest 64", () => {
+    const store = newStore();
+    const root = record(store, [u("fix the bug"), a("main 1"), u("main 2")]);
+    for (let i = 0; i < 70; i++) record(store, [u("fix the bug"), a(`helper ${i}`), u(`helper ${i} q`)]);
+    const ext = record(store, [u("fix the bug"), a("main 1"), u("main 2"), a("main 3"), u("main 4")]);
+    expect(ext.diagnosis.prevTurnIndex).toBe(root.turnIndex);
+    expect(ext.diagnosis.kind).not.toBe("FIRST_TURN");
+    expect(ext.diagnosis.baselineInferred).toBeUndefined();
+  });
+});

@@ -38,8 +38,10 @@ const EXCERPTS_PRUNED = `json_set(diagnosis_json,
 
 /** Rows per transaction in open-time migrations, so memory stays bounded on large databases. */
 const MIGRATION_BATCH = 256;
-/** Newest candidates sharing an opener that are checked for ancestry. */
+/** Candidates sharing an opener read per page when looking for an ancestor (newest first). */
 const ANCESTRY_CANDIDATES = 64;
+/** Pages read before the search is reported as truncated (no reliable comparison). */
+const ANCESTRY_MAX_PAGES = 32;
 /** Schema version this build writes (PRAGMA user_version). */
 const SCHEMA_VERSION = 3;
 /** A turn's request start; older rows only have their completion time. Matches the expression indexes. */
@@ -961,16 +963,28 @@ export class KvStore {
     };
 
     if (fp.firstUserHash) {
-      const candidates = this.db
-        .prepare(`
-          SELECT id, history_hashes FROM turns
+      // Newest first, a page at a time, until a page holds a proven ancestor: a valid ancestor behind
+      // many newer helper branches is still found (R10). The search is bounded; a search that ends at
+      // the bound without an ancestor is no reliable comparison, never a claim that none exists.
+      const page = this.db.prepare(`
+          SELECT id, history_hashes, ${STARTED} AS started FROM turns
           WHERE session_id = ? AND first_user_hash = ? AND explicit_key IS ? AND message_count <= ? ${filters}
+            AND (? IS NULL OR ${STARTED} < ? OR (${STARTED} = ? AND id < ?))
           ${order} LIMIT ${ANCESTRY_CANDIDATES}
-        `)
-        .all(sessionId, fp.firstUserHash, fp.explicitKey, fp.messageCount, provider, ...startParams) as Array<{
-        id: number;
-        history_hashes: string | null;
-      }>;
+        `);
+      const candidates: Array<{ id: number; history_hashes: string | null }> = [];
+      let cursor: { started: number; id: number } | null = null;
+      for (let pages = 0; pages < ANCESTRY_MAX_PAGES; pages++) {
+        const rows = page.all(
+          sessionId, fp.firstUserHash, fp.explicitKey, fp.messageCount, provider, ...startParams,
+          cursor?.started ?? null, cursor?.started ?? null, cursor?.started ?? null, cursor?.id ?? null
+        ) as Array<{ id: number; history_hashes: string | null; started: number }>;
+        candidates.push(...rows);
+        if (rows.length < ANCESTRY_CANDIDATES) break;
+        if (rows.some((r) => compareHistory(r.history_hashes, fp.history)?.ancestor)) break;
+        const last = rows[rows.length - 1];
+        cursor = { started: Number(last.started), id: Number(last.id) };
+      }
       const chosen = candidates.length > 0 ? chooseAncestor(candidates, fp) : null;
       if (chosen?.relation === "ancestor") return found(byId(chosen.id), "ancestor");
       // A compaction keeps the opener (Codex keeps its context items) but is longer before than after,
