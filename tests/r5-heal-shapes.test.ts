@@ -10,11 +10,15 @@ import { healRequestPayload, type HealOperation } from "../src/heal/canonicalize
 
 type Provider = "anthropic" | "openai" | "gemini";
 
-/** A request of `operation` whose system clock is `clock`, with `extra` spliced in as JSON members. */
+/**
+ * A request of `operation` whose system clock is `clock`, with `extra` spliced in as JSON members.
+ * When `extra` brings its own Anthropic `system`, it replaces the default one: the body never has
+ * two `system` members (a duplicate key would be refused for that reason instead).
+ */
 function request(operation: HealOperation, clock: string, extra: string): string {
   switch (operation) {
     case "anthropic.messages":
-      return `{"model":"c","system":"Current time: ${clock}",${extra}}`;
+      return extra.includes('"system":') ? `{"model":"c",${extra}}` : `{"model":"c","system":"Current time: ${clock}",${extra}}`;
     case "openai.chat":
       return `{"model":"m",${extra.replace('"messages":[', `"messages":[{"role":"system","content":"Current time: ${clock}"},`)}}`;
     case "openai.responses":
@@ -43,7 +47,8 @@ const C_TOOLS = '"tools":[{"type":"function","function":{"name":"z"}},{"type":"f
 const R_TOOLS = '"tools":[{"type":"function","name":"z"},{"type":"function","name":"a"}]';
 const G_TOOLS = '"tools":[{"functionDeclarations":[{"name":"z"},{"name":"a"}]}]';
 
-const MALFORMED: Array<[HealOperation, string, string]> = [
+/** [operation, label, extra members, optionally the schema path the skip reason must start with] */
+const MALFORMED: Array<[HealOperation, string, string, RegExp?]> = [
   // --- OpenAI Responses: the reviewer's examples first
   ["openai.responses", "message item without a role", `"input":[{"type":"message","content":7}],${R_TOOLS}`],
   ["openai.responses", "input_text whose text is a number", `"input":[{"role":"user","content":[{"type":"input_text","text":7}]}],${R_TOOLS}`],
@@ -77,7 +82,7 @@ const MALFORMED: Array<[HealOperation, string, string]> = [
   ["anthropic.messages", "tool_result with an unknown nested block", `"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":[{"type":"hologram"}]}]}],${A_TOOLS}`],
   ["anthropic.messages", "image block without source", `"messages":[{"role":"user","content":[{"type":"image"}]}],${A_TOOLS}`],
   ["anthropic.messages", "thinking block without signature", `"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"x"}]}],${A_TOOLS}`],
-  ["anthropic.messages", "system block that is not text", `"messages":[{"role":"user","content":"hi"}],"system":[{"type":"image","source":{}}],${A_TOOLS}`],
+  ["anthropic.messages", "system block that is not text", `"messages":[{"role":"user","content":"hi"}],"system":[{"type":"image","source":{}}],${A_TOOLS}`, /^system\[0\] /],
   ["anthropic.messages", "unknown tool type", `"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"z"},{"type":"teleport","name":"a"}]`],
   ["anthropic.messages", "tool with non-object input_schema", `"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"z","input_schema":"x"},{"name":"a"}]`],
   // --- Gemini generateContent
@@ -92,8 +97,10 @@ const MALFORMED: Array<[HealOperation, string, string]> = [
 ];
 
 describe("H8 (round 5): every malformed item stops every healing flag", () => {
-  it.each(MALFORMED)("%s: %s is forwarded byte-for-byte", (operation, _label, extra) => {
+  it.each(MALFORMED)("%s: %s is forwarded byte-for-byte", (operation, _label, extra, reason) => {
     const { body, res } = healAll(operation, extra);
+    expect(JSON.parse(body), "the fixture is valid JSON").toBeTypeOf("object");
+    if (reason) expect(res.skipped).toMatch(reason);
     expect(res.body.toString("utf8")).toBe(body);
     expect(res.changes).toEqual([]);
     expect(res.skipped).toMatch(/\S/);
