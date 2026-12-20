@@ -144,3 +144,16 @@ describe("R13: rows that cannot be repriced are settled once", () => {
     expect(raw(path, "SELECT DISTINCT cost_status FROM turns").map((r) => r.cost_status)).toEqual(["legacy"]);
   });
 });
+
+describe("N06: legacy OpenAI usage without write provenance", () => {
+  it("is repriced with the write premium marked unreported, not as an exact zero", () => {
+    const path = previousBuildDb([
+      { provider: "openai", model: "gpt-6.3-astra", costStatus: "legacy", usage: { inputTokens: 5_000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 10, totalPromptTokens: 5_000 } },
+    ]);
+    const store = new KvStore(path);
+    cleanups.push(() => store.close());
+    const [t] = store.getSessionTurnSummaries("p");
+    expect(t.costStatus).toBe("priced");
+    expect(t.costUncertainReasons).toEqual(["CACHE_WRITE_UNREPORTED"]);
+  });
+});

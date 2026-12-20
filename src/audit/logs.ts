@@ -19,6 +19,8 @@ interface NormalizedLogRow {
   cacheWrite1hTokens?: number;
   outputTokens: number;
   totalPromptTokens: number;
+  /** The record has no cache-write count (Codex): writes are billed inside input, any premium is unreported. */
+  cacheWriteImplied?: boolean;
 }
 
 export interface LogAuditCauseSummary {
@@ -435,6 +437,8 @@ function parseCodexFile(out: SourceRows, scan: ScanState, logFile: LogFile): voi
 
       const cr = Math.min(prompt, num(last.cached_input_tokens));
       const cw = num(last.cache_write_input_tokens);
+      // No write count is not an exact zero write (N06): a model with a write premium is then an estimate.
+      const writeImplied = optNum(last.cache_write_input_tokens) === undefined;
       putMeasured(out, dedupeKey, {
         timestampMs: ts,
         model: currentModel,
@@ -444,6 +448,7 @@ function parseCodexFile(out: SourceRows, scan: ScanState, logFile: LogFile): voi
         cacheWriteTokens: cw,
         outputTokens: num(last.output_tokens),
         totalPromptTokens: prompt,
+        ...(writeImplied ? { cacheWriteImplied: true } : {}),
       });
     }
   }
@@ -458,6 +463,7 @@ function rowUsage(r: NormalizedLogRow): TokenUsage {
     cacheWrite1hTokens: r.cacheWrite1hTokens,
     outputTokens: r.outputTokens,
     totalPromptTokens: r.totalPromptTokens,
+    ...(r.cacheWriteImplied ? { cacheWriteImplied: true } : {}),
   };
 }
 

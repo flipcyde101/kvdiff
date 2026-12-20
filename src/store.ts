@@ -677,7 +677,17 @@ export class KvStore {
   private repriceRow(r: RepriceRow): void {
     const provider = r.provider as ProviderKind;
     const model = typeof r.model === "string" ? r.model.trim() : "";
-    const usage = parseLegacyUsage(r.usage_json);
+    const parsedUsage = parseLegacyUsage(r.usage_json);
+    // Older OpenAI and Gemini usage has no write-count provenance: a zero there means "not
+    // reported" (writes billed inside input), never an exact zero write (N06).
+    const usage =
+      parsedUsage &&
+      (provider === "openai" || provider === "gemini") &&
+      parsedUsage.cacheWriteImplied === undefined &&
+      parsedUsage.cacheWriteTokens === 0 &&
+      parsedUsage.reported?.cacheWrite !== true
+        ? { ...parsedUsage, cacheWriteImplied: true }
+        : parsedUsage;
     const diagnosis = (parseObject(r.diagnosis_json) ?? {}) as Partial<CacheDiagnosis>;
     const complete = !r.generation_status || r.generation_status === "complete";
     let status: CostStatus;

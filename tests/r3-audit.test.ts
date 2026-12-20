@@ -134,3 +134,14 @@ describe("M4: offline Claude usage follows the live parser", () => {
     expect(s.unmeasuredRequests).toBe(1);
   });
 });
+
+describe("N06: offline Codex usage without a write count is not an exact zero write", () => {
+  it("a premium-bearing model's cost is counted as uncertain", () => {
+    const dir = logDir({
+      "c.jsonl": [turnContext("2026-12-17T10:00:00Z", "gpt-6.3-astra"), tokenCount("2026-12-17T10:00:01Z", 20_000, 0)],
+    });
+    const s = codexOf(dir);
+    expect(s.pricedRequests).toBe(1);
+    expect(s.costUncertainRequests).toBe(1);
+  });
+});
