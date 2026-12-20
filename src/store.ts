@@ -175,20 +175,25 @@ const WASTED_TOKENS = "COALESCE(json_extract(t.diagnosis_json, '$.wastedTokens')
 const ZERO_LOSS = `(CASE WHEN json_type(t.diagnosis_json, '$.wastedTokens') IN ('integer', 'real')
   AND json_extract(t.diagnosis_json, '$.wastedTokens') = 0 AND json_extract(t.diagnosis_json, '$.wastedUsd') = 0 THEN 1 ELSE 0 END)`;
 /**
- * The turn's wasted dollars are known: the diagnosis has a figure, and either the turn is priced or it
- * recorded a zero loss (a real $0 at any price). Must match wastedUsdKnown() below.
+ * The turn's wasted dollars are known: the generation completed (an incomplete one carries
+ * preliminary counters, so its loss is unknown, a zero included: N16), the diagnosis has a figure,
+ * and either the turn is priced or it recorded a zero loss (a real $0 at any price). Must match
+ * wastedUsdKnown() below.
  */
 // Both are CASE expressions so they are never SQL NULL: a NULL here would fail both WHEN WASTE_KNOWN
 // and WHEN NOT WASTE_KNOWN and drop the row from the known and the unknown counts alike (R06).
-const WASTE_KNOWN = `(CASE WHEN json_extract(t.diagnosis_json, '$.wastedUsd') IS NOT NULL
+const WASTE_KNOWN = `(CASE WHEN ${GENERATION_COMPLETE} AND json_extract(t.diagnosis_json, '$.wastedUsd') IS NOT NULL
   AND (COALESCE(${COST_KNOWN}, 0) OR ${ZERO_LOSS} = 1) THEN 1 ELSE 0 END)`;
 
-/**
- * A loss to a miss: every turn but a context compaction, whose one-time re-cache is expected and
- * reported apart (compaction_recache_*), never as wasted spend. Must match foldTurn().
- */
-const LOSS_TURN = "t.break_kind != 'COMPACTED'";
+/** A counted context compaction: only a generation the provider completed confirms one (N16). */
 const COMPACTION_TURN = `(t.break_kind = 'COMPACTED' AND ${GENERATION_COMPLETE})`;
+/**
+ * A loss to a miss: every turn but a counted context compaction, whose one-time re-cache is expected
+ * and reported apart (compaction_recache_*), never as wasted spend. A compaction diagnosed on an
+ * incomplete generation is not one: its loss is unknown, like any incomplete turn's. Never SQL NULL
+ * for a turn row. Must match foldTurn().
+ */
+const LOSS_TURN = `(NOT ${COMPACTION_TURN})`;
 /**
  * The compaction's re-cache figures bound its own share from above (a request follows the summary;
  * see CompactionFacts.attribution). Never SQL NULL. Must match foldTurn().
@@ -327,7 +332,7 @@ function foldTurn(agg: LiveAggregate, t: FoldedTurn): void {
   const hitRate = t.kind !== "FIRST_TURN" && t.kind !== "USAGE_UNAVAILABLE" && t.complete && t.totalPromptTokens > 0;
   const breakTurn = t.complete && !["NONE", "FIRST_TURN", "USAGE_UNAVAILABLE", "COMPACTED"].includes(t.kind);
   const costKnown = t.costStatus === "priced" || t.costStatus === "local";
-  const wasteKnown = t.wastedUsd !== null && (costKnown || (t.wastedTokens === 0 && t.wastedUsd === 0));
+  const wasteKnown = t.complete && t.wastedUsd !== null && (costKnown || (t.wastedTokens === 0 && t.wastedUsd === 0));
   const wastedTokens = t.wastedTokens ?? 0;
   r.turn_count = Number(r.turn_count ?? 0) + 1;
   if (hitRate) {
@@ -348,15 +353,13 @@ function foldTurn(agg: LiveAggregate, t: FoldedTurn): void {
   if (t.costStatus === "unpriced") r.unpriced_rate_turn_count = Number(r.unpriced_rate_turn_count ?? 0) + 1;
   if (t.costStatus === "unmeasured") r.unmeasured_turn_count = Number(r.unmeasured_turn_count ?? 0) + 1;
   if (t.costStatus === "legacy") r.legacy_turn_count = Number(r.legacy_turn_count ?? 0) + 1;
-  if (t.kind === "COMPACTED") {
+  if (t.kind === "COMPACTED" && t.complete) {
     // An expected one-time re-cache, reported apart from the loss to misses.
-    if (t.complete) {
-      r.compaction_count = Number(r.compaction_count ?? 0) + 1;
-      r.compaction_recache_tokens = Number(r.compaction_recache_tokens ?? 0) + wastedTokens;
-      if (t.recacheUpperBound) r.compaction_recache_bound_count = Number(r.compaction_recache_bound_count ?? 0) + 1;
-      if (wasteKnown) r.compaction_recache_usd = addNullable(r.compaction_recache_usd, t.wastedUsd ?? 0);
-      else r.compaction_recache_unknown_count = Number(r.compaction_recache_unknown_count ?? 0) + 1;
-    }
+    r.compaction_count = Number(r.compaction_count ?? 0) + 1;
+    r.compaction_recache_tokens = Number(r.compaction_recache_tokens ?? 0) + wastedTokens;
+    if (t.recacheUpperBound) r.compaction_recache_bound_count = Number(r.compaction_recache_bound_count ?? 0) + 1;
+    if (wasteKnown) r.compaction_recache_usd = addNullable(r.compaction_recache_usd, t.wastedUsd ?? 0);
+    else r.compaction_recache_unknown_count = Number(r.compaction_recache_unknown_count ?? 0) + 1;
   } else {
     if (wasteKnown) {
       r.known_wasted_usd = addNullable(r.known_wasted_usd, t.wastedUsd ?? 0);
@@ -1058,7 +1061,7 @@ export class KvStore {
         ? Math.min(1, Math.max(0, (storedUsage.cacheReadTokens || 0) / billedPrompt))
         : null;
     const rated = { ...turn.diagnosis, cacheHitRate: measuredRate };
-    const normalized = normalizeDiagnosis(rated, costStatus);
+    const normalized = normalizeDiagnosis(rated, costStatus, generationStatus === "complete");
     // Privacy mode: excerpts are cut from request text, so they are never written or returned.
     const diagnosis = persistBody ? normalized : redactDiagnosisExcerpts(normalized, "privacy");
     const rawBuf = persistBody ? Buffer.from(turn.rawRequestBody, "utf8") : Buffer.alloc(0);
@@ -1964,12 +1967,49 @@ function hydrateSessionSummary(r: RawSessionAggRow): SessionSummary {
 const COST_STATUSES: ReadonlySet<string> = new Set(["priced", "local", "unpriced", "unmeasured", "legacy"]);
 
 /**
- * Wasted dollars are known when the diagnosis has a figure and the turn is priced, or it recorded a
- * zero loss explicitly (zero tokens and $0). A missing token count stays unknown.
+ * Wasted dollars are known when the generation completed, the diagnosis has a figure and the turn is
+ * priced, or it recorded a zero loss explicitly (zero tokens and $0). A missing token count stays
+ * unknown, and so does every figure of an incomplete generation, a zero included (N16): its counters
+ * are preliminary. Must match WASTE_KNOWN, foldTurn() and the open-time re-evaluation (repriceRow).
  */
-function wastedUsdKnown(d: CacheDiagnosis, status: CostStatus): boolean {
-  if (d.wastedUsd === null || d.wastedUsd === undefined) return false;
+function wastedUsdKnown(d: CacheDiagnosis, status: CostStatus, complete: boolean): boolean {
+  if (!complete || d.wastedUsd === null || d.wastedUsd === undefined) return false;
   return isCostAvailable(status) || (d.wastedTokens === 0 && d.wastedUsd === 0);
+}
+
+/**
+ * A generation the provider did not complete confirms no compaction (N16): its cache counts are
+ * preliminary, so they cannot show the kept part was served. The compaction's structure stays as a
+ * note (possible, service unknown) and nothing is counted, as for any compaction whose service
+ * cannot be shown (see CompactionFacts.prefixService).
+ */
+function withoutUnmeasuredCompaction(d: CacheDiagnosis): CacheDiagnosis {
+  if (d.kind !== "COMPACTED") return d;
+  const c = d.compaction;
+  const fmt = (n: number) => Math.round(n).toLocaleString("en-US");
+  return {
+    ...d,
+    kind: "NONE",
+    summary:
+      `Possible context compaction${c ? ` (${fmt(c.messagesBefore)} → ${fmt(c.messagesAfter)} messages)` : ""}: the request is structured like one, ` +
+      "but the generation did not complete, so its token counts are preliminary and cannot show the unchanged part was served from cache. " +
+      "The turn is not confirmed as a compaction and no loss is counted: a loss, if there was one, is unmeasured.",
+    wastedUsd: null,
+    wastedTokens: 0,
+    wastedMs: null,
+    ...(c
+      ? {
+          compaction: {
+            ...c,
+            prefixService: "unknown" as const,
+            recacheUsd: null,
+            confidence: "possible" as const,
+            evidenceGaps: [],
+            expected: false,
+          },
+        }
+      : {}),
+  };
 }
 
 /**
@@ -2085,11 +2125,18 @@ function measurementEligible(usage: TokenUsage | null, complete: boolean, kind: 
   return usage !== null && complete && cacheMeasured(usage) && kind !== "USAGE_UNAVAILABLE";
 }
 
-/** Null out a dollar loss the turn's cost status cannot back (unknown price, unmeasured, legacy). */
-function normalizeDiagnosis(d: CacheDiagnosis, status: CostStatus): CacheDiagnosis {
-  if (wastedUsdKnown(d, status) || d.wastedUsd === null) return d;
+/**
+ * Null out a dollar loss the turn cannot back: an unknown price, an unmeasured or legacy cost, or a
+ * generation the provider did not complete, which also confirms no compaction (N16). One rule for a
+ * turn as it is recorded and as it is read back.
+ */
+function normalizeDiagnosis(d: CacheDiagnosis, status: CostStatus, complete: boolean): CacheDiagnosis {
+  const measured = complete ? d : withoutUnmeasuredCompaction(d);
+  if (wastedUsdKnown(measured, status, complete) || measured.wastedUsd === null) return measured;
   // A compaction's one-time re-cache cost is the same figure as its wasted dollars.
-  return d.compaction ? { ...d, wastedUsd: null, compaction: { ...d.compaction, recacheUsd: null } } : { ...d, wastedUsd: null };
+  return measured.compaction
+    ? { ...measured, wastedUsd: null, compaction: { ...measured.compaction, recacheUsd: null } }
+    : { ...measured, wastedUsd: null };
 }
 
 /**
@@ -2113,7 +2160,7 @@ function costStatusOf(row: RawTurnSummaryRow): CostStatus {
 function hydrateTurnSummary(row: RawTurnSummaryRow): TurnSummary {
   const costStatus = costStatusOf(row);
   const bodyStatus = bodyStatusOf(row);
-  const diagnosis = normalizeDiagnosis(JSON.parse(row.diagnosis_json) as CacheDiagnosis, costStatus);
+  const diagnosis = normalizeDiagnosis(JSON.parse(row.diagnosis_json) as CacheDiagnosis, costStatus, generationStatusOf(row) === "complete");
   return {
     id: Number(row.id),
     sessionId: row.session_id,
