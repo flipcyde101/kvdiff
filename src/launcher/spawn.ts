@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
-import { extname, join } from "node:path";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { dirname, extname, join, resolve } from "node:path";
 
 export interface RunWrappedOptions {
   command: string[];
@@ -64,14 +64,122 @@ function resolveWindowsBinary(bin: string, env: NodeJS.ProcessEnv): string {
   return bin;
 }
 
-function quoteCmdArg(arg: string): string {
-  if (!/[\s"&|<>^%!]/.test(arg) && arg.length > 0) return arg;
-  return `"${arg.replace(/"/g, '""')}"`;
+/**
+ * The text npm writes for a command that runs a node script (cmd-shim 4+, npm 7+): every line but
+ * the last, which names the script. `claude.cmd`, `codex.cmd` and `gemini.cmd` are this file.
+ */
+const NPM_SHIM_HEAD = [
+  "@ECHO off",
+  "GOTO start",
+  ":find_dp0",
+  "SET dp0=%~dp0",
+  "EXIT /b",
+  ":start",
+  "SETLOCAL",
+  "CALL :find_dp0",
+  "",
+  'IF EXIST "%dp0%\\node.exe" (',
+  '  SET "_prog=%dp0%\\node.exe"',
+  ") ELSE (",
+  '  SET "_prog=node"',
+  "  SET PATHEXT=%PATHEXT:;.JS;=;%",
+  ")",
+  "",
+];
+const NPM_SHIM_RUN = /^endLocal & goto #_undefined_# 2>NUL \|\| title %COMSPEC% & "%_prog%"  "%dp0%\\([^"%]+)" %\*$/;
+/** npm's shims are about 330 bytes; nothing larger is read. */
+const NPM_SHIM_MAX_BYTES = 4096;
+
+/**
+ * The node executable and script an npm command shim starts, when `shimPath` is npm's shim text
+ * exactly (any other batch file, a pnpm or hand-written wrapper included, is null and runs through
+ * cmd.exe). Starting node itself keeps the arguments away from cmd.exe altogether (N01): nothing in
+ * them is expanded, split or run, and a line break is just a character. As in the shim, a node.exe
+ * beside it wins over the one on PATH; unlike cmd.exe, the current directory is never searched.
+ */
+function npmShimTarget(shimPath: string, env: NodeJS.ProcessEnv): { node: string; script: string } | null {
+  let text: string;
+  try {
+    if (statSync(shimPath).size > NPM_SHIM_MAX_BYTES) return null;
+    text = readFileSync(shimPath, "utf8");
+  } catch {
+    return null;
+  }
+  const lines = text.replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n");
+  if (lines.length !== NPM_SHIM_HEAD.length + 1 || !NPM_SHIM_HEAD.every((line, i) => lines[i] === line)) return null;
+  const run = NPM_SHIM_RUN.exec(lines[NPM_SHIM_HEAD.length]);
+  if (!run) return null;
+  const dir = dirname(resolve(shimPath));
+  const script = resolve(dir, run[1]);
+  if (!isFile(script)) return null;
+  const beside = join(dir, "node.exe");
+  const node = isFile(beside) ? beside : resolveWindowsBinary("node", env);
+  return /\.exe$/i.test(node) && isFile(node) ? { node, script } : null;
 }
 
-export function runWrappedCommand(opts: RunWrappedOptions): Promise<number> {
+/** An argument cmd.exe and a batch file's own argument splitting leave alone without quotes. */
+const CMD_BARE_ARG = /^[A-Za-z0-9#$*+\-./:?@\\_]+$/;
+
+/**
+ * One word of a cmd.exe command line that reaches a batch file's program unchanged (N01). The rules
+ * are those Rust's standard library adopted for batch files after CVE-2024-24576:
+ * - quoted unless it is made of characters cmd.exe never treats specially, so `&|<>^(),;=` and
+ *   spaces are text; a word ending in a backslash is quoted too, so a batch file's own `"%~1"`
+ *   cannot have its closing quote escaped;
+ * - a quote is doubled, which keeps cmd.exe inside the quotes (a backslash-escaped quote would end
+ *   them and put the rest of the word on the command line), and the backslashes before a quote, or
+ *   before the closing quote, are doubled as the C runtime's argument rules need;
+ * - `%` becomes `%%cd:~,%`: cmd.exe has no escape for it and expands `%NAME%` inside quotes as
+ *   well. The inserted `%cd:~,%` is an empty substring of the current directory, so the text comes
+ *   out as the single `%` and no `%NAME%` is left for cmd.exe to find (needs `/e:ON`).
+ * `!NAME!` stays text because the command line turns delayed expansion off (`/v:OFF`).
+ */
+function quoteBatchWord(word: string, forceQuotes = false): string {
+  const quoted = forceQuotes || word.length === 0 || word.endsWith("\\") || !CMD_BARE_ARG.test(word);
+  let out = "";
+  let backslashes = 0;
+  for (const ch of word) {
+    if (ch === "\\") {
+      backslashes += 1;
+    } else {
+      if (ch === '"') out += `${"\\".repeat(backslashes)}"`;
+      else if (ch === "%") out += "%%cd:~,";
+      backslashes = 0;
+    }
+    out += ch;
+  }
+  return quoted ? `"${out}${"\\".repeat(backslashes)}"` : out;
+}
+
+/**
+ * The cmd.exe arguments that run a batch file with `args`. cmd.exe reads a command up to the first
+ * line break and nothing can quote one, so an argument holding a line break is refused rather than
+ * cut short (N01).
+ */
+function batchFileCommand(batchPath: string, args: string[]): string[] {
+  if (/["\r\n]/.test(batchPath)) {
+    throw new Error(`cannot run ${JSON.stringify(batchPath)}: a Windows batch file path cannot contain a quote or a line break.`);
+  }
+  const broken = args.findIndex((arg) => /[\r\n]/.test(arg));
+  if (broken !== -1) {
+    throw new Error(
+      `cannot pass argument ${broken + 1} to ${batchPath}: it contains a line break, and cmd.exe, which runs Windows batch files ` +
+        "(.cmd, .bat), would cut the command off there. Remove the line break, or start the program behind the batch file directly."
+    );
+  }
+  const line = [quoteBatchWord(batchPath, true), ...args.map((arg) => quoteBatchWord(arg))].join(" ");
+  // /s with the outer quotes: cmd.exe strips exactly that pair and reads the rest as written.
+  return ["/e:ON", "/v:OFF", "/d", "/s", "/c", `"${line}"`];
+}
+
+/** cmd.exe by its full path: a bare name would also be looked up in the current directory. */
+function commandProcessor(env: NodeJS.ProcessEnv): string {
+  return env.ComSpec || env.COMSPEC || join(env.SystemRoot || env.SYSTEMROOT || env.windir || "C:\\Windows", "System32", "cmd.exe");
+}
+
+export async function runWrappedCommand(opts: RunWrappedOptions): Promise<number> {
   if (opts.command.length === 0) {
-    return Promise.resolve(1);
+    return 1;
   }
 
   const [rawBin, ...args] = opts.command;
@@ -84,11 +192,17 @@ export function runWrappedCommand(opts: RunWrappedOptions): Promise<number> {
   if (process.platform === "win32") {
     const resolved = resolveWindowsBinary(rawBin, env);
     if (/\.(?:cmd|bat)$/i.test(resolved)) {
-      // Invoke cmd.exe explicitly with proper quoting so .cmd/.bat shims work safely on Node 24
-      spawnBin = env.ComSpec || "cmd.exe";
-      const cmdLine = [quoteCmdArg(resolved), ...args.map(quoteCmdArg)].join(" ");
-      spawnArgs = ["/d", "/s", "/c", `"${cmdLine}"`];
-      windowsVerbatimArguments = true;
+      // Node refuses to start a batch file itself (CVE-2024-27980). An npm shim is started as the
+      // node script it names; any other batch file goes through cmd.exe, strictly quoted (N01).
+      const shim = npmShimTarget(resolved, env);
+      if (shim) {
+        spawnBin = shim.node;
+        spawnArgs = [shim.script, ...args];
+      } else {
+        spawnArgs = batchFileCommand(resolved, args);
+        spawnBin = commandProcessor(env);
+        windowsVerbatimArguments = true;
+      }
     } else {
       spawnBin = resolved;
     }
