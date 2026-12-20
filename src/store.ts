@@ -1628,10 +1628,25 @@ export class KvStore {
         WHERE cost_version IS NULL AND ${notObject("diagnosis_json")}
       `)
       .run(JSON.stringify(UNREADABLE_DIAGNOSIS));
-    this.db.exec(`
-      UPDATE turns SET usage_json = '{"usageAvailable":false}', cost_status = 'unmeasured', cost_usd = 0
-      WHERE cost_version IS NULL AND ${notObject("usage_json")};
-    `);
+    // Unreadable usage is no measurement (D03): the turn is USAGE_UNAVAILABLE everywhere (indexed kind,
+    // diagnosis, money, hit rate), so it is never a break or a comparison baseline. What the older build
+    // diagnosed is kept beside it for reference.
+    this.db
+      .prepare(`
+        UPDATE turns SET usage_json = '{"usageAvailable":false}', cost_status = 'unmeasured', cost_usd = 0,
+          break_kind = 'USAGE_UNAVAILABLE', wasted_usd = 0, cache_hit_rate = 0,
+          diagnosis_json = json_remove(
+            json_set(diagnosis_json,
+              '$.quarantinedKind', COALESCE(json_extract(diagnosis_json, '$.quarantinedKind'), json_extract(diagnosis_json, '$.kind')),
+              '$.quarantinedSummary', COALESCE(json_extract(diagnosis_json, '$.quarantinedSummary'), json_extract(diagnosis_json, '$.summary'), ''),
+              '$.kind', 'USAGE_UNAVAILABLE',
+              '$.summary', ?,
+              '$.wastedUsd', json('null'),
+              '$.cacheHitRate', json('null')),
+            '$.wastedTokens', '$.wastedMs', '$.compaction')
+        WHERE cost_version IS NULL AND ${notObject("usage_json")}
+      `)
+      .run("The usage an earlier kvdiff build stored for this turn could not be read, so its cache use and cost are unmeasured.");
   }
 
   /** Excerpts cut from a body that is no longer stored: the turn's own, its baseline's, or (no baseline recorded) any in the session. */

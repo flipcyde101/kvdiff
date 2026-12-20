@@ -253,6 +253,12 @@ export interface CacheDiagnosis {
    */
   excerptProvenance?: "unverified";
   /**
+   * Set when an older build's usage for this turn could not be read: the turn became
+   * USAGE_UNAVAILABLE, and these keep what that build had diagnosed, for reference only.
+   */
+  quarantinedKind?: string;
+  quarantinedSummary?: string;
+  /**
    * Set when the baseline's request body was not available, so no byte comparison was run: the
    * kind and token counts come from usage and timing only, and byteOffset/jsonPath are null.
    */

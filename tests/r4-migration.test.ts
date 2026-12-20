@@ -209,3 +209,30 @@ describe("M15: four counters without a stored prompt total are not a priced meas
     expect(t.costUsd).toBeNull();
   });
 });
+
+describe("D03: quarantined usage is never a break or a baseline", () => {
+  it("a readable break with unreadable usage becomes USAGE_UNAVAILABLE, keeping the old kind for reference", () => {
+    const path = previousBuildDb([
+      { kind: "NONE" },
+      { kind: "HISTORY_MUTATED", usageRaw: "{not json", wasted: 0.05, diagnosis: diag("HISTORY_MUTATED", { wastedUsd: 0.05, wastedTokens: 9_000, byteOffset: 30 }) },
+    ]);
+    for (let i = 0; i < 2; i++) {
+      const store = open(path);
+      const [, q] = store.getSessionTurnSummaries("p");
+      expect(q.diagnosis.kind).toBe("USAGE_UNAVAILABLE");
+      expect(q.diagnosis.wastedUsd).toBeNull();
+      expect(q.diagnosis.wastedTokens ?? null).toBeNull();
+      expect(q.diagnosis.quarantinedKind).toBe("HISTORY_MUTATED");
+      const s = store.getSessionSummary("p")!;
+      expect(s.breakCount).toBe(0);
+      expect(s.hitRateTurnCount).toBe(1);
+      expect(store.getLiveSessionSummary("p")).toEqual(s);
+      // Not a comparison baseline for the next request.
+      const raw = new DatabaseSync(path);
+      const row = raw.prepare("SELECT break_kind, wasted_usd, cache_hit_rate FROM turns WHERE turn_index = 2").get() as Record<string, unknown>;
+      raw.close();
+      expect(row).toMatchObject({ break_kind: "USAGE_UNAVAILABLE", wasted_usd: 0, cache_hit_rate: 0 });
+      store.close();
+    }
+  });
+});
