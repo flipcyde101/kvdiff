@@ -218,6 +218,8 @@ h1, h2, h3, p { margin: 0; }
 .snip .same { color: var(--soft); }
 .snip .del { color: #ffd2ca; background: #ff4b3033; text-decoration: line-through; text-decoration-color: #ff4b30b0; border-radius: 2px; }
 .snip .ins { color: #120806; background: var(--hot); border-radius: 2px; font-weight: 600; }
+/* Empty side of an insertion: a caret where the other side has extra text. */
+.snip .gap { display: inline-block; width: 2px; height: 1.2em; margin: 0 1px; vertical-align: text-bottom; background: var(--hot); }
 .insp-empty { color: var(--muted); padding: 22px 0; border-top: 1px solid var(--line); }
 .foot { margin-top: 36px; padding-top: 6px; border-top: 1px solid var(--line); display: flex; gap: 4px 18px; flex-wrap: wrap; align-items: center; font-size: 12px; color: var(--muted); }
 .foot a { text-decoration: underline; text-underline-offset: 4px; min-height: 44px; display: inline-flex; align-items: center; }

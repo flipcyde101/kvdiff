@@ -1,4 +1,5 @@
 import type { SessionSummary, TurnSummary } from "./api.js";
+import { highlightSnippetAt } from "../../src/diff/highlight.js";
 import type { CostUncertaintyReason, LocationUnavailableReason, UsageCounters } from "../../src/types.js";
 
 type Kind = TurnSummary["diagnosis"]["kind"];
@@ -324,4 +325,20 @@ function lossFigure(t: TurnSummary): string {
   }
   if (d.wastedUsd === 0 || cacheMeasured(t)) return "none";
   return "unknown";
+}
+
+type SnippetSplit = ReturnType<typeof highlightSnippetAt>;
+
+/**
+ * The inspector's before/after split. Each side gets its own offset and the other side's, so
+ * windows that do not start at the same byte still line up. The shorter side of an insertion has
+ * an empty `changed` part: nothing was removed there.
+ */
+export function snippetDiffs(
+  d: Pick<TurnSummary["diagnosis"], "prevSnippet" | "currSnippet" | "prevHighlightOffset" | "currHighlightOffset">
+): { prev: SnippetSplit; curr: SnippetSplit } {
+  return {
+    prev: highlightSnippetAt(d.prevSnippet, d.currSnippet, d.prevHighlightOffset, d.currHighlightOffset),
+    curr: highlightSnippetAt(d.currSnippet, d.prevSnippet, d.currHighlightOffset, d.prevHighlightOffset),
+  };
 }

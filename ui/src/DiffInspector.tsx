@@ -8,6 +8,7 @@ import {
   isBreakTurn,
   locationUnavailableNote,
   promptCountersLabel,
+  snippetDiffs,
   turnCostLabel,
   turnKindLabel,
   turnLossLabel,
@@ -32,8 +33,7 @@ export function DiffInspector({ turn }: Props) {
 
   const d = turn.diagnosis;
   const isBreak = isBreakTurn(turn);
-  const prevDiff = highlightSnippetAt(d.prevSnippet, d.currSnippet, d.prevHighlightOffset);
-  const currDiff = highlightSnippetAt(d.currSnippet, d.prevSnippet, d.currHighlightOffset);
+  const { prev: prevDiff, curr: currDiff } = snippetDiffs(d);
   const prevTurnLabel = typeof d.prevTurnIndex === "number" ? `Turn ${d.prevTurnIndex}` : `Turn ${turn.turnIndex - 1}`;
   const gen = generationLabel(turn);
   const hitCell = hitLabel(turn);
@@ -191,7 +191,11 @@ export function DiffInspector({ turn }: Props) {
             </div>
             <pre class="snip">
               <span class="same">{prevDiff.prefix}</span>
-              <span class="del">{prevDiff.changed}</span>
+              {prevDiff.changed ? (
+                <span class="del">{prevDiff.changed}</span>
+              ) : (
+                <span class="gap" role="img" aria-label="nothing removed here: text was added after this point" title="Nothing removed here: text was added after this point" />
+              )}
               <span>{prevDiff.rest}</span>
             </pre>
           </div>
@@ -202,7 +206,11 @@ export function DiffInspector({ turn }: Props) {
             </div>
             <pre class="snip">
               <span class="same">{currDiff.prefix}</span>
-              <span class="ins">{currDiff.changed}</span>
+              {currDiff.changed ? (
+                <span class="ins">{currDiff.changed}</span>
+              ) : (
+                <span class="gap" role="img" aria-label="nothing added here: text was removed after this point" title="Nothing added here: text was removed after this point" />
+              )}
               <span>{currDiff.rest}</span>
             </pre>
           </div>
