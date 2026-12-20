@@ -2,13 +2,14 @@ import { useState } from "preact/hooks";
 import type { TurnSummary } from "./api.js";
 import { highlightSnippetAt } from "../../src/diff/highlight.js";
 import {
-  KIND_LABEL,
   formatTokens,
   generationLabel,
   hitLabel,
   isBreakTurn,
+  locationUnavailableNote,
   promptCountersLabel,
   turnCostLabel,
+  turnKindLabel,
   turnLossLabel,
 } from "./labels.js";
 
@@ -47,6 +48,7 @@ export function DiffInspector({ turn }: Props) {
   const cost = turnCostLabel(turn);
   const compaction = d.kind === "COMPACTED" ? d.compaction : undefined;
   const loss = turnLossLabel(turn);
+  const location = d.locationUnavailable ? locationUnavailableNote(d.locationUnavailable) : null;
   const knownLoss = d.wastedUsd !== null && d.wastedUsd > 0;
   const lossLabel = compaction ? "One-time re-cache" : knownLoss ? "Lost to this miss" : "Re-read";
   const lossHot = !compaction && (knownLoss || (d.wastedTokens ?? 0) > 0);
@@ -65,7 +67,7 @@ export function DiffInspector({ turn }: Props) {
     <div class="inspector-card">
       <div class="insp-top">
         <h2 class="insp-title">
-          Turn {turn.turnIndex} · {turn.healed ? "Healed" : KIND_LABEL[d.kind]}
+          Turn {turn.turnIndex} · {turnKindLabel(turn)}
           {gen && <span class="tag incomplete insp-tag">{gen.text}</span>}
           <small>
             {turn.provider} · {turn.model}
@@ -96,7 +98,7 @@ export function DiffInspector({ turn }: Props) {
           <dt>Turn cost</dt>
           <dd class={turn.costUsd === null ? "muted" : ""}>
             {cost.text}
-            {cost.note ? ` (${cost.note})` : ""}
+            {cost.note && <span class="figure-note">{cost.note}</span>}
           </dd>
         </div>
         <div class="figure">
@@ -105,11 +107,13 @@ export function DiffInspector({ turn }: Props) {
         </div>
         <div class="figure">
           <dt>JSONPath</dt>
-          <dd>{d.jsonPath ?? "n/a"}</dd>
+          <dd class={d.jsonPath === null ? "muted" : ""}>{d.jsonPath ?? (location ? "not comparable" : "n/a")}</dd>
         </div>
         <div class="figure">
           <dt>Byte offset</dt>
-          <dd>{d.byteOffset !== null ? d.byteOffset.toLocaleString("en-US") : "n/a"}</dd>
+          <dd class={d.byteOffset === null ? "muted" : ""}>
+            {d.byteOffset !== null ? d.byteOffset.toLocaleString("en-US") : location ? "not comparable" : "n/a"}
+          </dd>
         </div>
         <div class="figure">
           <dt>Prompt tokens</dt>
@@ -164,10 +168,9 @@ export function DiffInspector({ turn }: Props) {
         </p>
       )}
 
-      {d.locationUnavailable && (
-        <p class="snip-hidden">
-          Break location unavailable ({d.locationUnavailable}): the baseline turn's request body was not available, so
-          kvdiff did not compare bytes. The kind and token counts above come from usage and timing only.
+      {location && (
+        <p class="snip-hidden" role="note">
+          <strong>{location.title}.</strong> {location.detail}
         </p>
       )}
 

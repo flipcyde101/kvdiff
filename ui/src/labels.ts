@@ -1,5 +1,5 @@
 import type { SessionSummary, TurnSummary } from "./api.js";
-import type { UsageCounters } from "../../src/types.js";
+import type { CostUncertaintyReason, LocationUnavailableReason, UsageCounters } from "../../src/types.js";
 
 type Kind = TurnSummary["diagnosis"]["kind"];
 
@@ -20,6 +20,40 @@ export const KIND_LABEL: Record<Kind, string> = {
   USAGE_UNAVAILABLE: "No usage reported",
   UNKNOWN: "Unexplained miss",
 };
+
+/** FIRST_TURN with earlier look-alike requests but no proven parent: nothing was compared. */
+export const BASELINE_UNRELIABLE_LABEL = "No reliable comparison turn";
+
+/** The name shown in tags and the inspector title: healed, no reliable baseline, or the kind. */
+export function turnKindLabel(t: TurnSummary): string {
+  if (t.healed) return "Healed";
+  if (t.diagnosis.kind === "FIRST_TURN" && t.diagnosis.baselineUnreliable) return BASELINE_UNRELIABLE_LABEL;
+  return KIND_LABEL[t.diagnosis.kind];
+}
+
+const BODY_UNAVAILABLE: Record<Exclude<LocationUnavailableReason, "server_side_history">, string> = {
+  not_stored: "privacy mode keeps no request text",
+  evicted: "privacy mode dropped it from the proxy's in-memory cache of recent bodies",
+  restarted: "privacy mode, recorded by an earlier kvdiff run (memory does not survive a restart)",
+  pruned: "it was cleared by kvdiff prune",
+  decode_failed: "the stored compressed body could not be decoded",
+  missing: "it is not in the database",
+};
+
+/** Why no byte offset, JSON path or excerpt is shown for a diagnosis. */
+export function locationUnavailableNote(reason: LocationUnavailableReason): { title: string; detail: string } {
+  if (reason === "server_side_history") {
+    return {
+      title: "Server-side history (Responses API): not byte-comparable",
+      detail:
+        "This request continues an earlier response (previous_response_id), so OpenAI keeps the history and the request carries only the new input items. kvdiff cannot compare the history byte by byte; the kind and token counts above come from usage and timing. Tool and instruction changes are still located.",
+    };
+  }
+  return {
+    title: `Break location unavailable (${reason})`,
+    detail: `The baseline turn's request body was not available (${BODY_UNAVAILABLE[reason]}), so kvdiff did not compare bytes. The kind and token counts above come from usage and timing only.`,
+  };
+}
 
 /** A miss with something to fix. A context compaction is an expected one-time re-cache, not a break. */
 export function isBreakTurn(t: TurnSummary): boolean {
@@ -122,13 +156,49 @@ const UNPRICED_REASON: Record<string, string> = {
   legacy: "recorded before kvdiff 0.2 without repriceable usage",
 };
 
-/** One turn's cost: dollars, a labelled local $0, or "Price unknown" with the reason. Never a fake $0. */
+/** Plain words for the assumptions a known cost rests on (see CostUncertaintyReason). */
+export const COST_UNCERTAIN_LABEL: Record<CostUncertaintyReason, string> = {
+  CACHE_WRITE_SPLIT_INFERRED: "cache-write 5m/1h split inferred",
+  CACHE_WRITE_SPLIT_BELOW_TOTAL: "cache-write buckets below the reported total",
+  CACHE_WRITE_SPLIT_ABOVE_TOTAL: "cache-write buckets above the reported total",
+  CONTEXT_TIER_INDETERMINATE: "prompt-length price tier uncertain",
+  CACHE_WRITE_UNREPORTED: "cache-write premium not reported",
+};
+
+/**
+ * One turn's cost: dollars, a labelled local $0, or "Price unknown" with the reason. Never a fake $0.
+ * A cost that rests on assumptions is approximate ("~") and its note lists them.
+ */
 export function turnCostLabel(t: TurnSummary): { text: string; note: string | null } {
   if (t.costUsd === null) {
     return { text: "Price unknown", note: UNPRICED_REASON[t.costStatus ?? "legacy"] ?? null };
   }
   if (t.costStatus === "local") return { text: "$0 · local", note: null };
-  return { text: `$${t.costUsd.toFixed(4)}`, note: isIncompleteTurn(t) ? "partial usage, generation incomplete" : null };
+  const notes: string[] = [];
+  const reasons = t.costUncertainReasons ?? [];
+  if (reasons.length > 0) notes.push(`approximate: ${reasons.map((r) => COST_UNCERTAIN_LABEL[r] ?? r).join(" · ")}`);
+  if (isIncompleteTurn(t)) notes.push("partial usage, generation incomplete");
+  const approx = reasons.length > 0 ? "~" : "";
+  return { text: `${approx}$${t.costUsd.toFixed(4)}`, note: notes.length > 0 ? notes.join("; ") : null };
+}
+
+/**
+ * The compactions' one-time re-cache, shown apart from the loss to misses: dollars, tokens for a
+ * $0 (local) re-cache, "unknown" when a compaction's price is unknown, null without compactions.
+ */
+export function compactionRecacheLabel(
+  s: Pick<SessionSummary, "compactionCount" | "compactionRecacheUsd" | "compactionRecacheTokens">
+): string | null {
+  if ((s.compactionCount ?? 0) <= 0) return null;
+  const usd = s.compactionRecacheUsd;
+  const tokens = s.compactionRecacheTokens ?? 0;
+  const figure =
+    usd === null || usd === undefined
+      ? "unknown"
+      : usd > 0 || tokens <= 0
+        ? formatUsd(usd)
+        : `${formatTokens(tokens)} tok`;
+  return `+ ${figure} compaction re-cache (expected)`;
 }
 
 /**

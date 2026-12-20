@@ -19,8 +19,8 @@ import {
   type TurnsLoader,
 } from "./sessionTurns.js";
 import {
-  KIND_LABEL,
   compactionCountLabel,
+  compactionRecacheLabel,
   costBreakdownLabel,
   costLabel,
   formatSeconds,
@@ -32,6 +32,7 @@ import {
   isCompactedTurn,
   sessionSpendLabel,
   sessionWastedLabel,
+  turnKindLabel,
   usageBar,
 } from "./labels.js";
 
@@ -291,6 +292,7 @@ export function App() {
   const spend = activeSession ? sessionSpendLabel(activeSession) : null;
   const breakdown = activeSession ? costBreakdownLabel(activeSession) : null;
   const compactions = activeSession ? compactionCountLabel(activeSession.compactionCount ?? 0) : null;
+  const recache = activeSession ? compactionRecacheLabel(activeSession) : null;
 
   return (
     <div class="shell">
@@ -439,6 +441,7 @@ export function App() {
                 {(activeSession.totalWastedMs ?? 0) > 0 ? ` · ${formatSeconds(activeSession.totalWastedMs)} of prompt processing` : ""}
               </span>
             )}
+            {recache && <span class="stat-note stat-note-expected">{recache}</span>}
           </div>
         </section>
       )}
@@ -533,7 +536,7 @@ export function App() {
                       type="button"
                       class={`turn ${isBreak ? "break" : ""} ${gen ? "incomplete" : ""}`}
                       aria-current={t.id === selectedTurnId}
-                      aria-label={`Turn ${t.turnIndex}: ${gen ? `${gen.text}, partial usage, ` : ""}${t.healed ? "healed, " : ""}${KIND_LABEL[t.diagnosis.kind]}, ${hit.text === "n/a" || hit.text === "–" ? "no hit rate" : `${hit.text.replace("~", "about ")} cache hit`}, ${costLabel(t).replace("~", "about ")}`}
+                      aria-label={`Turn ${t.turnIndex}: ${gen ? `${gen.text}, partial usage, ` : ""}${turnKindLabel(t)}, ${hit.text === "n/a" || hit.text === "–" ? "no hit rate" : `${hit.text.replace("~", "about ")} cache hit`}, ${costLabel(t).replace("~", "about ")}`}
                       onClick={() => selectTurn(t.id)}
                     >
                       <span class="t-index">{t.turnIndex}</span>
@@ -553,7 +556,7 @@ export function App() {
                           {gen && <span class="tag incomplete">{gen.text}</span>}
                           {(t.healed || t.diagnosis.kind !== "NONE") && (
                             <span class={`tag ${t.healed ? "healed" : isBreak ? "hot" : isCompactedTurn(t) ? "expected" : ""}`}>
-                              {t.healed ? "Healed" : KIND_LABEL[t.diagnosis.kind]}
+                              {turnKindLabel(t)}
                             </span>
                           )}
                         </span>
