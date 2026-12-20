@@ -93,9 +93,11 @@ export function possibleCompactionNote(d: TurnSummary["diagnosis"]): { title: st
 }
 
 /**
- * The inspector's compaction figures. Not cached is observed (prompt tokens not read from cache);
- * the summary's share of it is a byte-share estimate, and the rest is new content any turn adds.
- * Rows from before kvdiff 0.2.0 have no uncachedTokens and keep the single Rewritten figure.
+ * The inspector's compaction figures. Not cached is observed (prompt tokens not read from cache).
+ * A confirmed compaction's re-cache is all of it (the kept prefix was fully served), a measured
+ * figure; a possible one has none, its miss is counted as usual. Only an earlier 0.2 development
+ * row still marks its re-cache as a byte-share estimate. Rows from before kvdiff 0.2.0 have no
+ * uncachedTokens and keep the single Rewritten figure.
  */
 export function compactionFigures(c: CompactionFacts): Array<{ label: string; value: string }> {
   const tok = (n: number) => `${formatTokens(n)} tok`;
@@ -111,14 +113,14 @@ export function compactionFigures(c: CompactionFacts): Array<{ label: string; va
   ];
   if (typeof c.uncachedTokens === "number") {
     figs.push({ label: "Not cached", value: tok(c.uncachedTokens) });
-    figs.push({ label: confirmed ? "Summary re-cache" : "Summary share", value: est(c.rewrittenTokens) });
+    if (confirmed) {
+      figs.push({ label: "Summary re-cache", value: c.attribution === "estimated" ? est(c.rewrittenTokens) : tok(c.rewrittenTokens) });
+    }
   } else {
     figs.push({ label: "Rewritten", value: tok(c.rewrittenTokens) });
   }
   if (confirmed) {
     figs.push({ label: "One-time cost", value: c.recacheUsd === null ? "Price unknown" : `$${c.recacheUsd.toFixed(4)}` });
-  } else if (typeof c.newContentTokens === "number") {
-    figs.push({ label: "New content", value: est(c.newContentTokens) });
   }
   return figs;
 }

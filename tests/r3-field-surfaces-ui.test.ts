@@ -32,22 +32,29 @@ describe("UI: possible compaction", () => {
   });
 });
 
-describe("UI: compaction figures separate uncached from rewritten tokens", () => {
-  it("confirmed: not cached, summary estimate and the one-time cost", () => {
+describe("UI: compaction figures are measured token counts", () => {
+  it("confirmed: not cached, the re-cache (all of it, measured) and the one-time cost", () => {
     expect(compactionFigures(confirmed)).toEqual([
       { label: "Messages", value: "12 → 4" },
       { label: "Replaced", value: "10 · 1 kept" },
       { label: "Still cached", value: "3,000 tok" },
       { label: "Not cached", value: "9,000 tok" },
-      { label: "Summary re-cache", value: "~7,000 tok (est.)" },
+      { label: "Summary re-cache", value: "9,000 tok" },
       { label: "One-time cost", value: "$0.0123" },
     ]);
   });
 
-  it("possible: new content instead of a one-time cost (the miss is counted as usual)", () => {
+  it("possible: no summary share, no new content, no one-time cost (the miss is counted as usual)", () => {
     const figs = compactionFigures(possible);
-    expect(figs.map((f) => f.label)).toEqual(["Messages", "Replaced", "Still cached", "Not cached", "Summary share", "New content"]);
-    expect(figs.find((f) => f.label === "New content")?.value).toBe("~2,000 tok (est.)");
+    expect(figs.map((f) => f.label)).toEqual(["Messages", "Replaced", "Still cached", "Not cached"]);
+    expect(figs.some((f) => f.value.includes("est."))).toBe(false);
+    const devRow = { ...possible, rewrittenTokens: 7000, newContentTokens: 2000, attribution: "estimated" as const };
+    expect(compactionFigures(devRow).map((f) => f.label)).toEqual(["Messages", "Replaced", "Still cached", "Not cached"]);
+  });
+
+  it("an earlier 0.2 development row whose re-cache was a byte-share estimate still says so", () => {
+    const devRow = { ...confirmed, rewrittenTokens: 7000, newContentTokens: 2000, attribution: "estimated" as const };
+    expect(compactionFigures(devRow).find((f) => f.label === "Summary re-cache")?.value).toBe("~7,000 tok (est.)");
   });
 
   it("rows from before uncachedTokens keep the old Rewritten figure", () => {
