@@ -979,8 +979,13 @@ function generationStatusOf(outcome: StreamOutcome): GenerationStatus {
   return outcome.terminal ? "complete" : "unterminated";
 }
 
-/** B03: how many pending entries parent waits have inspected (a test counter, never reset here). */
-export const parentWaitStats = { candidateChecks: 0 };
+/**
+ * Parent-wait counters for tests; kvdiff itself never reads them and never resets the totals.
+ * candidateChecks (B03): pending entries the waits have inspected. revealedIds (7T01): pending
+ * recordings that revealed their response ID, each now in the response-ID index. waiting (7T01):
+ * parent waits blocked at this moment, across every proxy of the process.
+ */
+export const parentWaitStats = { candidateChecks: 0, revealedIds: 0, waiting: 0 };
 
 /** Largest backward clock step (ms) the arrival clock rides out instead of following. */
 const ARRIVAL_BACKSTEP_LIMIT_MS = 1_000;
@@ -1382,6 +1387,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
         const set = pendingByResponseId.get(key) ?? new Set<PendingEntry>();
         set.add(entry);
         pendingByResponseId.set(key, set);
+        parentWaitStats.revealedIds++;
         notifyParentWaiters(sessionId, entry);
       },
       settle: () => {
@@ -1484,6 +1490,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
       timedOut = true;
       wake?.();
     }, Math.max(0, timeoutMs));
+    parentWaitStats.waiting++;
     try {
       for (;;) {
         await new Promise<void>((r) => (wake = r));
@@ -1496,6 +1503,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
         if (remaining() === 0) return true;
       }
     } finally {
+      parentWaitStats.waiting--;
       clearTimeout(timer);
       waiters.delete(listener);
       if (waiters.size === 0) parentWaiters.delete(sessionId);
