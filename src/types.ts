@@ -169,6 +169,11 @@ export interface CacheDiagnosis {
   ttlUncertain?: boolean;
   /** Set on COMPACTED turns; see CompactionFacts. */
   compaction?: CompactionFacts;
+  /**
+   * FIRST_TURN only: earlier requests share this conversation's opening message but none is a
+   * proven ancestor, so no comparison was made (rather than guessing the most recent one).
+   */
+  baselineUnreliable?: boolean;
 }
 
 /**

@@ -814,11 +814,23 @@ export class KvStore {
   ): TurnRecord {
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const prevTurn = this.findBaselineTurn(sessionId, provider, fingerprint, {
+      const { turn: prevTurn, unreliableCandidates } = this.selectBaseline(sessionId, provider, fingerprint, {
         startedAtMs: options?.requestStartedMs,
       });
       const turnIndex = this.getNextTurnIndex(sessionId);
-      const built = buildTurn(prevTurn, turnIndex);
+      let built = buildTurn(prevTurn, turnIndex);
+      if (unreliableCandidates !== null && prevTurn === null && built.diagnosis.kind === "FIRST_TURN") {
+        built = {
+          ...built,
+          diagnosis: {
+            ...built.diagnosis,
+            baselineUnreliable: true,
+            summary:
+              `No reliable comparison: ${unreliableCandidates} earlier requests in this session start the same ` +
+              "conversation, and none of their histories is a prefix of this request, so none is a proven parent.",
+          },
+        };
+      }
       const saved = this.recordTurn(built, fingerprint, options);
       this.db.exec("COMMIT");
       return saved;
@@ -837,21 +849,23 @@ export class KvStore {
   /**
    * Pick the earlier turn this request should be compared with. Rules, in order:
    *
-   * 0. Candidates: same session and provider, successful (2xx) and with measured usage, and whose
-   *    request started no later than this one (`startedAtMs`), newest request start first, so
-   *    overlapping requests are compared in the order they were sent, not the order they finished.
+   * 0. Candidates: same session and provider, successful (2xx) and with measured usage, complete,
+   *    and whose request started strictly before this one (`startedAtMs`), newest request start
+   *    first, so overlapping requests are compared in the order they were sent, not the order they
+   *    finished, and a request started in the same millisecond is never a parent.
    * 1. A Responses API continuation (`previous_response_id`) is compared with the turn whose
    *    response has that ID, and with nothing else: an unknown parent is not guessed from another
    *    chain.
    * 2. Otherwise only turns with the same client cache key qualify (null-safe: a keyed request never
    *    matches another key's or an unkeyed turn, and back). Keys kvdiff injects are never stored.
-   * 3. Same first user message, and the candidate is a prefix-compatible ancestor (no more messages
-   *    than this request). Links follow-ups, volatile system prompts and model switches while
-   *    isolating concurrent subagents and helper calls.
+   * 3. Same first user message, no more messages than this request. With one such turn it is the
+   *    baseline. With several (concurrent subagents and helpers often share an opener), see
+   *    chooseAncestor(): a proven ancestor, or no reliable comparison at all, never the newest guess.
    * 4. Empty-history requests (e.g. `messages: []`) match by system prompt, else the latest
    *    empty-history turn.
    * 5. A multi-message request whose first message was compacted or rewritten matches by system
-   *    prompt. A single-message request with a new first message is a fresh conversation.
+   *    prompt (this is how a context compaction is diagnosed). A single-message request with a new
+   *    first message is a fresh conversation.
    */
   findBaselineTurn(
     sessionId: string,
@@ -859,48 +873,91 @@ export class KvStore {
     fp: ConversationFingerprint,
     opts: { startedAtMs?: number } = {}
   ): TurnRecord | null {
-    const started = "COALESCE(request_started_ms, timestamp_ms)";
-    const startedBefore = opts.startedAtMs !== undefined ? `AND ${started} <= ${Math.floor(opts.startedAtMs)}` : "";
-    const selectPrefix = `
-      SELECT ${TURN_COLUMNS}, raw_request_body, raw_request_body_gz
-      FROM turns
-      WHERE session_id = ? AND provider = ? AND status_code >= 200 AND status_code < 300
-        AND break_kind != 'USAGE_UNAVAILABLE' ${startedBefore}
-        AND (generation_status IS NULL OR generation_status = 'complete')
+    return this.selectBaseline(sessionId, provider, fp, opts).turn;
+  }
+
+  /**
+   * findBaselineTurn() with the reason a baseline was withheld: `unreliableCandidates` is the number
+   * of earlier turns sharing the opener when none could be proven an ancestor of this request.
+   */
+  selectBaseline(
+    sessionId: string,
+    provider: ProviderKind,
+    fp: ConversationFingerprint,
+    opts: { startedAtMs?: number } = {}
+  ): { turn: TurnRecord | null; unreliableCandidates: number | null } {
+    const startedBefore = opts.startedAtMs !== undefined ? `AND ${STARTED} < ?` : "";
+    const startParams: number[] = opts.startedAtMs !== undefined ? [opts.startedAtMs] : [];
+    const filters = `
+      AND provider = ? AND status_code >= 200 AND status_code < 300
+      AND break_kind != 'USAGE_UNAVAILABLE' ${startedBefore}
+      AND (generation_status IS NULL OR generation_status = 'complete')
     `;
-    const order = `ORDER BY ${started} DESC, id DESC LIMIT 1`;
-    const first = (where: string, ...params: Array<string | number | null>): TurnRecord | null => {
-      const row = this.db.prepare(`${selectPrefix} ${where} ${order}`).get(sessionId, provider, ...params) as unknown as
-        | RawTurnRow
-        | undefined;
+    const order = `ORDER BY ${STARTED} DESC, id DESC`;
+    const byId = (id: number): TurnRecord | null => {
+      const row = this.db
+        .prepare(`SELECT ${TURN_COLUMNS}, raw_request_body, raw_request_body_gz FROM turns WHERE id = ?`)
+        .get(id) as unknown as RawTurnRow | undefined;
       return row ? hydrateTurn(row) : null;
+    };
+    const found = (turn: TurnRecord | null) => ({ turn, unreliableCandidates: null });
+    const first = (where: string, ...params: Array<string | number | null>): TurnRecord | null => {
+      const row = this.db
+        .prepare(`SELECT id FROM turns WHERE session_id = ? ${where} ${filters} ${order} LIMIT 1`)
+        .get(sessionId, ...params, provider, ...startParams) as { id: number } | undefined;
+      return row ? byId(Number(row.id)) : null;
     };
 
     if (fp.previousResponseId) {
-      return first("AND response_id = ?", fp.previousResponseId);
+      return found(first("AND response_id = ?", fp.previousResponseId));
     }
 
-    const keyed = (where: string, ...params: Array<string | number>): TurnRecord | null =>
-      first(`AND explicit_key IS ? ${where}`, fp.explicitKey, ...params);
-
     if (fp.firstUserHash) {
-      const hit = keyed("AND first_user_hash = ? AND message_count <= ?", fp.firstUserHash, fp.messageCount);
-      if (hit) return hit;
+      const candidates = this.db
+        .prepare(`
+          SELECT id, history_hashes FROM turns
+          WHERE session_id = ? AND first_user_hash = ? AND explicit_key IS ? AND message_count <= ? ${filters}
+          ${order} LIMIT ${ANCESTRY_CANDIDATES}
+        `)
+        .all(sessionId, fp.firstUserHash, fp.explicitKey, fp.messageCount, provider, ...startParams) as Array<{
+        id: number;
+        history_hashes: string | null;
+      }>;
+      if (candidates.length > 0) {
+        const chosen = chooseAncestor(candidates, fp);
+        if (chosen === null) return { turn: null, unreliableCandidates: candidates.length };
+        return found(byId(chosen));
+      }
     }
 
     if (!fp.firstUserHash) {
       if (fp.systemHash) {
-        const hit = keyed("AND system_hash = ?", fp.systemHash);
-        if (hit) return hit;
+        const hit = first("AND provider = ? AND system_hash = ? AND explicit_key IS ?", provider, fp.systemHash, fp.explicitKey);
+        if (hit) return found(hit);
       }
-      return keyed("AND first_user_hash IS NULL");
+      return found(first("AND first_user_hash IS NULL AND explicit_key IS ?", fp.explicitKey));
     }
 
     if (fp.systemHash && fp.messageCount > 1) {
-      return keyed("AND system_hash = ?", fp.systemHash);
+      return found(first("AND provider = ? AND system_hash = ? AND explicit_key IS ?", provider, fp.systemHash, fp.explicitKey));
     }
 
-    return null;
+    return found(null);
+  }
+
+  /** The query plan of the opener lookup (rule 3), for checking it stays on an index. */
+  explainBaselineQuery(): string {
+    const rows = this.db
+      .prepare(`
+        EXPLAIN QUERY PLAN SELECT id, history_hashes FROM turns
+        WHERE session_id = ? AND first_user_hash = ? AND explicit_key IS ? AND message_count <= ?
+          AND provider = ? AND status_code >= 200 AND status_code < 300
+          AND break_kind != 'USAGE_UNAVAILABLE' AND ${STARTED} < ?
+          AND (generation_status IS NULL OR generation_status = 'complete')
+        ORDER BY ${STARTED} DESC, id DESC LIMIT ${ANCESTRY_CANDIDATES}
+      `)
+      .all("s", "h", null, 1, "openai", 0) as Array<{ detail: string }>;
+    return rows.map((r) => r.detail).join("\n");
   }
 
   /** Session summary from a full aggregation over the session's turns. */
@@ -1329,6 +1386,42 @@ function hydrateTurnSummary(row: RawTurnSummaryRow): TurnSummary {
         ? (row.generation_status as GenerationStatus)
         : "complete",
   };
+}
+
+/**
+ * Among several earlier turns that share this request's opener (newest first), the baseline:
+ * - the newest, when it is a proven ancestor (its stored history is a prefix of this request);
+ * - else a turn that shares more leading messages with this request than the longest proven
+ *   ancestor holds: the turn whose later message was edited (HISTORY_MUTATED), when exactly one
+ *   such turn, or one chain of them, shares the most;
+ * - else the longest proven ancestor;
+ * - null (no reliable comparison) when no candidate is a proven ancestor, or the closest turns are
+ *   unrelated branches.
+ * A single candidate is the baseline whatever its history. When nothing can be proven either way
+ * (no candidate or this request has comparable history, e.g. rows without bodies from 0.1.x), the
+ * newest is kept as before.
+ */
+function chooseAncestor(
+  candidates: Array<{ id: number; history_hashes: string | null }>,
+  fp: ConversationFingerprint
+): number | null {
+  if (candidates.length === 1) return Number(candidates[0].id);
+  const compared = candidates.map((c) => ({ id: Number(c.id), stored: c.history_hashes, cmp: compareHistory(c.history_hashes, fp.history) }));
+  if (compared[0].cmp?.ancestor) return compared[0].id;
+  const known = compared.filter((c) => c.cmp !== null);
+  if (known.length === 0) return compared[0].id;
+  const ancestors = known.filter((c) => c.cmp!.ancestor);
+  if (ancestors.length === 0) return null;
+  // Longest proven ancestor; among equal lengths the newest (list order).
+  const bestAncestor = ancestors.reduce((best, c) => (c.cmp!.length > best.cmp!.length ? c : best));
+  const others = known.filter((c) => !c.cmp!.ancestor);
+  const bestShared = others.reduce((max, c) => Math.max(max, c.cmp!.shared), 0);
+  if (bestShared <= bestAncestor.cmp!.length) return bestAncestor.id;
+  const closest = others.filter((c) => c.cmp!.shared === bestShared).sort((x, y) => y.cmp!.length - x.cmp!.length);
+  // Several turns share the most: fine when they are one chain (each a prefix of the longest).
+  const longest = closest[0];
+  const oneChain = closest.every((c) => c.stored !== null && longest.stored !== null && longest.stored.startsWith(c.stored));
+  return oneChain ? longest.id : null;
 }
 
 const COST_UNCERTAINTY_REASONS: ReadonlySet<string> = new Set<CostUncertaintyReason>([
