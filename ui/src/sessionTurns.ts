@@ -158,7 +158,10 @@ export function createTurnsLoader(
 export interface ReconcileScheduler {
   /** A completed refresh was ambiguous: run one more, unless one is already scheduled. */
   ambiguous(): void;
-  /** A completed refresh was unambiguous: the next ambiguity starts from the base delay again. */
+  /**
+   * A completed refresh was unambiguous: any scheduled reconciliation is obsolete and dropped (C05),
+   * and the next ambiguity starts from the base delay again.
+   */
   settled(): void;
   /** Drop a scheduled run (on unmount). */
   cancel(): void;
@@ -169,11 +172,13 @@ export interface ReconcileScheduler {
  * ambiguous (see `sessionsNeedFollowUp`), a follow-up included, schedules one more refresh; requests
  * while one is pending are coalesced into it. Consecutive ambiguous refreshes back off (base, x2,
  * x4, ... up to `maxDelayMs`) so sustained activity does not turn into a refresh loop, and an
- * unambiguous refresh resets the backoff.
+ * unambiguous refresh resets the backoff and cancels the pending run (C05). A run that comes due
+ * while `busy()` (a sessions fetch is already in flight) is skipped rather than started: starting
+ * it would abort that newer fetch, whose own outcome reports ambiguity or settlement anyway.
  */
 export function createReconcileScheduler(
   run: () => void,
-  opts: { baseDelayMs?: number; maxDelayMs?: number } = {}
+  opts: { baseDelayMs?: number; maxDelayMs?: number; busy?: () => boolean } = {}
 ): ReconcileScheduler {
   const base = opts.baseDelayMs ?? 250;
   const max = opts.maxDelayMs ?? 10_000;
@@ -186,11 +191,14 @@ export function createReconcileScheduler(
       streak++;
       timer = setTimeout(() => {
         timer = null;
+        if (opts.busy?.()) return;
         run();
       }, delay);
     },
     settled() {
       streak = 0;
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
     },
     cancel() {
       if (timer !== null) clearTimeout(timer);

@@ -90,7 +90,10 @@ export function App() {
 
   // M16: an ambiguous refresh (follow-ups included) schedules a coalesced one, with backoff.
   const reconcileRef = useRef<ReconcileScheduler | null>(null);
-  if (!reconcileRef.current) reconcileRef.current = createReconcileScheduler(() => void loadAll(true));
+  // C05: a run that comes due during an active sessions fetch leaves it alone (see the scheduler).
+  if (!reconcileRef.current) {
+    reconcileRef.current = createReconcileScheduler(() => void loadAll(true), { busy: () => sessionsRequest.current !== null });
+  }
   const reconcile = reconcileRef.current;
 
   const loadAll = async (preserveSelection = true): Promise<void> => {
