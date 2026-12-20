@@ -363,7 +363,7 @@ function compactionSummary(provider: ProviderKind, facts: CompactionFacts, waste
 }
 
 const GAP_TEXT: Record<CompactionEvidenceGap, string> = {
-  no_summary_marker: "the first new message does not read like an agent's compaction summary",
+  no_summary_marker: "the first new message does not read like an agent's compaction summary opening the conversation",
   small_history: "the previous request had too few messages",
   few_replaced: "less than half of the earlier history was replaced",
   too_many_new_items: "too many new messages follow the replacement",

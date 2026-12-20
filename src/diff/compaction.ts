@@ -19,8 +19,14 @@ import type { CompactionEvidenceGap, ProviderKind } from "../types.js";
  * - the previous request had at least 4 items and at least half of them, and at least 3, were
  *   replaced (small_history, few_replaced);
  * - the first new item reads like an agent's compaction summary: agents' own continuation wording
- *   ("continued from a previous conversation", "summary of the conversation", "<state_snapshot>",
- *   a Responses `compaction` item), not an ordinary mention of "summary" (no_summary_marker);
+ *   ("continued from a previous conversation", "<state_snapshot>", a Responses `compaction` item,
+ *   Codex's "another language model started to solve this problem"), or a text that opens with
+ *   "summary of the conversation"; an ordinary request for a summary ("write a summary of our
+ *   conversation") is not one (no_summary_marker);
+ * - the summary opens the conversation: every kept item in front of it is context an agent re-sends
+ *   (an `<environment_context>`-style envelope, Gemini CLI's setup message and its short
+ *   acknowledgement), never earlier dialogue, so a summary typed as a later turn after a rewind is
+ *   not one (no_summary_marker);
  * - at most MAX_NEW_ITEMS new items follow it (too_many_new_items).
  * The caller adds the evidence only it has: the baseline is the proven predecessor and the kept
  * prefix was served from cache (see diagnoseCacheBreak).
@@ -46,18 +52,27 @@ const MIN_PREV_ITEMS = 4;
 const MIN_REPLACED = 3;
 /** New items after the summary: the next prompt, an acknowledgement, restored file reads. */
 const MAX_NEW_ITEMS = 8;
-/** Agents' own compaction wording (Claude Code, Codex, Gemini CLI and generic summarizers). */
-const SUMMARY_MARKER = new RegExp(
+/** Agents' own compaction wording (Claude Code, Codex, Gemini CLI), matched anywhere in the item. */
+const SUMMARY_ENVELOPE = new RegExp(
   [
     String.raw`continued from (?:a|the) previous (?:conversation|session)`,
-    String.raw`conversation (?:is |was |has been )?summari[sz]ed`,
-    String.raw`summary of (?:the|our|this|its|my|your) (?:previous |earlier |prior |entire )?(?:conversation|session|thinking|work|context|discussion|chat|progress)`,
+    String.raw`conversation (?:is |was |has been )?summari[sz]ed below`,
+    String.raw`another language model started to solve this problem`,
     String.raw`<state_snapshot>`,
-    String.raw`context (?:was |has been )?(?:compacted|condensed)`,
     String.raw`"type":"compaction`,
   ].join("|"),
   "i"
 );
+/** Generic summarizer wording, only when the item's text opens with it (not a request for a summary). */
+const SUMMARY_HEADING = new RegExp(
+  String.raw`^\s*(?:(?:here is|here's|below is|this is)\s+)?(?:an?\s+|the\s+)?(?:brief\s+|short\s+)?summary of (?:the|our|this|its|my|your) ` +
+    String.raw`(?:previous |earlier |prior |entire )?(?:conversation|session|thinking|work|context|discussion|chat|progress)`,
+  "i"
+);
+/** Kept context an agent re-sends in front of a summary: an XML-style envelope or Gemini CLI's setup. */
+const CONTEXT_ENVELOPE = /^\s*(?:<[A-Za-z_][\w.-]*[\s>]|This is the Gemini CLI\b)/;
+/** A short acknowledgement after a kept setup message ("Got it. Thanks for the context!"). */
+const MAX_ACK_CHARS = 300;
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === "object" && !Array.isArray(v);
@@ -65,6 +80,52 @@ function isRecord(v: unknown): v is Record<string, unknown> {
 
 function isSystemRole(msg: unknown): boolean {
   return isRecord(msg) && (msg.role === "system" || msg.role === "developer");
+}
+
+/** The text an item carries (string content, or its text parts), for marker checks. */
+function itemText(item: unknown): string {
+  if (typeof item === "string") return item;
+  if (!isRecord(item)) return "";
+  const parts = (v: unknown): string => {
+    if (typeof v === "string") return v;
+    if (!Array.isArray(v)) return "";
+    return v
+      .map((p) => (typeof p === "string" ? p : isRecord(p) && typeof p.text === "string" ? p.text : ""))
+      .filter((t) => t.length > 0)
+      .join("\n");
+  };
+  if (item.content !== undefined) return parts(item.content);
+  if (item.parts !== undefined) return parts(item.parts);
+  return typeof item.text === "string" ? item.text : "";
+}
+
+function isReplyRole(item: unknown): boolean {
+  return isRecord(item) && (item.role === "assistant" || item.role === "model");
+}
+
+/** The item reads like an agent's compaction summary (see SUMMARY_ENVELOPE, SUMMARY_HEADING). */
+function isSummaryItem(item: unknown, key: string): boolean {
+  if (isReplyRole(item)) return false;
+  return SUMMARY_ENVELOPE.test(key) || SUMMARY_HEADING.test(itemText(item));
+}
+
+/**
+ * The kept items are only context an agent re-sends in front of its summary: envelopes, each
+ * optionally followed by a short acknowledgement. Earlier dialogue (a real task, a reply, a tool
+ * call) means the "summary" is a later turn of the same conversation, not its replacement.
+ */
+function keptContextOnly(kept: unknown[]): boolean {
+  for (let i = 0; i < kept.length; i++) {
+    const item = kept[i];
+    if (isRecord(item) && item.type !== undefined && item.type !== "message") return false;
+    if (isReplyRole(item)) {
+      const ack = i > 0 && !isReplyRole(kept[i - 1]) && itemText(item).length <= MAX_ACK_CHARS;
+      if (!ack) return false;
+      continue;
+    }
+    if (!CONTEXT_ENVELOPE.test(itemText(item))) return false;
+  }
+  return true;
 }
 
 /** Conversation items in render order, without leading system messages; null when there is no history list. */
@@ -159,7 +220,7 @@ export function detectCompaction(
   if (contextKey(provider, prevObj, ignore) !== contextKey(provider, currObj, ignore)) gaps.push("context_changed");
   if (prev.length < MIN_PREV_ITEMS) gaps.push("small_history");
   if (replaced < Math.max(MIN_REPLACED, Math.ceil(prev.length / 2))) gaps.push("few_replaced");
-  if (!SUMMARY_MARKER.test(currTail[0])) gaps.push("no_summary_marker");
+  if (!isSummaryItem(curr[b], currTail[0]) || !keptContextOnly(curr.slice(0, b))) gaps.push("no_summary_marker");
   if (currTail.length - 1 > MAX_NEW_ITEMS) gaps.push("too_many_new_items");
 
   const bytes = (k: string): number => Buffer.byteLength(k, "utf8");

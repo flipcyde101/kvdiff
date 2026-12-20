@@ -141,14 +141,15 @@ export type LocationUnavailableReason =
 
 /**
  * Why a compaction-shaped history change was not confirmed as an expected compaction:
- * - no_summary_marker: the first new item does not read like an agent's compaction summary.
+ * - no_summary_marker: the first new item does not read like an agent's compaction summary, or it
+ *   follows kept dialogue instead of opening the conversation (a later turn, not a replacement).
  * - small_history: the previous request had too few conversation items to be compacted.
  * - few_replaced: less than half of the previous history (or fewer than 3 items) was replaced.
  * - too_many_new_items: more new items follow the replacement than a compaction produces.
  * - context_changed: the tools or system prompt differ (the caller's section break says history).
  * - baseline_not_proven: the baseline is not the proven predecessor of this request in its conversation.
- * - prefix_not_served: the unchanged prefix in front of the rewrite was not (or barely) read from
- *   cache, so part of the miss has another cause (an expired or evicted prefix).
+ * - prefix_not_served: a material part of the unchanged prefix in front of the rewrite was not read
+ *   from cache, so part of the miss has another cause (an expired or evicted prefix).
  */
 export type CompactionEvidenceGap =
   | "no_summary_marker"
