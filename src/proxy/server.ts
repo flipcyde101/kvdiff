@@ -1130,8 +1130,12 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
   const pendingRecordings = new Set<Promise<void>>();
   // The same pending recordings by session (with their arrival order) and by provider response ID
   // once a stream reveals it, so a continuation can wait for its own parent and nothing else.
+  // M6: each entry keeps its provider and revealed response ID, so a recording that cannot produce
+  // a continuation's parent (another provider, or a different ID already revealed) is never awaited.
   interface PendingEntry {
     seq: number;
+    provider: ProviderKind;
+    responseId: string | null;
     done: Promise<void>;
   }
   const pendingBySession = new Map<string, Set<PendingEntry>>();
@@ -1140,6 +1144,12 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
   // each other, and a continuation only considers entries that arrived before it.
   const pendingByResponseId = new Map<string, Set<PendingEntry>>();
   const responseKey = (sessionId: string, provider: ProviderKind, id: string) => `${sessionId}\u0000${provider}\u0000${id}`;
+  // B03: continuations waiting on a session's pending recordings. Each registers ONE listener for
+  // its whole wait and is told about every identity change and settlement in that session.
+  const parentWaiters = new Map<string, Set<(changed: PendingEntry) => void>>();
+  const notifyParentWaiters = (sessionId: string, changed: PendingEntry): void => {
+    for (const waiter of parentWaiters.get(sessionId) ?? []) waiter(changed);
+  };
   let pendingSeq = 0;
   const trackPendingRecording = (
     sessionId: string,
@@ -1148,7 +1158,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
     let finish!: () => void;
     const pending = new Promise<void>((r) => (finish = r));
     pendingRecordings.add(pending);
-    const entry: PendingEntry = { seq: ++pendingSeq, done: pending };
+    const entry: PendingEntry = { seq: ++pendingSeq, provider, responseId: null, done: pending };
     const sessionSet = pendingBySession.get(sessionId) ?? new Set<PendingEntry>();
     sessionSet.add(entry);
     pendingBySession.set(sessionId, sessionSet);
@@ -1159,9 +1169,11 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
       registerResponseId: (id) => {
         if (settled || key !== null || !id) return;
         key = responseKey(sessionId, provider, id);
+        entry.responseId = id;
         const set = pendingByResponseId.get(key) ?? new Set<PendingEntry>();
         set.add(entry);
         pendingByResponseId.set(key, set);
+        notifyParentWaiters(sessionId, entry);
       },
       settle: () => {
         if (settled) return;
@@ -1175,6 +1187,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
           if (set && set.size === 0) pendingByResponseId.delete(key);
         }
         finish();
+        notifyParentWaiters(sessionId, entry);
       },
     };
   };
@@ -1183,9 +1196,12 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
    * Wait (bounded) until the parent of a Responses API continuation is recorded. Candidates are
    * the earlier pending recordings of the same session and provider that revealed that response
    * ID; when none has (a buffered response's ID is read only after it ends), the session's earlier
-   * recordings. Later requests are never awaited, so two continuations cannot wait on each other.
-   * A08: the stored parent is checked again every time a candidate settles, so the wait ends as
-   * soon as the parent is available, however long an unrelated earlier stream stays open.
+   * recordings of the same provider whose ID is still unknown (M6: another provider's recording,
+   * or one that already revealed a different ID, can never be the parent). Later requests are
+   * never awaited, so two continuations cannot wait on each other.
+   * A08: the stored parent is checked again every time a candidate settles or reveals its ID, so
+   * the wait ends as soon as the parent is available or nothing can still produce it.
+   * B03: one listener and one timer per waiting continuation, however many candidates settle.
    * Returns false when the wait timed out with the parent still unavailable.
    */
   const waitForParentRecording = async (
@@ -1196,7 +1212,6 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
     timeoutMs: number
   ): Promise<boolean> => {
     if (!previousResponseId) return true;
-    const deadline = Date.now() + timeoutMs;
     const parentStored = () =>
       opts.store.findBaselineTurn(sessionId, provider, {
         explicitKey: null,
@@ -1206,22 +1221,41 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
         previousResponseId,
       }) !== null;
     const key = responseKey(sessionId, provider, previousResponseId);
-    for (;;) {
-      if (parentStored()) return true;
-      const earlier = (set: Set<PendingEntry> | undefined) => [...(set ?? [])].filter((e) => e.seq < selfSeq);
-      const named = earlier(pendingByResponseId.get(key));
-      const candidates = named.length > 0 ? named : earlier(pendingBySession.get(sessionId));
-      // Nothing earlier can still produce the parent: it is unknown here, not late.
-      if (candidates.length === 0) return true;
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) return false;
-      let timer: NodeJS.Timeout | undefined;
-      const progressed = await Promise.race([
-        Promise.race(candidates.map((e) => e.done)).then(() => true),
-        new Promise<boolean>((r) => (timer = setTimeout(() => r(false), remaining))),
-      ]);
+    const candidates = (): PendingEntry[] => {
+      const named = [...(pendingByResponseId.get(key) ?? [])].filter((e) => e.seq < selfSeq);
+      if (named.length > 0) return named;
+      return [...(pendingBySession.get(sessionId) ?? [])].filter(
+        (e) => e.seq < selfSeq && e.provider === provider && e.responseId === null
+      );
+    };
+    if (parentStored()) return true;
+    // Nothing earlier can still produce the parent: it is unknown here, not late.
+    if (candidates().length === 0) return true;
+
+    let wake: ((timedOut: boolean) => void) | null = null;
+    const listener = (changed: PendingEntry) => {
+      if (changed.seq < selfSeq && changed.provider === provider) wake?.(false);
+    };
+    const waiters = parentWaiters.get(sessionId) ?? new Set<(changed: PendingEntry) => void>();
+    waiters.add(listener);
+    parentWaiters.set(sessionId, waiters);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      wake?.(true);
+    }, Math.max(0, timeoutMs));
+    try {
+      for (;;) {
+        await new Promise<void>((r) => (wake = () => r()));
+        wake = null;
+        if (parentStored()) return true;
+        if (timedOut) return false;
+        if (candidates().length === 0) return true;
+      }
+    } finally {
       clearTimeout(timer);
-      if (!progressed) return parentStored();
+      waiters.delete(listener);
+      if (waiters.size === 0) parentWaiters.delete(sessionId);
     }
   };
   // A05: request start is the real wall-clock millisecond. Requests that arrive in the SAME
