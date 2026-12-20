@@ -30,8 +30,8 @@ function claude(ts: string, id: string, model: string, input: number, read: numb
 }
 
 describe("H3: offline audit totals keep unknown prices unknown", () => {
-  it("is schema version 3", () => {
-    expect(LOG_AUDIT_SCHEMA_VERSION).toBe(3);
+  it("is schema version 4", () => {
+    expect(LOG_AUDIT_SCHEMA_VERSION).toBe(4);
   });
 
   it("a fully unpriced source has null dollar estimates and 0% coverage", () => {

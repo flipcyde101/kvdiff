@@ -59,7 +59,14 @@ export interface LogAuditSourceReport {
   cacheWrite1hTokens: number;
   uncachedInputTokens: number;
   outputTokens: number;
-  weightedCacheHitRate: number;
+  /** cacheReadTokens / totalPromptTokens; null when no measured request has a prompt. */
+  weightedCacheHitRate: number | null;
+  /**
+   * Usage records missing a cache counter (Claude: cache_read_input_tokens or
+   * cache_creation_input_tokens; Codex: cached_input_tokens). Their hit rate and losses cannot be
+   * measured, so they are left out of every total above and below (never read as 0).
+   */
+  unmeasuredRequests: number;
   /**
    * Known input spend over the priced requests (null when none is priced). With unpriced requests
    * this is a partial figure: read it with pricedRequests, unpricedRequests and priceCoverage.
@@ -97,8 +104,12 @@ export interface LogAuditSourceReport {
  * Version 3: unknown prices are null, never $0. The estimated*CostUsd fields are null when no request is
  * priced; adds pricedRequests, priceCoverage and unpricedLossEvents; estimatedWastedUsd (also per cause,
  * with unpricedEvents) is null when every loss event is unpriced.
+ * Version 4: records missing a cache counter are unmeasured (unmeasuredRequests), not 0;
+ * weightedCacheHitRate is null without a measured prompt; a loss where either request's model is
+ * unknown has cause UNKNOWN_MODEL (never MODEL_CHANGED or RAPID_SAME_MODEL_MISS); an unusable Codex
+ * turn_context clears the model; unreadable default locations count as skipped.
  */
-export const LOG_AUDIT_SCHEMA_VERSION = 3 as const;
+export const LOG_AUDIT_SCHEMA_VERSION = 4 as const;
 
 export interface LogAuditScanSummary {
   /** JSONL files found under the scanned paths. */
@@ -175,8 +186,13 @@ function collectJsonlFiles(root: string, out: string[], scan: ScanState, explici
   try {
     st = statSync(root);
   } catch (err) {
-    if (!explicit) return;
-    if (errCode(err) === "ENOENT" || errCode(err) === "ENOTDIR") throw new LogAuditError("AUDIT_PATH_NOT_FOUND", root);
+    const absent = errCode(err) === "ENOENT" || errCode(err) === "ENOTDIR";
+    if (!explicit) {
+      // A default location that is simply absent is fine; one that exists but cannot be read is not.
+      if (!absent) recordSkip(scan, root, err);
+      return;
+    }
+    if (absent) throw new LogAuditError("AUDIT_PATH_NOT_FOUND", root);
     throw new LogAuditError("AUDIT_PATH_UNREADABLE", root, errCode(err));
   }
   if (st.isFile()) {
@@ -208,20 +224,33 @@ function collectJsonlFiles(root: string, out: string[], scan: ScanState, explici
   walk(root, true);
 }
 
-/** Read collected files once. `explicitFile` (a file the caller named) must be readable. */
-function readLogFiles(paths: string[], scan: ScanState, explicitFile?: string): LogFile[] {
-  const files: LogFile[] = [];
+/**
+ * Read and parse collected files one at a time: each file's text is handed to every parser and
+ * released before the next file is read, so only normalized rows are retained. `explicitFile` (a
+ * file the caller named) must be readable. Returns the number of files read.
+ */
+function forEachLogFile(
+  paths: string[],
+  scan: ScanState,
+  explicitFile: string | undefined,
+  parsers: Array<(file: LogFile) => void>
+): number {
+  let read = 0;
   for (const path of paths) {
     scan.filesFound++;
+    let text: string;
     try {
-      files.push({ path, text: readFileSync(path, "utf8") });
-      scan.filesRead++;
+      text = readFileSync(path, "utf8");
     } catch (err) {
       if (path === explicitFile) throw new LogAuditError("AUDIT_PATH_UNREADABLE", path, errCode(err));
       recordSkip(scan, path, err);
+      continue;
     }
+    scan.filesRead++;
+    read++;
+    for (const parse of parsers) parse({ path, text });
   }
-  return files;
+  return read;
 }
 
 function noteMalformed(scan: ScanState, file: string, lineNo: number): void {
@@ -250,10 +279,20 @@ function optNum(v: unknown): number | undefined {
   return typeof v === "number" && Number.isFinite(v) ? v : undefined;
 }
 
-function parseClaudeLogs(files: LogFile[], scan: ScanState): NormalizedLogRow[] {
-  const seen = new Map<string, NormalizedLogRow>();
+/** Rows parsed so far for one source, plus records that could not be measured. */
+interface SourceRows {
+  rows: Map<string, NormalizedLogRow>;
+  unmeasured: Set<string>;
+}
 
-  for (const { path: file, text } of files) {
+function newSourceRows(): SourceRows {
+  return { rows: new Map(), unmeasured: new Set() };
+}
+
+function parseClaudeFile(out: SourceRows, scan: ScanState, logFile: LogFile): void {
+  const seen = out.rows;
+  {
+    const { path: file, text } = logFile;
     const lines = text.split(/\r?\n/);
     for (let lineNo = 0; lineNo < lines.length; lineNo++) {
       const line = lines[lineNo];
@@ -275,6 +314,19 @@ function parseClaudeLogs(files: LogFile[], scan: ScanState): NormalizedLogRow[] 
       const ts = parseTimestampMs(d.timestamp);
       if (ts === null) continue;
 
+      const streamKey = `${file}::${String(d.agentId ?? "")}::${Boolean(d.isSidechain)}`;
+      // Claude Code repeats one API response once per content block under the same IDs; collapse
+      // those. A line with neither ID cannot be matched to another, so it stays its own request.
+      const hasId = (typeof msg.id === "string" && msg.id) || (typeof d.requestId === "string" && d.requestId);
+      const dedupeKey = hasId
+        ? `${String(msg.id ?? "")}::${String(d.requestId ?? "")}::${streamKey}`
+        : `line::${file}::${lineNo}`;
+
+      // Without both cache counters the hit rate and any loss are unknown, not 0.
+      if (optNum(usage.cache_read_input_tokens) === undefined || optNum(usage.cache_creation_input_tokens) === undefined) {
+        if (num(usage.input_tokens) > 0) out.unmeasured.add(dedupeKey);
+        continue;
+      }
       const cr = num(usage.cache_read_input_tokens);
       const cw = num(usage.cache_creation_input_tokens);
       const inp = num(usage.input_tokens);
@@ -284,13 +336,6 @@ function parseClaudeLogs(files: LogFile[], scan: ScanState): NormalizedLogRow[] 
       const cc = (usage.cache_creation as Record<string, unknown> | undefined) ?? {};
       const w5 = optNum(cc.ephemeral_5m_input_tokens);
       const w1 = optNum(cc.ephemeral_1h_input_tokens);
-      const streamKey = `${file}::${String(d.agentId ?? "")}::${Boolean(d.isSidechain)}`;
-      // Claude Code repeats one API response once per content block under the same IDs; collapse
-      // those. A line with neither ID cannot be matched to another, so it stays its own request.
-      const hasId = (typeof msg.id === "string" && msg.id) || (typeof d.requestId === "string" && d.requestId);
-      const dedupeKey = hasId
-        ? `${String(msg.id ?? "")}::${String(d.requestId ?? "")}::${streamKey}`
-        : `line::${file}::${lineNo}`;
 
       const row: NormalizedLogRow = {
         timestampMs: ts,
@@ -312,15 +357,11 @@ function parseClaudeLogs(files: LogFile[], scan: ScanState): NormalizedLogRow[] 
       seen.set(dedupeKey, row);
     }
   }
-
-  return [...seen.values()];
 }
 
-function parseCodexLogs(files: LogFile[], scan: ScanState): NormalizedLogRow[] {
-  const seen = new Set<string>();
-  const rows: NormalizedLogRow[] = [];
-
-  for (const { path: file, text } of files) {
+function parseCodexFile(out: SourceRows, scan: ScanState, logFile: LogFile): void {
+  {
+    const { path: file, text } = logFile;
     // No turn_context yet means the model is not known; it stays "" (unpriced), never a guess.
     let currentModel = "";
     const lines = text.split(/\r?\n/);
@@ -328,6 +369,9 @@ function parseCodexLogs(files: LogFile[], scan: ScanState): NormalizedLogRow[] {
       const line = lines[lineNo];
       const head = line.slice(0, 400);
       if (head.includes('"turn_context"')) {
+        // A new context replaces the old one: when it names no usable model, the model is unknown
+        // from here on (the previous one is not carried over).
+        currentModel = "";
         try {
           const d = JSON.parse(line) as { payload?: { model?: string } };
           if (typeof d.payload?.model === "string" && d.payload.model.trim()) {
@@ -361,12 +405,16 @@ function parseCodexLogs(files: LogFile[], scan: ScanState): NormalizedLogRow[] {
       if (prompt === 0) continue;
 
       const dedupeKey = `${file}::${num(tot.input_tokens)}:${num(tot.cached_input_tokens)}:${num(tot.output_tokens)}:${num(tot.total_tokens)}`;
-      if (seen.has(dedupeKey)) continue;
-      seen.add(dedupeKey);
+      if (out.rows.has(dedupeKey) || out.unmeasured.has(dedupeKey)) continue;
+      if (optNum(last.cached_input_tokens) === undefined) {
+        // No cache-read counter: the hit rate and any loss are unknown, not 0.
+        out.unmeasured.add(dedupeKey);
+        continue;
+      }
 
       const cr = Math.min(prompt, num(last.cached_input_tokens));
       const cw = num(last.cache_write_input_tokens);
-      rows.push({
+      out.rows.set(dedupeKey, {
         timestampMs: ts,
         model: currentModel,
         streamKey: file,
@@ -378,8 +426,6 @@ function parseCodexLogs(files: LogFile[], scan: ScanState): NormalizedLogRow[] {
       });
     }
   }
-
-  return rows;
 }
 
 function rowUsage(r: NormalizedLogRow): TokenUsage {
@@ -397,9 +443,10 @@ function rowUsage(r: NormalizedLogRow): TokenUsage {
 function summarizeSource(
   source: LogSourceKind,
   filesScanned: number,
-  rows: NormalizedLogRow[],
+  parsed: SourceRows,
   minPromptTokens: number
 ): LogAuditSourceReport {
+  const rows = [...parsed.rows.values()];
   const provider = source === "claude" ? "anthropic" : "openai";
   const streams = new Map<string, NormalizedLogRow[]>();
 
@@ -468,8 +515,11 @@ function summarizeSource(
         // Only the prefix the previous request could have cached is lost; growth is new content.
         const lost = Math.max(0, Math.min(prev.totalPromptTokens, curr.totalPromptTokens) - curr.cacheReadTokens);
         const uncached = Math.max(0, curr.totalPromptTokens - curr.cacheReadTokens);
+        // An unknown model on either side establishes neither a model change nor a same-model miss.
         const cause =
-          prev.model !== curr.model
+          !prev.model || !curr.model
+            ? "UNKNOWN_MODEL"
+            : prev.model !== curr.model
             ? "MODEL_CHANGED"
             : gapSec >= 3600
               ? "IDLE_OVER_1H"
@@ -527,7 +577,8 @@ function summarizeSource(
     cacheWrite1hTokens,
     uncachedInputTokens,
     outputTokens,
-    weightedCacheHitRate: totalPromptTokens > 0 ? cacheReadTokens / totalPromptTokens : 0,
+    weightedCacheHitRate: totalPromptTokens > 0 ? cacheReadTokens / totalPromptTokens : null,
+    unmeasuredRequests: parsed.unmeasured.size,
     estimatedInputCostUsd: priced(estimatedCacheReadCostUsd + estimatedCacheWriteCostUsd + estimatedUncachedInputCostUsd),
     estimatedCacheReadCostUsd: priced(estimatedCacheReadCostUsd),
     estimatedCacheWriteCostUsd: priced(estimatedCacheWriteCostUsd),
@@ -568,35 +619,34 @@ export function auditLocalLogs(options: AuditLogsOptions = {}): LogAuditReport {
   const sources: LogAuditSourceReport[] = [];
   const scan = newScanState();
 
-  const load = (root: string, explicit: boolean): LogFile[] => {
+  const load = (root: string, explicit: boolean, parsers: Array<(file: LogFile) => void>): number => {
     const paths: string[] = [];
     collectJsonlFiles(root, paths, scan, explicit);
     const explicitFile = explicit && paths.length === 1 && paths[0] === root ? root : undefined;
-    return readLogFiles(paths, scan, explicitFile);
+    return forEachLogFile(paths, scan, explicitFile, parsers);
   };
+  const has = (r: SourceRows): boolean => r.rows.size > 0 || r.unmeasured.size > 0;
 
   if (options.path) {
-    const files = load(options.path, true);
-    const claudeRows = parseClaudeLogs(files, scan);
-    const codexRows = parseCodexLogs(files, scan);
-    if (claudeRows.length > 0) {
-      sources.push(summarizeSource("claude", files.length, claudeRows, minPromptTokens));
-    }
-    if (codexRows.length > 0) {
-      sources.push(summarizeSource("codex", files.length, codexRows, minPromptTokens));
-    }
+    const claude = newSourceRows();
+    const codex = newSourceRows();
+    const read = load(options.path, true, [(f) => parseClaudeFile(claude, scan, f), (f) => parseCodexFile(codex, scan, f)]);
+    if (has(claude)) sources.push(summarizeSource("claude", read, claude, minPromptTokens));
+    if (has(codex)) sources.push(summarizeSource("codex", read, codex, minPromptTokens));
   } else {
     const claudeExplicit = options.claudeDir !== undefined;
     const codexExplicit = options.codexDir !== undefined;
-    const claudeFiles = load(options.claudeDir ?? join(home, ".claude", "projects"), claudeExplicit);
-    if (claudeFiles.length > 0 || claudeExplicit) {
-      sources.push(summarizeSource("claude", claudeFiles.length, parseClaudeLogs(claudeFiles, scan), minPromptTokens));
-    }
+    const claude = newSourceRows();
+    const claudeRead = load(options.claudeDir ?? join(home, ".claude", "projects"), claudeExplicit, [
+      (f) => parseClaudeFile(claude, scan, f),
+    ]);
+    if (claudeRead > 0 || claudeExplicit) sources.push(summarizeSource("claude", claudeRead, claude, minPromptTokens));
 
-    const codexFiles = load(options.codexDir ?? join(home, ".codex", "sessions"), codexExplicit);
-    if (codexFiles.length > 0 || codexExplicit) {
-      sources.push(summarizeSource("codex", codexFiles.length, parseCodexLogs(codexFiles, scan), minPromptTokens));
-    }
+    const codex = newSourceRows();
+    const codexRead = load(options.codexDir ?? join(home, ".codex", "sessions"), codexExplicit, [
+      (f) => parseCodexFile(codex, scan, f),
+    ]);
+    if (codexRead > 0 || codexExplicit) sources.push(summarizeSource("codex", codexRead, codex, minPromptTokens));
   }
 
   const { malformedKeys: _drop, ...scanSummary } = scan;
@@ -634,13 +684,13 @@ export function formatLogAuditReport(report: LogAuditReport): string {
   ];
   if (scanNote) lines.push(scanNote);
   for (const s of report.sources) {
-    const hitPct = (s.weightedCacheHitRate * 100).toFixed(2);
+    const hitPct = s.weightedCacheHitRate === null ? "n/a" : `${(s.weightedCacheHitRate * 100).toFixed(2)}%`;
     lines.push("");
     lines.push(
       `=== ${s.source.toUpperCase()} (${s.requests.toLocaleString("en-US")} requests across ${s.filesScanned} files) ===`
     );
     lines.push(
-      `  Prompt tokens: ${s.totalPromptTokens.toLocaleString("en-US")} | Cache hit: ${hitPct}% | Cache write: ${s.cacheWriteTokens.toLocaleString("en-US")} tok`
+      `  Prompt tokens: ${s.totalPromptTokens.toLocaleString("en-US")} | Cache hit: ${hitPct} | Cache write: ${s.cacheWriteTokens.toLocaleString("en-US")} tok`
     );
     if (s.estimatedInputCostUsd === null) {
       lines.push(`  Est. input spend: price unknown (${s.unpricedRequests} requests without a verified price)`);
@@ -659,6 +709,11 @@ export function formatLogAuditReport(report: LogAuditReport): string {
     if (s.unpricedRequests > 0) {
       lines.push(
         `  Note: ${s.unpricedRequests} request(s) without a verified price (${s.unpricedModels.join(", ")}) are left out of the $ estimates, not counted as $0.`
+      );
+    }
+    if (s.unmeasuredRequests > 0) {
+      lines.push(
+        `  Note: ${s.unmeasuredRequests} request(s) without cache counters left out of the totals, hit rate and losses (unmeasured, not 0).`
       );
     }
     if (s.costUncertainRequests > 0) {
