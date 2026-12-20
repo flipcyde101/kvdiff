@@ -25,7 +25,7 @@ import {
 } from "./diff/thread.js";
 import { costStatusFor, estimateCost, isCostAvailable } from "./pricing.js";
 import { cacheMeasured, effectivePromptTokens } from "./usage.js";
-import { cacheTtlMs, cacheTtlPolicy } from "./diff/diagnose.js";
+import { cacheTtlMs, cacheTtlPolicy, diagnoseCacheBreak } from "./diff/diagnose.js";
 
 const GZIP_MIN_BYTES = 256;
 /** A diagnosis that still carries a prompt excerpt. */
@@ -1079,29 +1079,49 @@ export class KvStore {
   /**
    * Atomically selects the baseline turn, runs the caller's builder to produce diagnosis/cost,
    * assigns the next sequential turnIndex, and inserts the turn inside one SQLite transaction.
+   *
+   * `buildTurn` is called exactly once (F06). When the selection has a provisional compaction
+   * comparison, it is resolved first (see resolveBaseline): with `options.diagnose`, a side-effect
+   * free diagnosis of this request against a given baseline, before the build; without it, the
+   * build runs against the candidate and, when the candidate is rejected, the store re-diagnoses
+   * the built request against the ordinary baseline from the turn's own fields.
    */
   recordTurnAtomic(
     sessionId: string,
     provider: ProviderKind,
     fingerprint: ConversationFingerprint,
     buildTurn: (prevTurn: TurnRecord | null, turnIndex: number) => NewTurn,
-    options?: { storeBody?: boolean; ttl1h?: boolean; requestStartedMs?: number }
+    options?: {
+      storeBody?: boolean;
+      ttl1h?: boolean;
+      requestStartedMs?: number;
+      /** Pure diagnosis of this request against `prevTurn`; must not consume or record anything. */
+      diagnose?: (prevTurn: TurnRecord | null) => CacheDiagnosis;
+    }
   ): TurnRecord {
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const { turn: prevTurn, unreliableCandidates, compactionCandidate } = this.selectBaseline(sessionId, provider, fingerprint, {
+      const selection = this.selectBaseline(sessionId, provider, fingerprint, {
         startedAtMs: options?.requestStartedMs,
       });
+      const { unreliableCandidates } = selection;
       const turnIndex = this.getNextTurnIndex(sessionId);
-      // A compaction comparison is provisional (D01, R03): it is kept only when the diagnosis confirms
-      // the compaction; otherwise the ordinary selection decides, so an unrelated conversation that
-      // shares the system prompt is never charged a miss against it.
-      let built: NewTurn | null = null;
-      if (compactionCandidate) {
-        const provisional = buildTurn(compactionCandidate, turnIndex);
-        if (provisional.diagnosis.kind === "COMPACTED") built = provisional;
+      let built: NewTurn;
+      let prevTurn: TurnRecord | null;
+      if (selection.compactionCandidate && options?.diagnose) {
+        prevTurn = resolveBaseline(selection, options.diagnose);
+        built = buildTurn(prevTurn, turnIndex);
+      } else if (selection.compactionCandidate) {
+        built = buildTurn(selection.compactionCandidate, turnIndex);
+        prevTurn = selection.compactionCandidate;
+        if (!keepsCompactionComparison(built.diagnosis)) {
+          prevTurn = selection.turn;
+          built = { ...built, diagnosis: rediagnose(built, prevTurn) };
+        }
+      } else {
+        prevTurn = selection.turn;
+        built = buildTurn(prevTurn, turnIndex);
       }
-      built ??= buildTurn(prevTurn, turnIndex);
       if (unreliableCandidates !== null && prevTurn === null && built.diagnosis.kind === "FIRST_TURN") {
         built = {
           ...built,
@@ -1150,24 +1170,26 @@ export class KvStore {
    *    prompt and key (fewer messages, most of that turn's history gone) also gets that turn as a
    *    provisional compaction comparison, when the recent turns with this system prompt form one
    *    chain ("predecessor"; see compactionPredecessor()), even when a shorter proven ancestor was
-   *    found (R03). recordTurnAtomic() keeps it only when the diagnosis confirms the compaction;
-   *    otherwise the ordinary result of rules 3, 4 and 6 stands (D01).
+   *    found (R03). It is kept only when the request is an agent's continuation of that
+   *    conversation (see keepsCompactionComparison); otherwise the ordinary result of rules 3, 4 and
+   *    6 stands (D01).
    * 6. A multi-message request whose first message was rewritten matches by system prompt
    *    ("unproven"). A single-message request with a new first message is a fresh conversation.
    *
    * The returned turn carries `baselineRelation` (see BaselineRelation), so the diagnosis knows how
    * much the comparison is worth: only a proven predecessor can be an expected compaction.
-   * findBaselineTurn() returns the compaction candidate when no proven ancestor was found, else the
-   * ordinary selection.
+   * findBaselineTurn() resolves the provisional comparison the same way recordTurnAtomic() does
+   * when given the request's pure diagnosis (`opts.diagnose`); without one it returns the ordinary
+   * selection only (D01). selectBaseline() exposes both.
    */
   findBaselineTurn(
     sessionId: string,
     provider: ProviderKind,
     fp: ConversationFingerprint,
-    opts: { startedAtMs?: number } = {}
+    opts: { startedAtMs?: number; diagnose?: (prevTurn: TurnRecord | null) => CacheDiagnosis } = {}
   ): TurnRecord | null {
-    const sel = this.selectBaseline(sessionId, provider, fp, opts);
-    return sel.compactionCandidate && sel.turn?.baselineRelation !== "ancestor" ? sel.compactionCandidate : sel.turn;
+    const sel = this.selectBaseline(sessionId, provider, fp, { startedAtMs: opts.startedAtMs });
+    return opts.diagnose ? resolveBaseline(sel, opts.diagnose) : sel.turn;
   }
 
   /**
@@ -1857,6 +1879,47 @@ const COST_STATUSES: ReadonlySet<string> = new Set(["priced", "local", "unpriced
 function wastedUsdKnown(d: CacheDiagnosis, status: CostStatus): boolean {
   if (d.wastedUsd === null || d.wastedUsd === undefined) return false;
   return isCostAvailable(status) || (d.wastedTokens === 0 && d.wastedUsd === 0);
+}
+
+/**
+ * A provisional compaction comparison is kept when its diagnosis shows the request continues that
+ * conversation: a confirmed compaction, or one whose only missing evidence is the prefix service
+ * (an agent's own continuation structure, tools and system unchanged, a proven chain). Such a
+ * request keeps the comparison even when the exemption is withheld, so the prefix loss stays a
+ * counted miss instead of becoming a zero-loss warm-up (F01). Anything else (no continuation
+ * marker, changed context) is not evidence of the same conversation (D01).
+ */
+export function keepsCompactionComparison(d: CacheDiagnosis): boolean {
+  if (d.kind === "COMPACTED") return true;
+  const c = d.compaction;
+  if (!c || c.confidence !== "possible") return false;
+  return (c.evidenceGaps ?? []).every((g) => g === "prefix_not_served");
+}
+
+/**
+ * The baseline a request is compared with, given a selection and a pure diagnosis of the request:
+ * the provisional compaction comparison when keepsCompactionComparison() accepts it, else the
+ * ordinary selection. Shared by recordTurnAtomic() and findBaselineTurn().
+ */
+export function resolveBaseline(
+  sel: { turn: TurnRecord | null; compactionCandidate: TurnRecord | null },
+  diagnose: (prevTurn: TurnRecord | null) => CacheDiagnosis
+): TurnRecord | null {
+  if (sel.compactionCandidate && keepsCompactionComparison(diagnose(sel.compactionCandidate))) return sel.compactionCandidate;
+  return sel.turn;
+}
+
+/** The built request diagnosed against another baseline, from the turn's own fields (no caller state). */
+function rediagnose(turn: NewTurn, prevTurn: TurnRecord | null): CacheDiagnosis {
+  return diagnoseCacheBreak({
+    provider: turn.provider,
+    prevTurn,
+    currBody: Buffer.from(turn.rawRequestBody, "utf8"),
+    currModel: turn.model,
+    currTimestampMs: turn.timestampMs,
+    currUsage: turn.usage,
+    currRequestStartMs: turn.requestStartedMs,
+  });
 }
 
 /** Null out a dollar loss the turn's cost status cannot back (unknown price, unmeasured, legacy). */

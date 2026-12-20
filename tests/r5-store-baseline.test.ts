@@ -1,0 +1,172 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { KvStore } from "../src/store.js";
+import { diagnoseCacheBreak } from "../src/diff/diagnose.js";
+import { extractConversationFingerprint } from "../src/diff/thread.js";
+import type { NewTurn } from "../src/store.js";
+import type { CacheDiagnosis, ProviderKind, TokenUsage, TurnRecord } from "../src/types.js";
+
+/**
+ * Fifth review, F01/F06/D01: the store keeps a compaction comparison whenever the request is an
+ * agent's continuation of that conversation (a loss it explains or not stays visible), builds the
+ * recorded turn exactly once, and the public baseline helper agrees with atomic recording.
+ */
+
+const cleanups: Array<() => void> = [];
+afterEach(() => {
+  while (cleanups.length > 0) cleanups.pop()!();
+});
+
+function newStore(): KvStore {
+  const store = new KvStore(":memory:");
+  cleanups.push(() => store.close());
+  store.createSession({ id: "s", label: "s", healed: false });
+  return store;
+}
+
+let clock = 1_766_000_000_000;
+interface Rec {
+  store: KvStore;
+  provider: ProviderKind;
+  model: string;
+  body: unknown;
+  usage: TokenUsage;
+  /** Pass a pure judge to recordTurnAtomic. */
+  judge?: boolean;
+  calls?: { build: number; diagnose: number };
+}
+function record(r: Rec): TurnRecord {
+  const raw = Buffer.from(JSON.stringify(r.body), "utf8");
+  const fp = extractConversationFingerprint(r.provider, raw);
+  clock += 15_000;
+  const at = clock;
+  const diagnose = (prev: TurnRecord | null): CacheDiagnosis =>
+    diagnoseCacheBreak({ provider: r.provider, prevTurn: prev, currBody: raw, currModel: r.model, currTimestampMs: at + 200, currRequestStartMs: at, currUsage: r.usage });
+  return r.store.recordTurnAtomic(
+    "s",
+    r.provider,
+    fp,
+    (prev, turnIndex): NewTurn => {
+      if (r.calls) r.calls.build++;
+      return {
+        sessionId: "s", turnIndex, timestampMs: at + 200, requestStartedMs: at, provider: r.provider, endpoint: "/v1/messages",
+        model: r.model, statusCode: 200, latencyMs: 200, healed: false, healChanges: [], usage: r.usage,
+        diagnosis: diagnose(prev), rawRequestBody: raw.toString("utf8"),
+      };
+    },
+    {
+      requestStartedMs: at,
+      ...(r.judge
+        ? {
+            diagnose: (prev: TurnRecord | null) => {
+              if (r.calls) r.calls.diagnose++;
+              return diagnose(prev);
+            },
+          }
+        : {}),
+    }
+  );
+}
+
+const claude = "claude-sonnet-4-5";
+const system = [{ type: "text", text: "You are Claude Code, an interactive CLI coding agent.", cache_control: { type: "ephemeral" } }];
+const bigTools = [{ name: "bash_exec", description: "Execute a shell command. " + "x".repeat(15_000), input_schema: { type: "object" } }];
+const history = (n: number) =>
+  Array.from({ length: n }, (_, i) => ({ role: i % 2 === 0 ? "user" : "assistant", content: i === 0 ? "Fix the duplicate charge race." : `Step ${i}: ran the tests again.` }));
+const CC_SUMMARY =
+  "This session is being continued from a previous conversation that ran out of context. The conversation is summarized below: " +
+  "a per-event lock now serializes the webhook deliveries. " + "y".repeat(600);
+const longUsage: TokenUsage = { inputTokens: 100, cacheReadTokens: 120_000, cacheWriteTokens: 1_900, outputTokens: 50, totalPromptTokens: 122_000 };
+const partialUsage: TokenUsage = { inputTokens: 800, cacheReadTokens: 45_000, cacheWriteTokens: 37_000, outputTokens: 50, totalPromptTokens: 82_800 };
+
+for (const judge of [false, true]) {
+  describe(`F01 (${judge ? "with" : "without"} a pure judge): a genuine continuation with a partial prefix loss keeps its loss`, () => {
+    it("recorded as an ordinary miss against the long predecessor, with the possible-compaction note", () => {
+      const store = newStore();
+      const t1 = record({ store, provider: "anthropic", model: claude, body: { model: claude, system, tools: bigTools, messages: history(20) }, usage: longUsage, judge });
+      const calls = { build: 0, diagnose: 0 };
+      const t2 = record({
+        store, provider: "anthropic", model: claude, judge, calls,
+        body: { model: claude, system, tools: bigTools, messages: [{ role: "user", content: CC_SUMMARY }] },
+        usage: partialUsage,
+      });
+      expect(calls.build).toBe(1);
+      expect(t2.diagnosis.kind).not.toBe("FIRST_TURN");
+      expect(t2.diagnosis.kind).not.toBe("COMPACTED");
+      expect(t2.diagnosis.prevTurnIndex).toBe(t1.turnIndex);
+      expect(t2.diagnosis.wastedTokens).toBe(82_800 - 45_000);
+      expect(t2.diagnosis.compaction?.confidence).toBe("possible");
+      expect(t2.diagnosis.compaction?.evidenceGaps).toEqual(["prefix_not_served"]);
+      expect(t2.diagnosis.summary).toMatch(/Possibly a context compaction/);
+      const s = store.getSessionSummary("s")!;
+      expect(s.totalWastedTokens).toBe(37_800);
+      expect(s.breakCount).toBe(1);
+      expect(s.compactionCount).toBe(0);
+      expect(store.getLiveSessionSummary("s")).toEqual(s);
+      const reopened = store.getSessionTurns("s")[1];
+      expect(reopened.diagnosis.wastedTokens).toBe(37_800);
+    });
+  });
+
+  describe(`F06 (${judge ? "with" : "without"} a pure judge): the turn builder runs exactly once`, () => {
+    it("when the provisional comparison is rejected (an unrelated single-message opener)", () => {
+      const store = newStore();
+      const ctools = [{ name: "Bash", description: "Run a shell command.", input_schema: { type: "object" } }];
+      record({ store, provider: "anthropic", model: claude, judge, body: { model: claude, system, tools: ctools, messages: history(19) }, usage: { inputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 59_900, outputTokens: 50, totalPromptTokens: 60_000 } });
+      record({ store, provider: "anthropic", model: claude, judge, body: { model: claude, system, tools: ctools, messages: history(21) }, usage: { inputTokens: 100, cacheReadTokens: 59_900, cacheWriteTokens: 6_000, outputTokens: 50, totalPromptTokens: 66_000 } });
+      const calls = { build: 0, diagnose: 0 };
+      const t3 = record({
+        store, provider: "anthropic", model: claude, judge, calls,
+        body: { model: claude, system, tools: ctools, messages: [{ role: "user", content: "Write a CSV parser in Rust." }] },
+        usage: { inputTokens: 10_000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 50, totalPromptTokens: 10_000 },
+      });
+      expect(calls.build).toBe(1);
+      if (judge) expect(calls.diagnose).toBe(1);
+      expect(t3.diagnosis.kind).toBe("FIRST_TURN");
+      expect(t3.diagnosis.wastedTokens).toBe(0);
+      expect(store.getSessionSummary("s")!.totalWastedTokens).toBe(0);
+    });
+  });
+}
+
+describe("D01: the public baseline helper agrees with atomic recording", () => {
+  const ctools = [{ name: "Bash", description: "Run a shell command.", input_schema: { type: "object" } }];
+  it("an unrelated single-message opener gets no comparison from findBaselineTurn either", () => {
+    const store = newStore();
+    record({ store, provider: "anthropic", model: claude, body: { model: claude, system, tools: ctools, messages: history(19) }, usage: { inputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 59_900, outputTokens: 50, totalPromptTokens: 60_000 } });
+    record({ store, provider: "anthropic", model: claude, body: { model: claude, system, tools: ctools, messages: history(21) }, usage: { inputTokens: 100, cacheReadTokens: 59_900, cacheWriteTokens: 6_000, outputTokens: 50, totalPromptTokens: 66_000 } });
+    const body = { model: claude, system, tools: ctools, messages: [{ role: "user", content: "Write a CSV parser in Rust." }] };
+    const raw = Buffer.from(JSON.stringify(body), "utf8");
+    const fp = extractConversationFingerprint("anthropic", raw);
+    const usage = { inputTokens: 10_000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 50, totalPromptTokens: 10_000 };
+    const diagnose = (prev: TurnRecord | null) =>
+      diagnoseCacheBreak({ provider: "anthropic", prevTurn: prev, currBody: raw, currModel: claude, currTimestampMs: clock + 1e6, currUsage: usage });
+    expect(store.findBaselineTurn("s", "anthropic", fp)).toBeNull();
+    expect(store.findBaselineTurn("s", "anthropic", fp, { diagnose })).toBeNull();
+    // The provisional candidate stays visible, explicitly.
+    expect(store.selectBaseline("s", "anthropic", fp).compactionCandidate).not.toBeNull();
+  });
+
+  it("a confirmed Codex compaction: the helper with a judge returns the predecessor atomic recording used", () => {
+    const store = newStore();
+    const model = "gpt-5.4";
+    const instructions = "You are Codex, a coding agent running in a terminal.";
+    const tools = [{ type: "function", name: "shell", parameters: { type: "object" } }];
+    const env = { type: "message", role: "user", content: [{ type: "input_text", text: "<environment_context>cwd=/repo</environment_context>" }] };
+    const task = { type: "message", role: "user", content: [{ type: "input_text", text: "Port the parser to streaming." }] };
+    const work: unknown[] = [];
+    for (let i = 0; i < 15; i++) {
+      work.push({ type: "function_call", name: "shell", call_id: `c${i}`, arguments: `{"cmd":"rg parse ${i}"}` });
+      work.push({ type: "function_call_output", call_id: `c${i}`, output: `src/parse.ts:${i}: fn parse()` });
+    }
+    const summary = { type: "message", role: "user", content: [{ type: "input_text", text: "Another language model started to solve this problem and produced a summary of its thinking process: tokenizer done." }] };
+    record({ store, provider: "openai", model, body: { model, instructions, tools, input: [env] }, usage: { inputTokens: 2_000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 100, totalPromptTokens: 2_000 } });
+    const t2 = record({ store, provider: "openai", model, body: { model, instructions, tools, input: [env, task, ...work] }, usage: { inputTokens: 1_000, cacheReadTokens: 60_000, cacheWriteTokens: 0, outputTokens: 300, totalPromptTokens: 61_000 } });
+    const body = { model, instructions, tools, input: [env, summary] };
+    const raw = Buffer.from(JSON.stringify(body), "utf8");
+    const fp = extractConversationFingerprint("openai", raw);
+    const usage = { inputTokens: 300, cacheReadTokens: 2_048, cacheWriteTokens: 0, outputTokens: 200, totalPromptTokens: 2_348 };
+    const diagnose = (prev: TurnRecord | null) =>
+      diagnoseCacheBreak({ provider: "openai", prevTurn: prev, currBody: raw, currModel: model, currTimestampMs: clock + 1e6, currUsage: usage });
+    expect(store.findBaselineTurn("s", "openai", fp, { diagnose })?.id).toBe(t2.id);
+  });
+});
