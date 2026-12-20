@@ -33,7 +33,7 @@ kvdiff sits between your agent and the provider as a local proxy, compares each 
 npx @drod915/kvdiff --demo
 ```
 
-Opens `http://127.0.0.1:4318` with two simulated sessions. The cache hit rates and dollar amounts are illustrative figures from the demo fixture. Actual cache reuse depends on the provider and whether the matching prefix is still warm.
+Prints a link such as `http://127.0.0.1:4318/?token=...` and serves two simulated sessions there. Open that exact link: the token signs this browser in to the local session API (see [Session API access](#session-api-access)). The cache hit rates and dollar amounts are illustrative figures from the demo fixture. Actual cache reuse depends on the provider and whether the matching prefix is still warm.
 
 1. **Claude Code + 15 MCP Tools (16 turns):** The first request starts at 0% in the simulation, followed by turns with a seeded 94% cache hit rate. On **Turn 14**, a simulated `mcp-github` reconnect changes the tool order. `kvdiff` highlights the differing byte and shows an estimated cost from the fixture. **Turn 15** illustrates `--heal` restoring tool order and displays a seeded 97% cache hit rate.
 2. **Antigravity / Gemini 2.5 Pro (5 turns):** Catches a volatile timestamp injected into `$.systemInstruction.parts[0].text` on Turn 4.
@@ -43,10 +43,11 @@ Opens `http://127.0.0.1:4318` with two simulated sessions. The cache hit rates a
 
 ### What the demo records (checked on the v0.1.0 line)
 
-With the demo running you can read the same data the UI shows from the local API:
+With the demo running you can read the same data the UI shows from the local API, using the token kvdiff wrote at startup:
 
 ```bash
-curl -s http://127.0.0.1:4318/__kvdiff/api/sessions/demo-claude-mcp/turns
+curl -s -H "Authorization: Bearer $(cat ~/.kvdiff/ui-token)" \
+  http://127.0.0.1:4318/__kvdiff/api/sessions/demo-claude-mcp/turns
 ```
 
 Trimmed real output for turn 14 (Windows 11, Node 24.19, built from `main`). The session itself is a seeded fixture, so the token counts and dollar figures are illustrative; the byte diff and classification are computed by kvdiff:
@@ -200,6 +201,15 @@ flowchart LR
     Engine --> DB[("~/.kvdiff/kvdiff.db\nNode 24 node:sqlite WAL")]
     DB --> UI["Localhost Waterfall UI\n127.0.0.1:4318"]
 ```
+
+### Session API access
+
+The UI and its data API (`/__kvdiff/api/sessions`, `/__kvdiff/api/sessions/<id>/turns`, `/__kvdiff/api/events`) are protected by an access token generated fresh on every launch (32 random bytes, base64url), in the same way Jupyter protects its notebook server.
+
+- **Browser:** `kvdiff serve`, `kvdiff ui` and `kvdiff --demo` print `http://127.0.0.1:<port>/?token=<token>`. Opening it sets an `HttpOnly; SameSite=Strict; Path=/` cookie (named `kvdiff_token_<port>`) and redirects to `/`, so the token leaves the address bar. Wrap mode prints the same kind of link for its run on stderr. A page opened without the link shows "This page needs the link kvdiff printed when it started."
+- **Scripts and agents:** while `serve`, `ui` or `--demo` runs, the token is in `~/.kvdiff/ui-token` (or `$KVDIFF_HOME/ui-token`), readable only by your user (mode 0600 on macOS and Linux; on Windows it sits in your user profile). Send it as `Authorization: Bearer <token>`. The file is removed on a clean shutdown (Ctrl+C); if several instances run, the most recently started one owns the file.
+- **Errors:** a missing or wrong token gets HTTP 401 with `{"error":{"code":"unauthorized","message":"..."}}`. A wrong `Host` or `Origin` (anything but the bound address and port, plus `localhost`, `127.0.0.1` and `[::1]` on loopback binds) gets HTTP 403 `{"error":"forbidden_host"}`, also on non-loopback binds. Recovery for both: open, or read the token from, the link and file of the instance you are talking to; restarting prints a new token and invalidates the old one.
+- **Not gated:** the static UI files (`/`, `/assets/*`) contain no session data and stay public. Proxy traffic from your agent to the providers is never asked for this token.
 
 ### Safety & Privacy Guarantees
 - **100% Local:** Binds to `127.0.0.1` by default. Stores traffic only in `~/.kvdiff/kvdiff.db`. Zero telemetry, zero cloud accounts.

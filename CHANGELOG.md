@@ -4,6 +4,11 @@ All notable changes to kvdiff are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Security
+
+- The session API (`/__kvdiff/api/sessions`, `.../turns`, `/__kvdiff/api/events`) now requires a per-launch access token. `serve`, `ui` and `--demo` print `http://127.0.0.1:<port>/?token=<t>`; opening it sets an `HttpOnly; SameSite=Strict` cookie and redirects to `/`. Scripts send `Authorization: Bearer <t>` using `~/.kvdiff/ui-token` (`$KVDIFF_HOME/ui-token`), which is user-only and removed on clean shutdown. Missing or wrong tokens get HTTP 401 `{"error":{"code":"unauthorized"}}`. Before, any local process could read session metadata and diagnostic excerpts.
+- The Host/Origin check now accepts only the bound address and port (plus `localhost`, `127.0.0.1`, `[::1]` on loopback binds) and also applies to non-loopback binds, which previously allowed every Host.
+
 ### Fixed
 
 - `--heal` is now lossless. It reorders tool definitions by moving their original bytes instead of parsing and re-serializing the whole request, so integers beyond 2^53 (for example `{"enum":[9007199254740993]}`), `1.0`, `1e2`, schema key order, string escapes and whitespace reach the provider unchanged. Recursive schema key sorting and JSON whitespace normalization were removed.

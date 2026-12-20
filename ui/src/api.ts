@@ -11,16 +11,27 @@ export interface TurnEventPayload {
   session?: SessionSummary | null;
 }
 
-export async function fetchSessions(): Promise<SessionSummary[]> {
-  const res = await fetch("/__kvdiff/api/sessions");
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return (await res.json()) as SessionSummary[];
+/** The session API answered 401: this browser has not opened the tokenized startup link. */
+export class UnauthorizedError extends Error {
+  constructor() {
+    super("HTTP 401");
+    this.name = "UnauthorizedError";
+  }
 }
 
-export async function fetchSessionTurns(sessionId: string): Promise<TurnSummary[]> {
-  const res = await fetch(`/__kvdiff/api/sessions/${encodeURIComponent(sessionId)}/turns`);
+async function getJson<T>(url: string): Promise<T> {
+  const res = await fetch(url, { credentials: "same-origin" });
+  if (res.status === 401) throw new UnauthorizedError();
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return (await res.json()) as TurnSummary[];
+  return (await res.json()) as T;
+}
+
+export function fetchSessions(): Promise<SessionSummary[]> {
+  return getJson<SessionSummary[]>("/__kvdiff/api/sessions");
+}
+
+export function fetchSessionTurns(sessionId: string): Promise<TurnSummary[]> {
+  return getJson<TurnSummary[]>(`/__kvdiff/api/sessions/${encodeURIComponent(sessionId)}/turns`);
 }
 
 export function subscribeEvents(

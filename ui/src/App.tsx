@@ -3,6 +3,7 @@ import {
   fetchSessions,
   fetchSessionTurns,
   subscribeEvents,
+  UnauthorizedError,
   type SessionSummary,
   type TurnEventPayload,
   type TurnSummary,
@@ -40,6 +41,7 @@ export function App() {
   const [breaksOnly, setBreaksOnly] = useState(false);
   const [modelFilter, setModelFilter] = useState<string>("all");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [authNeeded, setAuthNeeded] = useState(false);
   const [streamDisconnected, setStreamDisconnected] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -73,7 +75,12 @@ export function App() {
         });
       }
       setLastUpdate(Date.now());
+      setAuthNeeded(false);
     } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        setAuthNeeded(true);
+        return;
+      }
       // Keep the last good data on screen and say what failed.
       setErrorMsg(`Can't reach the kvdiff proxy (${(err as Error).message}). Showing the last data received.`);
     } finally {
@@ -146,6 +153,10 @@ export function App() {
       setTurns(tList);
       setSelectedTurnId(pickWorstBreak(tList)?.id ?? tList[tList.length - 1]?.id ?? null);
     } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        setAuthNeeded(true);
+        return;
+      }
       setErrorMsg(`Couldn't load that session (${(err as Error).message}).`);
     }
   };
@@ -173,7 +184,9 @@ export function App() {
   const stale = Boolean(errorMsg) || streamDisconnected;
   const liveText = !loaded
     ? "Connecting"
-    : stale
+    : authNeeded
+      ? "Needs startup link"
+      : stale
       ? "Reconnecting"
       : lastUpdate
         ? `Live · ${ago(lastUpdate)}`
@@ -263,7 +276,19 @@ export function App() {
         )}
       </header>
 
-      {stale && loaded && (
+      {authNeeded && loaded && (
+        <div class="notice" role="alert">
+          <span>
+            This page needs the link kvdiff printed when it started. Open the <code>?token=</code> link from the
+            terminal running kvdiff; a restart prints a new one.
+          </span>
+          <button type="button" class="text-btn" onClick={() => window.location.reload()}>
+            Reload
+          </button>
+        </div>
+      )}
+
+      {stale && loaded && !authNeeded && (
         <div class="notice" role="alert">
           <span>{errorMsg ?? "Live updates paused: the connection to the kvdiff proxy dropped. Retrying."}</span>
           <button type="button" class="text-btn" onClick={() => void loadAll(true)}>

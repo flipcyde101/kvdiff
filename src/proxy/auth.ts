@@ -1,0 +1,88 @@
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import type http from "node:http";
+
+/** Query parameter carrying the access token on the link kvdiff prints at startup. */
+export const TOKEN_QUERY_PARAM = "token";
+
+/** Message returned with every 401 from the session API. */
+export const UNAUTHORIZED_MESSAGE =
+  "kvdiff session API needs the access token. Open the link kvdiff printed when it started " +
+  "(http://<host>:<port>/?token=...), or send 'Authorization: Bearer <token>' using the token " +
+  "from the ui-token file kvdiff wrote at startup.";
+
+/** Per-launch random access token: 32 random bytes, base64url (43 characters). */
+export function generateAccessToken(): string {
+  return randomBytes(32).toString("base64url");
+}
+
+/** Constant-time token comparison; hashing first keeps the comparison length-independent. */
+export function tokensMatch(candidate: string | null | undefined, expected: string): boolean {
+  if (typeof candidate !== "string" || candidate.length === 0 || expected.length === 0) return false;
+  const a = createHash("sha256").update(candidate, "utf8").digest();
+  const b = createHash("sha256").update(expected, "utf8").digest();
+  return timingSafeEqual(a, b);
+}
+
+/**
+ * Cookie name scoped to the listener port. Browsers do not separate cookies by port, so two
+ * kvdiff instances on 127.0.0.1 would otherwise overwrite each other's session cookie.
+ */
+export function accessCookieName(port: number): string {
+  return `kvdiff_token_${port}`;
+}
+
+export function buildAccessCookie(port: number, token: string): string {
+  return `${accessCookieName(port)}=${token}; HttpOnly; SameSite=Strict; Path=/`;
+}
+
+function readCookie(header: string | string[] | undefined, name: string): string | null {
+  const raw = Array.isArray(header) ? header.join("; ") : header ?? "";
+  for (const part of raw.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq < 0) continue;
+    if (part.slice(0, eq).trim() === name) return part.slice(eq + 1).trim();
+  }
+  return null;
+}
+
+function readBearer(header: string | string[] | undefined): string | null {
+  const raw = (Array.isArray(header) ? header[0] : header ?? "").trim();
+  const m = /^Bearer\s+(\S+)$/i.exec(raw);
+  return m ? m[1] : null;
+}
+
+/** True when the request carries the access token as the port-scoped cookie or a Bearer header. */
+export function isAuthorizedRequest(req: http.IncomingMessage, token: string, port: number): boolean {
+  return (
+    tokensMatch(readBearer(req.headers.authorization), token) ||
+    tokensMatch(readCookie(req.headers.cookie, accessCookieName(port)), token)
+  );
+}
+
+/**
+ * Write the token to a file only the current user can read (0600 on POSIX; on Windows the file
+ * lives in the user profile, which is already private to the user).
+ */
+export function writeAccessTokenFile(path: string, token: string): void {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  writeFileSync(path, `${token}\n`, { encoding: "utf8", mode: 0o600 });
+  if (process.platform !== "win32") {
+    try {
+      chmodSync(path, 0o600);
+    } catch {
+      // best effort: the mode passed to writeFileSync already applies to new files
+    }
+  }
+}
+
+/** Remove the token file on shutdown, but only if it still holds this launch's token. */
+export function removeAccessTokenFile(path: string, token: string): void {
+  try {
+    if (readFileSync(path, "utf8").trim() !== token) return;
+    rmSync(path, { force: true });
+  } catch {
+    // already gone or unreadable: nothing to clean up
+  }
+}

@@ -1,0 +1,257 @@
+import { describe, it, expect, afterEach } from "vitest";
+import http from "node:http";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { KvStore } from "../src/store.js";
+import { createProxyServer } from "../src/proxy/server.js";
+import { main } from "../src/cli.js";
+import { removeAccessTokenFile, tokensMatch, writeAccessTokenFile } from "../src/proxy/auth.js";
+
+interface RawResponse {
+  status: number;
+  headers: http.IncomingHttpHeaders;
+  body: string;
+}
+
+/** Raw request with full control over Host/Origin/Cookie headers. Streams (SSE) are cut after the head. */
+function send(port: number, path: string, headers: Record<string, string> = {}, method = "GET"): Promise<RawResponse> {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: "127.0.0.1", port, method, path, headers }, (res) => {
+      const isStream = String(res.headers["content-type"] ?? "").includes("text/event-stream");
+      let body = "";
+      res.on("data", (c: Buffer) => {
+        body += c.toString("utf8");
+        if (isStream) {
+          req.destroy();
+          resolve({ status: res.statusCode ?? 0, headers: res.headers, body });
+        }
+      });
+      res.on("end", () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body }));
+    });
+    req.on("error", (err) => {
+      if ((err as NodeJS.ErrnoException).code === "ECONNRESET") return;
+      reject(err);
+    });
+    req.end();
+  });
+}
+
+const API_PATHS = ["/__kvdiff/api/sessions", "/__kvdiff/api/sessions/s-auth/turns", "/__kvdiff/api/events"];
+
+describe("H1: session API requires the per-launch access token", () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+  afterEach(async () => {
+    while (cleanups.length > 0) await cleanups.pop()!();
+  });
+
+  async function startProxy(host = "127.0.0.1") {
+    const store = new KvStore(":memory:");
+    cleanups.push(() => store.close());
+    store.createSession({ id: "s-auth", label: "claude", healed: false });
+    const proxy = await createProxyServer({ store, port: 0, host, heal: false, defaultSessionId: "s-auth" });
+    cleanups.push(() => proxy.close());
+    return proxy;
+  }
+
+  it("generates a 32-byte base64url token per launch and exposes the startup link", async () => {
+    const a = await startProxy();
+    const b = await startProxy();
+    expect(a.accessToken).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(b.accessToken).not.toBe(a.accessToken);
+    expect(a.uiUrl).toBe(`${a.url}/?token=${a.accessToken}`);
+  });
+
+  it.each(API_PATHS)("%s: missing or invalid credentials get a 401 JSON error that points at the startup link", async (path) => {
+    const proxy = await startProxy();
+    const host = { Host: `127.0.0.1:${proxy.port}` };
+    const wrong = "x".repeat(43);
+    const attempts: Array<Record<string, string>> = [
+      host,
+      { ...host, Authorization: `Bearer ${wrong}` },
+      { ...host, Authorization: "Bearer " },
+      { ...host, Authorization: `Basic ${proxy.accessToken}` },
+      { ...host, Cookie: `kvdiff_token_${proxy.port}=${wrong}` },
+      // the right token under another instance's cookie name does not count
+      { ...host, Cookie: `kvdiff_token_${proxy.port + 1}=${proxy.accessToken}` },
+    ];
+    for (const headers of attempts) {
+      const res = await send(proxy.port, path, headers);
+      expect(res.status, JSON.stringify(headers)).toBe(401);
+      expect(res.headers["content-type"]).toContain("application/json");
+      expect(res.headers["www-authenticate"]).toMatch(/^Bearer/);
+      const body = JSON.parse(res.body) as { error: { code: string; message: string } };
+      expect(body.error.code).toBe("unauthorized");
+      expect(body.error.message).toMatch(/printed when it started/);
+      expect(res.body).not.toContain(proxy.accessToken);
+      expect(res.body).not.toContain("s-auth");
+    }
+  });
+
+  it.each(API_PATHS)("%s: the valid token works as a Bearer header and as the port-scoped cookie", async (path) => {
+    const proxy = await startProxy();
+    const host = { Host: `127.0.0.1:${proxy.port}` };
+    const bearer = await send(proxy.port, path, { ...host, Authorization: `Bearer ${proxy.accessToken}` });
+    expect(bearer.status).toBe(200);
+    const cookie = await send(proxy.port, path, {
+      ...host,
+      Cookie: `other=1; kvdiff_token_${proxy.port}=${proxy.accessToken}`,
+    });
+    expect(cookie.status).toBe(200);
+    if (path.endsWith("/events")) {
+      expect(cookie.body).toContain('"type":"connected"');
+    } else {
+      expect(() => JSON.parse(cookie.body)).not.toThrow();
+    }
+  });
+
+  it("the printed link sets an HttpOnly SameSite=Strict cookie and 302-redirects to / without the token", async () => {
+    const proxy = await startProxy();
+    const host = { Host: `127.0.0.1:${proxy.port}` };
+    const res = await send(proxy.port, `/?token=${proxy.accessToken}`, host);
+    expect(res.status).toBe(302);
+    expect(res.headers.location).toBe("/");
+    expect(res.headers["cache-control"]).toContain("no-store");
+    expect(res.headers["referrer-policy"]).toBe("no-referrer");
+    const setCookie = (res.headers["set-cookie"] ?? []).join("\n");
+    expect(setCookie).toContain(`kvdiff_token_${proxy.port}=${proxy.accessToken}`);
+    expect(setCookie).toMatch(/HttpOnly/);
+    expect(setCookie).toMatch(/SameSite=Strict/);
+    expect(setCookie).toMatch(/Path=\//);
+
+    const cookie = setCookie.split(";")[0];
+    const sessions = await send(proxy.port, "/__kvdiff/api/sessions", { ...host, Cookie: cookie });
+    expect(sessions.status).toBe(200);
+    expect((JSON.parse(sessions.body) as Array<{ id: string }>)[0].id).toBe("s-auth");
+  });
+
+  it("a wrong token on the link redirects without setting a cookie", async () => {
+    const proxy = await startProxy();
+    const res = await send(proxy.port, "/?token=nope", { Host: `127.0.0.1:${proxy.port}` });
+    expect(res.status).toBe(302);
+    expect(res.headers.location).toBe("/");
+    expect(res.headers["set-cookie"]).toBeUndefined();
+  });
+
+  it("static UI assets stay public; proxy traffic to providers is not gated by the token", async () => {
+    const upstream = http.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end('{"ok":true}');
+    });
+    await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", r));
+    cleanups.push(() => new Promise<void>((r) => upstream.close(() => r())));
+    const upAddr = upstream.address();
+    if (!upAddr || typeof upAddr === "string") throw new Error("no addr");
+
+    const store = new KvStore(":memory:");
+    cleanups.push(() => store.close());
+    const proxy = await createProxyServer({
+      store,
+      port: 0,
+      heal: false,
+      defaultSessionId: "s-pass",
+      upstreamOpenAi: `http://127.0.0.1:${upAddr.port}`,
+    });
+    cleanups.push(() => proxy.close());
+
+    const index = await send(proxy.port, "/", { Host: `127.0.0.1:${proxy.port}` });
+    expect(index.status).toBe(200);
+    const asset = await send(proxy.port, "/assets/brand/mark.svg", { Host: `127.0.0.1:${proxy.port}` });
+    expect(asset.status).toBe(200);
+
+    const passthrough = await fetch(`${proxy.url}/v1/embeddings`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: '{"input":"x","model":"text-embedding-3-small"}',
+    });
+    expect(passthrough.status).toBe(200);
+    expect(await passthrough.text()).toBe('{"ok":true}');
+  });
+
+  it("Host and Origin must match the exact listener address, even with a valid token", async () => {
+    const proxy = await startProxy();
+    const auth = { Authorization: `Bearer ${proxy.accessToken}` };
+    const ok = (h: string) => send(proxy.port, "/__kvdiff/api/sessions", { ...auth, Host: h });
+    expect((await ok(`127.0.0.1:${proxy.port}`)).status).toBe(200);
+    expect((await ok(`localhost:${proxy.port}`)).status).toBe(200);
+    expect((await ok(`[::1]:${proxy.port}`)).status).toBe(200);
+    expect((await ok(`127.0.0.2:${proxy.port}`)).status).toBe(403);
+    expect((await ok(`127.0.0.1:${proxy.port + 1}`)).status).toBe(403);
+    expect((await ok(`127.0.0.1`)).status).toBe(403);
+    expect((await ok(`evil.example:${proxy.port}`)).status).toBe(403);
+    const badOrigin = await send(proxy.port, "/__kvdiff/api/sessions", {
+      ...auth,
+      Host: `127.0.0.1:${proxy.port}`,
+      Origin: `http://127.0.0.1:${proxy.port + 1}`,
+    });
+    expect(badOrigin.status).toBe(403);
+    const goodOrigin = await send(proxy.port, "/__kvdiff/api/sessions", {
+      ...auth,
+      Host: `127.0.0.1:${proxy.port}`,
+      Origin: `http://localhost:${proxy.port}`,
+    });
+    expect(goodOrigin.status).toBe(200);
+  });
+
+  it("non-loopback binds keep the Host check instead of allowing every Host", async () => {
+    const proxy = await startProxy("0.0.0.0");
+    const auth = { Authorization: `Bearer ${proxy.accessToken}` };
+    expect((await send(proxy.port, "/__kvdiff/api/sessions", { ...auth, Host: `evil.example:${proxy.port}` })).status).toBe(403);
+    expect((await send(proxy.port, "/__kvdiff/api/sessions", { ...auth, Host: `127.0.0.1:${proxy.port}` })).status).toBe(200);
+    expect((await send(proxy.port, "/__kvdiff/api/sessions", { Host: `127.0.0.1:${proxy.port}` })).status).toBe(401);
+  });
+
+  it("token file helpers write a user-only file and remove it only while it holds this launch's token", () => {
+    const dir = mkdtempSync(join(tmpdir(), "kvdiff-token-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const file = join(dir, "nested", "ui-token");
+    writeAccessTokenFile(file, "tok-a");
+    expect(readFileSync(file, "utf8").trim()).toBe("tok-a");
+    if (process.platform !== "win32") {
+      expect(statSync(file).mode & 0o777).toBe(0o600);
+    }
+    removeAccessTokenFile(file, "tok-b");
+    expect(existsSync(file)).toBe(true);
+    removeAccessTokenFile(file, "tok-a");
+    expect(existsSync(file)).toBe(false);
+    expect(tokensMatch("abc", "abc")).toBe(true);
+    expect(tokensMatch("abc", "abd")).toBe(false);
+    expect(tokensMatch("", "abc")).toBe(false);
+  });
+
+  it("--demo prints the tokenized UI link, writes the token file for scripts, and removes it on shutdown", async () => {
+    const home = mkdtempSync(join(tmpdir(), "kvdiff-home-"));
+    cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+    const lines: string[] = [];
+    let release!: () => void;
+    const shutdown = new Promise<void>((r) => (release = r));
+    let ready!: () => void;
+    const started = new Promise<void>((r) => (ready = r));
+    const log = (msg: string) => {
+      lines.push(msg);
+      if (msg.includes("?token=")) ready();
+    };
+    const run = main(["--demo", "--port", "0"], { ...process.env, KVDIFF_HOME: home }, {
+      log,
+      untilShutdown: () => shutdown,
+    });
+    await started;
+    const tokenFile = join(home, "ui-token");
+    const token = readFileSync(tokenFile, "utf8").trim();
+    const link = lines.find((l) => l.includes("?token="))!;
+    const m = /http:\/\/127\.0\.0\.1:(\d+)\/\?token=([A-Za-z0-9_-]+)/.exec(link);
+    expect(m).not.toBeNull();
+    expect(m![2]).toBe(token);
+    expect(lines.join("\n")).toContain(tokenFile);
+    const port = Number(m![1]);
+    const res = await send(port, "/__kvdiff/api/sessions", {
+      Host: `127.0.0.1:${port}`,
+      Authorization: `Bearer ${token}`,
+    });
+    expect(res.status).toBe(200);
+    expect(res.body).toContain("demo-claude-mcp");
+    release();
+    await run;
+    expect(existsSync(tokenFile)).toBe(false);
+  });
+});

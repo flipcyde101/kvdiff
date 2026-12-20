@@ -236,7 +236,9 @@ describe("Zero-Mutation Streaming SSE Proxy & API", () => {
     expect(receivedBodies).toHaveLength(2);
     expect(receivedBodies[0].equals(receivedBodies[1])).toBe(true);
 
-    const sessionsResp = await fetch(`${proxy.url}/__kvdiff/api/sessions`);
+    const sessionsResp = await fetch(`${proxy.url}/__kvdiff/api/sessions`, {
+      headers: { authorization: `Bearer ${proxy.accessToken}` },
+    });
     const sessions = (await sessionsResp.json()) as Array<{ id: string; turnCount: number }>;
     expect(sessions[0].id).toBe("s-heal");
     expect(sessions[0].turnCount).toBe(2);

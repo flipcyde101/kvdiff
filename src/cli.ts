@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { KvStore } from "./store.js";
 import { createProxyServer } from "./proxy/server.js";
+import { removeAccessTokenFile, writeAccessTokenFile } from "./proxy/auth.js";
 import { seedDemoSession } from "./demo/fixture.js";
 import { runWrappedCommand } from "./launcher/spawn.js";
 import { formatExitSummary, formatTurnLine } from "./launcher/hud.js";
@@ -47,6 +48,29 @@ export interface ParsedArgs {
 }
 
 const DEFAULT_DB = join(homedir(), ".kvdiff", "kvdiff.db");
+
+/** Directory for kvdiff's per-user files (`KVDIFF_HOME`, default `~/.kvdiff`). */
+export function kvdiffHome(env: NodeJS.ProcessEnv = process.env): string {
+  return env.KVDIFF_HOME && env.KVDIFF_HOME.trim() ? resolve(env.KVDIFF_HOME) : join(homedir(), ".kvdiff");
+}
+
+/** File holding the running UI's session API token, for scripts and agents. Removed on clean shutdown. */
+export function accessTokenFilePath(env: NodeJS.ProcessEnv = process.env): string {
+  return join(kvdiffHome(env), "ui-token");
+}
+
+/** Test seams for long-running modes. Defaults: console.log and waiting for SIGINT/SIGTERM. */
+export interface MainHooks {
+  log?: (line: string) => void;
+  untilShutdown?: () => Promise<void>;
+}
+
+function waitForSignal(): Promise<void> {
+  return new Promise<void>((resolve) => {
+    process.once("SIGINT", resolve);
+    process.once("SIGTERM", resolve);
+  });
+}
 
 export function parseDurationMs(raw: string): number {
   const m = /^(\d+(?:\.\d+)?)(ms|s|m|h|d)$/i.exec(raw.trim());
@@ -108,6 +132,12 @@ Options:
   --upstream-local <url>          Route OpenAI-compatible traffic to local llama.cpp/vLLM
   -v, --version                   Show version
   -h, --help                      Show this help
+
+Session API (UI data at /__kvdiff/api/*):
+  serve, ui and --demo print http://127.0.0.1:<port>/?token=<t>. Open that link in the browser.
+  Scripts: send "Authorization: Bearer <t>" with the token from ~/.kvdiff/ui-token
+  ($KVDIFF_HOME/ui-token when set; removed on clean shutdown). Missing/wrong token: HTTP 401
+  {"error":{"code":"unauthorized"}}. Proxy traffic to providers never needs the token.
 
 Prune rules:
   kvdiff prune [--older-than <dur>]
@@ -433,8 +463,11 @@ function runPrune(store: KvStore, args: ParsedArgs): void {
 
 export async function main(
   argv: string[] = process.argv.slice(2),
-  env: NodeJS.ProcessEnv = process.env
+  env: NodeJS.ProcessEnv = process.env,
+  hooks: MainHooks = {}
 ): Promise<void> {
+  const log = hooks.log ?? ((line: string) => console.log(line));
+  const untilShutdown = hooks.untilShutdown ?? waitForSignal;
   let args: ParsedArgs;
   try {
     args = parseArgs(argv, env);
@@ -498,15 +531,16 @@ export async function main(
         heal: args.heal,
         defaultSessionId: "demo-claude-mcp",
       });
+      const tokenFile = accessTokenFilePath(env);
       try {
-        console.log(`[kvdiff] Demo mode ready -> ${proxy.url}`);
-        console.log(`[kvdiff] Seeded 16-turn Claude Code + MCP session (Turn 14 cache bust + Turn 15 --heal) & Antigravity/Gemini session.`);
-        console.log(`[kvdiff] Press Ctrl+C to stop.`);
-        await new Promise<void>((resolve) => {
-          process.once("SIGINT", resolve);
-          process.once("SIGTERM", resolve);
-        });
+        writeAccessTokenFile(tokenFile, proxy.accessToken);
+        log(`[kvdiff] Demo mode ready -> ${proxy.uiUrl}`);
+        log(`[kvdiff] Open that link to view the UI. Session API token for scripts: ${tokenFile}`);
+        log(`[kvdiff] Seeded 16-turn Claude Code + MCP session (Turn 14 cache bust + Turn 15 --heal) & Antigravity/Gemini session.`);
+        log(`[kvdiff] Press Ctrl+C to stop.`);
+        await untilShutdown();
       } finally {
+        removeAccessTokenFile(tokenFile, proxy.accessToken);
         await proxy.close();
       }
     } finally {
@@ -585,17 +619,18 @@ export async function main(
           process.stderr.write(`${formatTurnLine(turn)}\n`);
         },
       });
+      const tokenFile = accessTokenFilePath(env);
       try {
-        console.log(`[kvdiff] Listening on ${proxy.url} (${describeRequestMutations(args)})`);
-        console.log(`[kvdiff] Waterfall UI: ${proxy.url}`);
+        writeAccessTokenFile(tokenFile, proxy.accessToken);
+        log(`[kvdiff] Listening on ${proxy.url} (${describeRequestMutations(args)})`);
+        log(`[kvdiff] Waterfall UI: ${proxy.uiUrl}`);
+        log(`[kvdiff] Session API token for scripts: ${tokenFile} (send as Authorization: Bearer <token>)`);
         if (args.mode === "serve") {
-          console.log(`[kvdiff] Point clients via ANTHROPIC_BASE_URL=${proxy.url} | OPENAI_BASE_URL=${proxy.url}/v1 | GOOGLE_GEMINI_BASE_URL=${proxy.url}`);
+          log(`[kvdiff] Point clients via ANTHROPIC_BASE_URL=${proxy.url} | OPENAI_BASE_URL=${proxy.url}/v1 | GOOGLE_GEMINI_BASE_URL=${proxy.url}`);
         }
-        await new Promise<void>((resolve) => {
-          process.once("SIGINT", resolve);
-          process.once("SIGTERM", resolve);
-        });
+        await untilShutdown();
       } finally {
+        removeAccessTokenFile(tokenFile, proxy.accessToken);
         await proxy.close();
       }
       return;
@@ -630,7 +665,8 @@ export async function main(
       });
 
       process.stderr.write(
-        `[kvdiff] Wrapping \`${cmdLabel}\` via ${proxy.url} (${describeRequestMutations(args)})\n`
+        `[kvdiff] Wrapping \`${cmdLabel}\` via ${proxy.url} (${describeRequestMutations(args)})\n` +
+          `[kvdiff] Live UI for this run: ${proxy.uiUrl}\n`
       );
 
       let exitCode = 0;

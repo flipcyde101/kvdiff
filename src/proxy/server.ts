@@ -12,6 +12,7 @@ import type { Transform } from "node:stream";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { hostname as osHostname, networkInterfaces } from "node:os";
 import type { KvStore } from "../store.js";
 import type { ProviderKind, TokenUsage, TurnRecord } from "../types.js";
 import { detectProvider } from "../providers/detect.js";
@@ -23,6 +24,14 @@ import { extractConversationFingerprint } from "../diff/thread.js";
 import { acceptsPromptCacheKey, healRequestPayload } from "../heal/canonicalize.js";
 import { estimateCost } from "../pricing.js";
 import { StreamingUsageSseParser } from "./sse.js";
+import {
+  buildAccessCookie,
+  generateAccessToken,
+  isAuthorizedRequest,
+  TOKEN_QUERY_PARAM,
+  tokensMatch,
+  UNAUTHORIZED_MESSAGE,
+} from "./auth.js";
 
 const DEFAULT_MAX_REQUEST_BYTES = 32 * 1024 * 1024;
 const MINUTE_MS = 60_000;
@@ -47,6 +56,11 @@ export interface ProxyServerOptions {
   upstreamGemini?: string;
   upstreamLocal?: string;
   uiDir?: string;
+  /**
+   * Access token for the session API (`/__kvdiff/api/*`). Defaults to a fresh random token per
+   * launch. Proxy traffic to providers never needs it.
+   */
+  accessToken?: string;
   onTurnRecorded?: (turn: TurnRecord) => void;
 }
 
@@ -253,33 +267,67 @@ function assertNoSelfTargetUpstream(
   }
 }
 
-function extractHostHeaderHostname(hostHeader: string | string[] | undefined): string | null {
-  const raw = (Array.isArray(hostHeader) ? hostHeader[0] : hostHeader ?? "").trim();
-  if (!raw) return null;
+function parseHostAndPort(raw: string, defaultPort: number): { hostname: string; port: number } | null {
   try {
-    return new URL(`http://${raw}`).hostname;
+    const parsed = new URL(`http://${raw}`);
+    const port = parsed.port ? Number(parsed.port) : defaultPort;
+    return { hostname: normalizeHostLiteral(parsed.hostname), port };
   } catch {
     return null;
   }
 }
 
-function isAllowedInternalRequest(req: http.IncomingMessage, listenerHost: string): boolean {
-  if (!isLoopbackHost(listenerHost)) {
-    return true;
+/**
+ * Exact hostnames the UI and session API answer to: the bound host, plus the loopback names when
+ * the listener is loopback or a wildcard, plus this machine's interface addresses and hostname for
+ * wildcard binds. The port must always equal the bound port. Anything else (DNS rebinding names,
+ * other loopback aliases, other ports) is refused.
+ */
+function buildAllowedHostnames(listenerHost: string): Set<string> {
+  const names = new Set<string>();
+  const add = (h: string) => {
+    const n = normalizeHostLiteral(h);
+    if (n) names.add(n);
+  };
+  const norm = normalizeHostLiteral(listenerHost);
+  const wildcard = norm === "0.0.0.0" || norm === "::";
+  if (!wildcard) add(listenerHost);
+  if (wildcard || isLoopbackHost(listenerHost)) {
+    add("localhost");
+    add("127.0.0.1");
+    add("::1");
   }
-  const hostname = extractHostHeaderHostname(req.headers.host);
-  if (!hostname || !isLoopbackHost(hostname)) {
+  if (wildcard) {
+    for (const list of Object.values(networkInterfaces())) {
+      for (const iface of list ?? []) add(iface.address);
+    }
+    add(osHostname());
+  }
+  return names;
+}
+
+function isAllowedInternalRequest(
+  req: http.IncomingMessage,
+  allowedHostnames: ReadonlySet<string>,
+  listenerPort: number
+): boolean {
+  const rawHost = (Array.isArray(req.headers.host) ? req.headers.host[0] : req.headers.host ?? "").trim();
+  const hostInfo = rawHost ? parseHostAndPort(rawHost, 80) : null;
+  if (!hostInfo || hostInfo.port !== listenerPort || !allowedHostnames.has(hostInfo.hostname)) {
     return false;
   }
   const originHeader = req.headers.origin;
-  const origin = Array.isArray(originHeader) ? originHeader[0] : originHeader;
-  if (origin && origin.trim().length > 0) {
+  const origin = (Array.isArray(originHeader) ? originHeader[0] : originHeader ?? "").trim();
+  if (origin.length > 0) {
+    let parsedOrigin: URL;
     try {
-      const parsedOrigin = new URL(origin);
-      if (!isLoopbackHost(parsedOrigin.hostname)) {
-        return false;
-      }
+      parsedOrigin = new URL(origin);
     } catch {
+      return false;
+    }
+    if (parsedOrigin.protocol !== "http:") return false;
+    const originPort = parsedOrigin.port ? Number(parsedOrigin.port) : 80;
+    if (originPort !== listenerPort || !allowedHostnames.has(normalizeHostLiteral(parsedOrigin.hostname))) {
       return false;
     }
   }
@@ -442,10 +490,18 @@ function resolveUpstreamBase(provider: ProviderKind, opts: ProxyServerOptions): 
 export async function createProxyServer(opts: ProxyServerOptions): Promise<{
   server: http.Server;
   url: string;
+  /** Link that opens the UI and signs the browser in: `<url>/?token=<accessToken>`. */
+  uiUrl: string;
+  /** Per-launch session API token (cookie or `Authorization: Bearer`). */
+  accessToken: string;
   port: number;
   close: () => Promise<void>;
 }> {
   const host = opts.host ?? "127.0.0.1";
+  const accessToken = opts.accessToken ?? generateAccessToken();
+  const allowedHostnames = buildAllowedHostnames(host);
+  // Set once the listener is bound; requests cannot arrive before that.
+  let listenerPort = 0;
   const maxRequestBytes = opts.maxRequestBytes ?? DEFAULT_MAX_REQUEST_BYTES;
   const resolvedUiDir = resolve(opts.uiDir ?? resolveDefaultUiDir());
   const uiDirPrefix = resolvedUiDir.endsWith(sep) ? resolvedUiDir : `${resolvedUiDir}${sep}`;
@@ -514,7 +570,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
         pathname.startsWith("/__kvdiff") ||
         (req.method === "GET" && (pathname === "/" || pathname.startsWith("/assets/")));
 
-      if (isInternalRoute && !isAllowedInternalRequest(req, host)) {
+      if (isInternalRoute && !isAllowedInternalRequest(req, allowedHostnames, listenerPort)) {
         res.writeHead(403, { "content-type": "application/json; charset=utf-8" });
         res.end(JSON.stringify({ error: "forbidden_host" }));
         return;
@@ -524,6 +580,36 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
         res.writeHead(405, { "content-type": "application/json; charset=utf-8" });
         res.end(JSON.stringify({ error: "method_not_allowed" }));
         return;
+      }
+
+      const isApiRoute = pathname === "/__kvdiff/api" || pathname.startsWith("/__kvdiff/api/");
+      if (isApiRoute && !isAuthorizedRequest(req, accessToken, listenerPort)) {
+        res.writeHead(401, {
+          "content-type": "application/json; charset=utf-8",
+          "www-authenticate": 'Bearer realm="kvdiff"',
+          "cache-control": "no-store",
+        });
+        res.end(JSON.stringify({ error: { code: "unauthorized", message: UNAUTHORIZED_MESSAGE } }));
+        return;
+      }
+
+      // The startup link carries the token once: trade it for an HttpOnly cookie and drop it from
+      // the address bar (and from history and Referer headers) with a redirect.
+      if (isInternalRoute && !isApiRoute && req.method === "GET" && search) {
+        const offered = new URLSearchParams(search).get(TOKEN_QUERY_PARAM);
+        if (offered !== null) {
+          const headers: Record<string, string> = {
+            location: pathname,
+            "cache-control": "no-store",
+            "referrer-policy": "no-referrer",
+          };
+          if (tokensMatch(offered, accessToken)) {
+            headers["set-cookie"] = buildAccessCookie(listenerPort, accessToken);
+          }
+          res.writeHead(302, headers);
+          res.end();
+          return;
+        }
       }
 
       // Internal kvdiff API & UI routes
@@ -878,12 +964,18 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
     { label: "local", url: opts.upstreamLocal },
   ];
   const boundPort = await listenAndVerifyProxyServer(server, host, opts.port, upstreams);
+  listenerPort = boundPort;
   const formattedHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+  const normHost = normalizeHostLiteral(host);
+  // A browser cannot open a wildcard address; the loopback name reaches the same listener.
+  const uiHost = normHost === "0.0.0.0" || normHost === "::" ? "127.0.0.1" : formattedHost;
 
   return {
     server,
     port: boundPort,
     url: `http://${formattedHost}:${boundPort}`,
+    uiUrl: `http://${uiHost}:${boundPort}/?${TOKEN_QUERY_PARAM}=${accessToken}`,
+    accessToken,
     close: async () => {
       for (const client of sseClients) {
         client.end();

@@ -59,7 +59,9 @@ describe("Phase 1: Correctness, Privacy, Routing, and --heal", () => {
 
     // Subscribe to SSE before sending a turn
     const sseEvents: string[] = [];
-    const sseReq = http.get(`${proxy.url}/__kvdiff/api/events`);
+    const sseReq = http.get(`${proxy.url}/__kvdiff/api/events`, {
+      headers: { authorization: `Bearer ${proxy.accessToken}` },
+    });
     cleanups.push(async () => {
       sseReq.destroy();
     });
@@ -88,7 +90,9 @@ describe("Phase 1: Correctness, Privacy, Routing, and --heal", () => {
     await new Promise((r) => setTimeout(r, 40));
 
     // HTTP turns endpoint must NOT expose rawRequestBody
-    const apiResp = await fetch(`${proxy.url}/__kvdiff/api/sessions/s-privacy/turns`);
+    const apiResp = await fetch(`${proxy.url}/__kvdiff/api/sessions/s-privacy/turns`, {
+      headers: { authorization: `Bearer ${proxy.accessToken}` },
+    });
     expect(apiResp.status).toBe(200);
     const apiBody = await apiResp.text();
     expect(apiBody).not.toContain("rawRequestBody");
@@ -138,8 +142,11 @@ describe("Phase 1: Correctness, Privacy, Routing, and --heal", () => {
       })
     ).toBe(403);
     expect(await sendRaw("POST", "/__kvdiff/api/sessions", { Host: `127.0.0.1:${proxy.port}` })).toBe(405);
-    expect(await sendRaw("GET", "/__kvdiff/api/sessions", { Host: `127.0.0.1:${proxy.port}` })).toBe(200);
-    expect(await sendRaw("GET", "/__kvdiff/api/sessions", { Host: `localhost:${proxy.port}` })).toBe(200);
+    // Loopback alone is not enough: the session API also needs the access token (see api-auth.test.ts).
+    expect(await sendRaw("GET", "/__kvdiff/api/sessions", { Host: `127.0.0.1:${proxy.port}` })).toBe(401);
+    const auth = { Authorization: `Bearer ${proxy.accessToken}` };
+    expect(await sendRaw("GET", "/__kvdiff/api/sessions", { ...auth, Host: `127.0.0.1:${proxy.port}` })).toBe(200);
+    expect(await sendRaw("GET", "/__kvdiff/api/sessions", { ...auth, Host: `localhost:${proxy.port}` })).toBe(200);
   });
 
   it("only records explicit generation endpoints and proxies /v1/files, /v1/batches, /v1/embeddings untouched", async () => {
