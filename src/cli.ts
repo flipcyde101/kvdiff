@@ -801,7 +801,8 @@ export async function main(
         commandErr = err;
       } finally {
         try {
-          const turns = store.getSessionTurns(sessionId);
+          // Summaries only: the exit summary never needs (or decompresses) request bodies.
+          const turns = store.getSessionTurnSummaries(sessionId);
           process.stderr.write(`${formatExitSummary(turns, `kvdiff ui --db "${args.dbPath}"`)}\n`);
         } catch (summaryErr) {
           if (!hasCommandErr) {

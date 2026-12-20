@@ -1,4 +1,4 @@
-import type { CacheDiagnosis, TurnRecord } from "../types.js";
+import type { CacheDiagnosis, TurnSummary } from "../types.js";
 
 function fmtInt(n: number): string {
   return Math.round(n).toLocaleString("en-US");
@@ -27,7 +27,7 @@ function formatLocation(d: CacheDiagnosis): string {
 }
 
 /** One stderr line per recorded turn in serve mode. */
-export function formatTurnLine(turn: TurnRecord): string {
+export function formatTurnLine(turn: TurnSummary): string {
   const d = turn.diagnosis;
   const parts = [
     `[kvdiff] Turn #${turn.turnIndex} (${turn.provider}/${turn.model})`,
@@ -43,7 +43,7 @@ export function formatTurnLine(turn: TurnRecord): string {
   return line;
 }
 
-export function formatExitSummary(turns: TurnRecord[], uiUrl: string): string {
+export function formatExitSummary(turns: TurnSummary[], uiUrl: string): string {
   const count = turns.length;
   if (count === 0) {
     return [

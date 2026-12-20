@@ -925,16 +925,19 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
               }
 
               opts.onTurnRecorded?.(turn);
-              const { rawRequestBody: _raw, ...turnSummary } = turn;
-              const sessionSummary = opts.store.getSessionSummary(sessionId);
-              broadcastEvent({
-                type: "turn",
-                sessionId,
-                turnId: turn.id,
-                turnIndex: turn.turnIndex,
-                turn: turnSummary,
-                session: sessionSummary,
-              });
+              // Session summaries are only for live UI clients; without one, recording does no aggregation.
+              if (sseClients.size > 0) {
+                const { rawRequestBody: _raw, ...turnSummary } = turn;
+                const sessionSummary = opts.store.getLiveSessionSummary(sessionId);
+                broadcastEvent({
+                  type: "turn",
+                  sessionId,
+                  turnId: turn.id,
+                  turnIndex: turn.turnIndex,
+                  turn: turnSummary,
+                  session: sessionSummary,
+                });
+              }
             } catch (persistErr) {
               process.stderr.write(`[kvdiff] warning: failed to record turn: ${(persistErr as Error).message}\n`);
             }

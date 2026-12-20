@@ -135,8 +135,72 @@ export interface PruneBodiesResult {
   sessions: Array<{ sessionId: string; turnIndexes: number[] }>;
 }
 
+/** A session's aggregate row plus what is needed to extend it one turn at a time. */
+interface LiveAggregate {
+  row: RawSessionAggRow;
+  /** SUM of cache_hit_rate over hit-rate turns (avg_cache_hit_rate = hitRateSum / hit_rate_turn_count). */
+  hitRateSum: number;
+  /** Highest turn id folded in. */
+  lastId: number;
+}
+
+/** The stored values of one turn that the session aggregate reads. */
+interface FoldedTurn {
+  kind: string;
+  cacheHitRate: number;
+  cacheReadTokens: number;
+  totalPromptTokens: number;
+  costStatus: CostStatus;
+  costUsd: number;
+  cacheReadCostUsd: number;
+  cacheWriteCostUsd: number;
+  uncachedInputCostUsd: number;
+  wastedUsd: number | null;
+  wastedTokens: number;
+  wastedMs: number;
+}
+
+const addNullable = (a: number | null, b: number): number => (a ?? 0) + b;
+
+/** Apply one turn to an aggregate; each line matches a column of TURN_AGGREGATE_COLUMNS or getSessionSummary. */
+function foldTurn(agg: LiveAggregate, t: FoldedTurn): void {
+  const r = agg.row;
+  const hitRate = t.kind !== "FIRST_TURN" && t.kind !== "USAGE_UNAVAILABLE";
+  const costKnown = t.costStatus === "priced" || t.costStatus === "local";
+  const wasteKnown = t.wastedUsd !== null && (costKnown || t.wastedTokens === 0);
+  r.turn_count = Number(r.turn_count ?? 0) + 1;
+  if (hitRate) {
+    r.hit_rate_turn_count = Number(r.hit_rate_turn_count ?? 0) + 1;
+    agg.hitRateSum += t.cacheHitRate;
+    r.avg_cache_hit_rate = agg.hitRateSum / r.hit_rate_turn_count;
+    r.weighted_cache_read_tokens = Number(r.weighted_cache_read_tokens ?? 0) + t.cacheReadTokens;
+    r.weighted_total_prompt_tokens = Number(r.weighted_total_prompt_tokens ?? 0) + t.totalPromptTokens;
+  }
+  if (costKnown) {
+    r.priced_turn_count = Number(r.priced_turn_count ?? 0) + 1;
+    r.known_cost_usd = addNullable(r.known_cost_usd, t.costUsd);
+    r.cache_read_cost_usd = addNullable(r.cache_read_cost_usd, t.cacheReadCostUsd);
+    r.cache_write_cost_usd = addNullable(r.cache_write_cost_usd, t.cacheWriteCostUsd);
+    r.uncached_input_cost_usd = addNullable(r.uncached_input_cost_usd, t.uncachedInputCostUsd);
+  }
+  if (t.costStatus === "local") r.local_turn_count = Number(r.local_turn_count ?? 0) + 1;
+  if (t.costStatus === "unpriced") r.unpriced_rate_turn_count = Number(r.unpriced_rate_turn_count ?? 0) + 1;
+  if (t.costStatus === "unmeasured") r.unmeasured_turn_count = Number(r.unmeasured_turn_count ?? 0) + 1;
+  if (t.costStatus === "legacy") r.legacy_turn_count = Number(r.legacy_turn_count ?? 0) + 1;
+  if (wasteKnown) {
+    r.known_wasted_usd = addNullable(r.known_wasted_usd, t.wastedUsd ?? 0);
+  } else {
+    r.waste_unknown_turn_count = Number(r.waste_unknown_turn_count ?? 0) + 1;
+    if (t.wastedTokens > 0) r.unpriced_waste_turn_count = Number(r.unpriced_waste_turn_count ?? 0) + 1;
+  }
+  r.total_wasted_tokens = Number(r.total_wasted_tokens ?? 0) + t.wastedTokens;
+  r.total_wasted_ms = Number(r.total_wasted_ms ?? 0) + t.wastedMs;
+  if (t.kind !== "NONE" && hitRate) r.break_count = Number(r.break_count ?? 0) + 1;
+}
+
 export class KvStore {
   private readonly db: DatabaseSync;
+  private readonly liveAggregates = new Map<string, LiveAggregate>();
 
   constructor(dbPath: string) {
     if (dbPath !== ":memory:") {
@@ -438,8 +502,24 @@ export class KvStore {
       cacheTtl?.maxMs ?? null
     );
 
+    const id = Number(res.lastInsertRowid);
+    this.foldIntoLiveAggregate(id, turn.sessionId, {
+      kind: diagnosis.kind,
+      cacheHitRate: diagnosis.cacheHitRate ?? 0,
+      cacheReadTokens: turn.usage.cacheReadTokens ?? 0,
+      totalPromptTokens: turn.usage.totalPromptTokens ?? 0,
+      costStatus,
+      costUsd: costUsd ?? 0,
+      cacheReadCostUsd: costKnown ? costBreakdown.cacheReadCostUsd : 0,
+      cacheWriteCostUsd: costKnown ? costBreakdown.cacheWriteCostUsd : 0,
+      uncachedInputCostUsd: costKnown ? costBreakdown.inputCostUsd : 0,
+      wastedUsd: diagnosis.wastedUsd ?? null,
+      wastedTokens: diagnosis.wastedTokens ?? 0,
+      wastedMs: diagnosis.wastedMs ?? 0,
+    });
+
     return {
-      id: Number(res.lastInsertRowid),
+      id,
       ...turn,
       costUsd,
       costStatus,
@@ -476,6 +556,8 @@ export class KvStore {
       } catch {
         // ignore rollback error if transaction already closed
       }
+      // A turn folded into the live aggregate before the rollback never landed.
+      this.liveAggregates.delete(sessionId);
       throw err;
     }
   }
@@ -548,7 +630,34 @@ export class KvStore {
     return null;
   }
 
+  /** Session summary from a full aggregation over the session's turns. */
   getSessionSummary(sessionId: string): SessionSummary | null {
+    const agg = this.loadAggregate(sessionId);
+    return agg ? hydrateSessionSummary(agg.row) : null;
+  }
+
+  /**
+   * The same summary as getSessionSummary, kept incrementally for live views: the first call
+   * aggregates once, then every turn this store records is folded in. Turns another connection
+   * wrote (detected by row id) trigger one fresh aggregation.
+   */
+  getLiveSessionSummary(sessionId: string): SessionSummary | null {
+    let agg = this.liveAggregates.get(sessionId);
+    if (agg) {
+      // `+session_id` keeps SQLite on the rowid range (new rows only) instead of the session index.
+      const newer = this.db.prepare("SELECT 1 AS x FROM turns WHERE id > ? AND +session_id = ? LIMIT 1").get(agg.lastId, sessionId);
+      if (newer) agg = undefined;
+    }
+    if (!agg) {
+      const loaded = this.loadAggregate(sessionId);
+      if (!loaded) return null;
+      this.liveAggregates.set(sessionId, loaded);
+      agg = loaded;
+    }
+    return hydrateSessionSummary(agg.row);
+  }
+
+  private loadAggregate(sessionId: string): LiveAggregate | null {
     const row = this.db
       .prepare(`
         SELECT
@@ -560,16 +669,34 @@ export class KvStore {
           ${TURN_AGGREGATE_COLUMNS},
           SUM(COALESCE(json_extract(t.diagnosis_json, '$.wastedTokens'), 0)) AS total_wasted_tokens,
           SUM(COALESCE(json_extract(t.diagnosis_json, '$.wastedMs'), 0)) AS total_wasted_ms,
-          SUM(CASE WHEN t.break_kind NOT IN ('NONE', 'FIRST_TURN', 'USAGE_UNAVAILABLE') THEN 1 ELSE 0 END) AS break_count
+          SUM(CASE WHEN t.break_kind NOT IN ('NONE', 'FIRST_TURN', 'USAGE_UNAVAILABLE') THEN 1 ELSE 0 END) AS break_count,
+          SUM(CASE WHEN ${HIT_RATE_TURN} THEN t.cache_hit_rate ELSE 0 END) AS hit_rate_sum,
+          COALESCE(MAX(t.id), 0) AS last_id
         FROM sessions s
         LEFT JOIN turns t ON t.session_id = s.id
         WHERE s.id = ?
         GROUP BY s.id
       `)
-      .get(sessionId) as unknown as RawSessionAggRow | undefined;
-
+      .get(sessionId) as unknown as (RawSessionAggRow & { hit_rate_sum: number | null; last_id: number }) | undefined;
     if (!row) return null;
-    return hydrateSessionSummary(row);
+    const { hit_rate_sum, last_id, ...agg } = row;
+    return { row: agg, hitRateSum: Number(hit_rate_sum ?? 0), lastId: Number(last_id) };
+  }
+
+  /** Fold a just-inserted turn into its session's live aggregate, mirroring TURN_AGGREGATE_COLUMNS. */
+  private foldIntoLiveAggregate(id: number, sessionId: string, t: FoldedTurn): void {
+    const agg = this.liveAggregates.get(sessionId);
+    if (!agg) return;
+    const gap = this.db
+      .prepare("SELECT 1 AS x FROM turns WHERE id > ? AND id < ? AND +session_id = ? LIMIT 1")
+      .get(agg.lastId, id, sessionId);
+    if (gap) {
+      // Another connection wrote turns in between: aggregate afresh on the next read.
+      this.liveAggregates.delete(sessionId);
+      return;
+    }
+    foldTurn(agg, t);
+    agg.lastId = id;
   }
 
   listSessions(): SessionSummary[] {
@@ -657,6 +784,7 @@ export class KvStore {
    */
   pruneSessionsOlderThan(cutoffMs: number, opts: { dryRun?: boolean } = {}): PruneSessionsResult {
     const dryRun = opts.dryRun === true;
+    this.liveAggregates.clear();
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const rows = this.db
