@@ -340,13 +340,15 @@ function mergeModel(
 
 /**
  * Two measured copies of one request, reconciled counter by counter (F03): the prompt counters must
- * agree (null when they contradict each other), an explicit write count beats a missing one, each
+ * agree (null when they contradict each other; a copy without a write count holds its writes in the
+ * input, so the uncached remainder is what is compared, N10), an explicit write count beats a missing one, each
  * TTL bucket is taken from whichever copy reported it, and output is the larger (final) count.
  * Buckets merged from different copies may not account for more writes than either copy did on its
  * own when that exceeds the write count: that split was measured by no copy (S01).
  */
 function reconcileCopies(a: NormalizedLogRow, b: Omit<NormalizedLogRow, "ordinal">): Omit<NormalizedLogRow, "ordinal"> | null {
-  if (a.inputTokens !== b.inputTokens || a.cacheReadTokens !== b.cacheReadTokens) return null;
+  const uncached = (x: { inputTokens: number; cacheWriteTokens: number }) => x.inputTokens + x.cacheWriteTokens;
+  if (uncached(a) !== uncached(b) || a.cacheReadTokens !== b.cacheReadTokens) return null;
   if (!a.cacheWriteImplied && !b.cacheWriteImplied && a.cacheWriteTokens !== b.cacheWriteTokens) return null;
   const bucket = (x: number | undefined, y: number | undefined): number | undefined | null =>
     x !== undefined && y !== undefined && x !== y ? null : (x ?? y);
@@ -361,11 +363,12 @@ function reconcileCopies(a: NormalizedLogRow, b: Omit<NormalizedLogRow, "ordinal
   const { cacheWriteImplied: _a, ordinal: _o, ...rest } = a;
   return {
     ...rest,
+    inputTokens: explicit.inputTokens,
     cacheWriteTokens: write,
     cacheWrite5mTokens: w5,
     cacheWrite1hTokens: w1,
     outputTokens: Math.max(a.outputTokens, b.outputTokens),
-    totalPromptTokens: Math.max(a.totalPromptTokens, b.totalPromptTokens, split > write ? a.inputTokens + a.cacheReadTokens + split : 0),
+    totalPromptTokens: Math.max(a.totalPromptTokens, b.totalPromptTokens, split > write ? explicit.inputTokens + a.cacheReadTokens + split : 0),
     ...(a.cacheWriteImplied && b.cacheWriteImplied ? { cacheWriteImplied: true } : {}),
   };
 }
@@ -404,7 +407,9 @@ function putMeasured(out: SourceRows, key: string, row: Omit<NormalizedLogRow, "
 
 /**
  * Record an unmeasured copy of a request, unless some copy of it is already known. Its output count
- * still reaches the known copy: the final output of a measured request (F03).
+ * still reaches the known copy: the final output of a measured request (F03). A copy whose own
+ * counters contradict each other (marker.contradictory) leaves the request unmeasured whatever
+ * its other copies say, in either order (N10).
  */
 function putUnmeasured(out: SourceRows, key: string, marker: Omit<UnmeasuredMarker, "ordinal">, modelFromContext: boolean): void {
   const known = out.rows.get(key) ?? out.unmeasured.get(key);
@@ -415,6 +420,23 @@ function putUnmeasured(out: SourceRows, key: string, marker: Omit<UnmeasuredMark
       const m = mergeModel(known, marker.model, false);
       known.model = m.model;
       if (m.conflict) known.modelConflict = true;
+    }
+    if (marker.contradictory) {
+      const row = out.rows.get(key);
+      if (!row) {
+        (known as UnmeasuredMarker).contradictory = true;
+        return;
+      }
+      out.rows.delete(key);
+      out.unmeasured.set(key, {
+        timestampMs: row.timestampMs,
+        streamKey: row.streamKey,
+        model: row.model,
+        ordinal: row.ordinal,
+        contradictory: true,
+        outputTokens: row.outputTokens,
+        ...(row.modelConflict ? { modelConflict: true } : {}),
+      });
     }
     return;
   }
@@ -555,11 +577,18 @@ function parseCodexFile(out: SourceRows, scan: ScanState, logFile: LogFile): voi
       const cw = num(last.cache_write_input_tokens);
       // No write count is not an exact zero write (N06): a model with a write premium is then an estimate.
       const writeImplied = optNum(last.cache_write_input_tokens) === undefined;
+      // input_tokens holds reads and writes alike (as in the live parser, src/providers/openai.ts):
+      // what is left after both is the ordinary input (N10). A write count above the prompt left
+      // after reads cannot all be writes, and which counter is wrong is unknown: unmeasured.
+      if (cw > prompt - cr) {
+        putUnmeasured(out, dedupeKey, { timestampMs: ts, streamKey: file, model: currentModel, outputTokens: num(last.output_tokens), contradictory: true }, true);
+        continue;
+      }
       putMeasured(out, dedupeKey, {
         timestampMs: ts,
         model: currentModel,
         streamKey: file,
-        inputTokens: Math.max(0, prompt - cr),
+        inputTokens: prompt - cr - cw,
         cacheReadTokens: cr,
         cacheWriteTokens: cw,
         outputTokens: num(last.output_tokens),
