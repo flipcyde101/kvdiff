@@ -31,6 +31,7 @@ import {
   formatUsd,
   hitLabel,
   isBreakTurn,
+  sessionRepaidText,
   sessionSpendLabel,
   sessionWastedLabel,
   turnTags,
@@ -265,6 +266,7 @@ export function App() {
         : "Live";
 
   const wasted = activeSession ? sessionWastedLabel(activeSession) : null;
+  const repaid = activeSession ? sessionRepaidText(activeSession) : null;
   const spend = activeSession ? sessionSpendLabel(activeSession) : null;
   const breakdown = activeSession ? costBreakdownLabel(activeSession) : null;
   const compactions = activeSession ? compactionCountLabel(activeSession.compactionCount ?? 0) : null;
@@ -314,13 +316,7 @@ export function App() {
                 "no cache breaks"
               )}
               {compactions && <> · {compactions}</>}
-              {(activeSession.knownWastedUsd ?? 0) > 0 && (
-                <>
-                  {" "}
-                  · {formatUsd(activeSession.knownWastedUsd ?? 0)}
-                  {activeSession.unpricedWasteTurnCount > 0 ? " known" : ""} re-paid on misses
-                </>
-              )}
+              {repaid && <> · {repaid}</>}
             </>
           ) : authNeeded ? (
             "This browser has not been signed in to this kvdiff run."

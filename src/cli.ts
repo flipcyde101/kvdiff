@@ -10,6 +10,7 @@ import { removeAccessTokenFile, writeAccessTokenFile } from "./proxy/auth.js";
 import { seedDemoSession } from "./demo/fixture.js";
 import { runWrappedCommand } from "./launcher/spawn.js";
 import { formatExitSummary, formatTurnLine } from "./launcher/hud.js";
+import { PARTIAL_LOSS_NOTE } from "./report/measure-labels.js";
 import { auditLocalLogs, formatLogAuditReport, LOG_AUDIT_SCHEMA_VERSION, LogAuditError } from "./audit/logs.js";
 import type { SessionSummary, TurnSummary } from "./types.js";
 import { exportShareReport } from "./report/export.js";
@@ -746,14 +747,20 @@ export function formatSessionSpend(
   return s.localTurnCount === s.turnCount ? `${known} (local)` : known;
 }
 
-/** Dollars re-paid on misses: "-$0.4100", "-$0.4100 known + 1 unpriced miss", "price unknown (1 miss)". */
-export function formatSessionWasted(s: Pick<SessionSummary, "knownWastedUsd" | "unpricedWasteTurnCount">): string {
+/**
+ * Dollars re-paid on misses: "-$0.4100", "-$0.4100 known + 1 unpriced miss", "price unknown (1 miss)".
+ * N17: the known sum is the total only when `totalWastedUsd` is not null. With no unpriced miss
+ * counted but a turn whose loss is unknown (a failed or unmeasured generation) it reads
+ * "-$0.4100 known + turns unmeasured or unpriced (partial)", as the exit summary does.
+ */
+export function formatSessionWasted(s: Pick<SessionSummary, "knownWastedUsd" | "totalWastedUsd" | "unpricedWasteTurnCount">): string {
   const unknown = s.unpricedWasteTurnCount;
   if (s.knownWastedUsd === null) return unknown > 0 ? `price unknown (${plural(unknown, "miss", "misses")})` : "n/a";
   // A loss is shown as negative; nothing lost (or less than four places show) has no sign.
   const shown = s.knownWastedUsd.toFixed(4);
   const known = Number(shown) === 0 ? `$${shown.replace(/^-/, "")}` : `-$${shown}`;
-  return unknown > 0 ? `${known} known + ${plural(unknown, "unpriced miss", "unpriced misses")}` : known;
+  if (unknown > 0) return `${known} known + ${plural(unknown, "unpriced miss", "unpriced misses")}`;
+  return s.totalWastedUsd === null ? `${known} known ${PARTIAL_LOSS_NOTE} (partial)` : known;
 }
 
 function plural(n: number, one: string, many = `${one}s`): string {

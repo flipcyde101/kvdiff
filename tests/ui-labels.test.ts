@@ -177,7 +177,9 @@ describe("H3/M4: unavailable measurements never read as zero", () => {
       unpricedNote: "No turn has a known loss figure",
       tone: "muted",
     });
-    expect(sessionWastedLabel(session({ knownWastedUsd: 0, unpricedWasteTurnCount: 0, totalWastedTokens: 0 })).value).toBe("$0");
+    // N17: a measured zero is a total (totalWastedUsd 0); a known 0 without a total is "$0 known".
+    expect(sessionWastedLabel(session({ knownWastedUsd: 0, totalWastedUsd: 0, unpricedWasteTurnCount: 0, totalWastedTokens: 0 })).value).toBe("$0");
+    expect(sessionWastedLabel(session({ knownWastedUsd: 0, totalWastedUsd: null, unpricedWasteTurnCount: 0, totalWastedTokens: 0 })).value).toBe("$0 known");
     expect(sessionWastedLabel(session({ knownWastedUsd: 0, unpricedWasteTurnCount: 2, totalWastedTokens: 0 }))).toEqual({
       value: "$0 known",
       unpricedNote: "+ 2 unpriced misses",

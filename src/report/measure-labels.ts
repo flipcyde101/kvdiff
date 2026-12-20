@@ -69,24 +69,35 @@ export function splitHealNotes(changes: readonly string[]): { applied: string[];
 }
 
 /**
+ * Said beside a known loss when it is not the session's total (N17): `totalWastedUsd` is null, so
+ * some turn's loss is unknown (a failed or unmeasured generation, an unpriced miss). The summary
+ * counts only the unpriced misses, so the other turns are named without a number.
+ */
+export const PARTIAL_LOSS_NOTE = "+ turns unmeasured or unpriced";
+
+/**
  * Lost to misses: known dollars (plus unpriced misses), re-read tokens when no dollar figure exists,
  * "Price unknown" when misses have no figure at all, and "n/a" when no turn has a loss figure.
- * "$0" only for a measured zero.
+ * "$0" only for a measured zero. N17: a known sum is the total only when `totalWastedUsd` is not
+ * null; otherwise it reads "known" with a note, also when no miss is counted as unpriced.
  */
 export function sessionWastedLabel(
-  s: Pick<SessionSummary, "knownWastedUsd" | "unpricedWasteTurnCount" | "totalWastedTokens">
+  s: Pick<SessionSummary, "knownWastedUsd" | "totalWastedUsd" | "unpricedWasteTurnCount" | "totalWastedTokens">
 ): { value: string; unpricedNote: string | null; tone: "muted" | "plain" } {
   const unknown = s.unpricedWasteTurnCount;
   const known = s.knownWastedUsd;
+  // The known sum leaves out at least one turn.
+  const partial = known !== null && s.totalWastedUsd === null;
+  const missing = unknown > 0 ? `+ ${plural(unknown, "unpriced miss", "unpriced misses")}` : partial ? PARTIAL_LOSS_NOTE : null;
   if (known !== null && known > 0) {
-    return unknown > 0
-      ? { value: `${formatUsd(known)} known`, unpricedNote: `+ ${plural(unknown, "unpriced miss", "unpriced misses")}`, tone: "plain" }
+    return missing !== null
+      ? { value: `${formatUsd(known)} known`, unpricedNote: missing, tone: "plain" }
       : { value: formatUsd(known), unpricedNote: null, tone: "plain" };
   }
   if ((s.totalWastedTokens ?? 0) > 0) {
     return {
       value: `${formatTokens(s.totalWastedTokens)} tok`,
-      unpricedNote: unknown > 0 ? `price unknown for ${plural(unknown, "miss", "misses")}` : null,
+      unpricedNote: unknown > 0 ? `price unknown for ${plural(unknown, "miss", "misses")}` : partial ? PARTIAL_LOSS_NOTE : null,
       tone: "plain",
     };
   }
@@ -95,9 +106,16 @@ export function sessionWastedLabel(
       ? { value: "Price unknown", unpricedNote: `${plural(unknown, "miss", "misses")} without a known price`, tone: "muted" }
       : { value: "n/a", unpricedNote: "No turn has a known loss figure", tone: "muted" };
   }
-  return unknown > 0
-    ? { value: "$0 known", unpricedNote: `+ ${plural(unknown, "unpriced miss", "unpriced misses")}`, tone: "plain" }
-    : { value: "$0", unpricedNote: null, tone: "plain" };
+  return missing !== null ? { value: "$0 known", unpricedNote: missing, tone: "plain" } : { value: "$0", unpricedNote: null, tone: "plain" };
+}
+
+/**
+ * The masthead's "$0.5000 re-paid on misses"; "$0.5000 known re-paid on misses" when that sum is
+ * not the session's total (N17). Null when no dollars are known to have been re-paid.
+ */
+export function sessionRepaidText(s: Pick<SessionSummary, "knownWastedUsd" | "totalWastedUsd">): string | null {
+  if (s.knownWastedUsd === null || s.knownWastedUsd <= 0) return null;
+  return `${formatUsd(s.knownWastedUsd)}${s.totalWastedUsd === null ? " known" : ""} re-paid on misses`;
 }
 
 /** Next to a break's location when its baseline is not a proven ancestor (diagnosis.baselineInferred). */
