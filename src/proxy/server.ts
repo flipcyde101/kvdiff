@@ -282,6 +282,25 @@ function isAllowedInternalRequest(req: http.IncomingMessage, listenerHost: strin
   return true;
 }
 
+/** Turn common listen failures into a message that says what happened and what to do next. */
+function explainListenError(err: NodeJS.ErrnoException, host: string, port: number): Error {
+  if (err.code === "EADDRINUSE") {
+    return new Error(
+      `Port ${port} is already in use on ${host}. Another kvdiff (or another app) may be running there. ` +
+        `Stop it, or start kvdiff on a free port with --port <n> (--port 0 picks any free port).`
+    );
+  }
+  if (err.code === "EACCES") {
+    return new Error(
+      `Permission denied to listen on ${host}:${port}. Use a port above 1024 with --port <n>.`
+    );
+  }
+  if (err.code === "EADDRNOTAVAIL") {
+    return new Error(`Address ${host} is not available on this machine. Check --host.`);
+  }
+  return err;
+}
+
 async function listenAndVerifyProxyServer(
   server: http.Server,
   host: string,
@@ -293,9 +312,10 @@ async function listenAndVerifyProxyServer(
   }
 
   await new Promise<void>((resolveListen, reject) => {
-    server.once("error", reject);
+    const onError = (err: NodeJS.ErrnoException) => reject(explainListenError(err, host, port));
+    server.once("error", onError);
     server.listen(port, host, () => {
-      server.off("error", reject);
+      server.off("error", onError);
       resolveListen();
     });
   });
