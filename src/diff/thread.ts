@@ -120,6 +120,43 @@ function hashValue(value: unknown): string {
 const ANTHROPIC_IGNORED = new Set(["cache_control"]);
 const EMPTY_IGNORED = new Set<string>();
 
+const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+/** Claude Code's `metadata.user_id`: `user_<64 hex>_account_<uuid or empty>_session_<uuid>`, whole. */
+const CLAUDE_CODE_USER_ID = new RegExp(`^user_[0-9a-f]{64}_account_(?:${UUID})?_session_(${UUID})$`, "i");
+const SESSION_UUID = new RegExp(`^${UUID}$`, "i");
+
+/**
+ * Conversation key of an Anthropic Messages request from Claude Code's `metadata.user_id`, which
+ * names the session (`..._session_<uuid>`, or a JSON object with a `session_id`). Only the session
+ * part is read, never the account or device part, and only its hash is kept:
+ * `anthropic-session:` + 32 hex of SHA-256, so no identifier of the account or the session itself
+ * reaches the database. Null unless the whole value has exactly one of those shapes.
+ */
+export function anthropicSessionKey(metadata: unknown): string | null {
+  if (!isRecord(metadata) || typeof metadata.user_id !== "string") return null;
+  const userId = metadata.user_id;
+  let session: string | null = CLAUDE_CODE_USER_ID.exec(userId)?.[1] ?? null;
+  if (session === null && userId.startsWith("{")) {
+    try {
+      const parsed: unknown = JSON.parse(userId);
+      // A flat object of strings whose session_id is a UUID; anything else is not this shape.
+      if (
+        isRecord(parsed) &&
+        Object.values(parsed).every((v) => typeof v === "string") &&
+        typeof parsed.session_id === "string" &&
+        SESSION_UUID.test(parsed.session_id)
+      ) {
+        session = parsed.session_id;
+      }
+    } catch {
+      return null;
+    }
+  }
+  if (session === null) return null;
+  const digest = createHash("sha256").update(`kvdiff:anthropic-session:${session.toLowerCase()}`, "utf8").digest("hex");
+  return `anthropic-session:${digest.slice(0, 32)}`;
+}
+
 /**
  * Extracts a lightweight conversation-thread fingerprint from a raw LLM request body.
  * Used to select the right baseline turn across concurrent subagents/background calls
@@ -157,10 +194,12 @@ export function extractConversationFingerprint(
     return { explicitKey: null, firstUserHash: null, systemHash: null, messageCount: 0 };
   }
 
-  const explicitKey =
+  const clientKey =
     typeof parsed.prompt_cache_key === "string" && parsed.prompt_cache_key.trim().length > 0
       ? parsed.prompt_cache_key.trim()
       : null;
+  // The client's conversation key; Claude Code sends none to Anthropic, so its session stands in.
+  const explicitKey = clientKey ?? (provider === "anthropic" ? anthropicSessionKey(parsed.metadata) : null);
 
   if (provider === "anthropic") {
     const systemHash =
