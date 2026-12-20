@@ -1,4 +1,5 @@
 import type { SessionSummary, TurnSummary } from "./api.js";
+import type { UsageCounters } from "../../src/types.js";
 
 type Kind = TurnSummary["diagnosis"]["kind"];
 
@@ -110,22 +111,98 @@ export function sessionSpendLabel(
   return { value, note: null, text: value };
 }
 
-/** Lost to misses: known dollars (plus unpriced misses), or re-read tokens when no dollar figure exists. */
+/**
+ * Lost to misses: known dollars (plus unpriced misses), re-read tokens when no dollar figure exists,
+ * "Price unknown" when misses have no figure at all, and "n/a" when no turn has a loss figure.
+ * "$0" only for a measured zero.
+ */
 export function sessionWastedLabel(
   s: Pick<SessionSummary, "knownWastedUsd" | "unpricedWasteTurnCount" | "totalWastedTokens">
-): { value: string; unpricedNote: string | null } {
+): { value: string; unpricedNote: string | null; tone: "muted" | "plain" } {
   const unknown = s.unpricedWasteTurnCount;
-  const known = s.knownWastedUsd ?? 0;
-  if (known > 0) {
+  const known = s.knownWastedUsd;
+  if (known !== null && known > 0) {
     return unknown > 0
-      ? { value: `${formatUsd(known)} known`, unpricedNote: `+ ${plural(unknown, "unpriced miss", "unpriced misses")}` }
-      : { value: formatUsd(known), unpricedNote: null };
+      ? { value: `${formatUsd(known)} known`, unpricedNote: `+ ${plural(unknown, "unpriced miss", "unpriced misses")}`, tone: "plain" }
+      : { value: formatUsd(known), unpricedNote: null, tone: "plain" };
   }
   if ((s.totalWastedTokens ?? 0) > 0) {
     return {
       value: `${formatTokens(s.totalWastedTokens)} tok`,
       unpricedNote: unknown > 0 ? `price unknown for ${plural(unknown, "miss", "misses")}` : null,
+      tone: "plain",
     };
   }
-  return { value: "$0", unpricedNote: null };
+  if (known === null) {
+    return unknown > 0
+      ? { value: "Price unknown", unpricedNote: `${plural(unknown, "miss", "misses")} without a known price`, tone: "muted" }
+      : { value: "n/a", unpricedNote: "No turn has a known loss figure", tone: "muted" };
+  }
+  return unknown > 0
+    ? { value: "$0 known", unpricedNote: `+ ${plural(unknown, "unpriced miss", "unpriced misses")}`, tone: "plain" }
+    : { value: "$0", unpricedNote: null, tone: "plain" };
+}
+
+/**
+ * Session cost split into cache read, cache write and uncached input. Each part that is null reads
+ * "unknown"; nothing to show (all unknown or all zero) returns null.
+ */
+export function costBreakdownLabel(
+  s: Pick<SessionSummary, "cacheReadCostUsd" | "cacheWriteCostUsd" | "uncachedInputCostUsd" | "unpricedTurnCount">
+): string | null {
+  const parts = [s.cacheReadCostUsd, s.cacheWriteCostUsd, s.uncachedInputCostUsd];
+  if (!parts.some((p) => p !== null && p > 0)) return null;
+  const fmt = (n: number | null) => (n === null ? "unknown" : formatUsd(n));
+  const scope = s.unpricedTurnCount > 0 ? " · priced turns only" : "";
+  return `Read ${fmt(s.cacheReadCostUsd)} · Write ${fmt(s.cacheWriteCostUsd)} · Uncached ${fmt(s.uncachedInputCostUsd)}${scope}`;
+}
+
+type Usage = TurnSummary["usage"];
+
+/** Which counters were reported. Rows from before kvdiff 0.2 have no flags and follow usageAvailable. */
+export function reportedCounters(u: Usage): UsageCounters {
+  if (u.reported) return u.reported;
+  const all = u.usageAvailable !== false;
+  return { prompt: all, cacheRead: all, cacheWrite: all, output: all };
+}
+
+/** "1,200 read · 0 write · 300 uncached", with "unknown" for each counter the provider did not report. */
+export function promptCountersLabel(u: Usage): string {
+  const r = reportedCounters(u);
+  const fmt = (ok: boolean, n: number) => (ok ? formatTokens(n) : "unknown");
+  return `${fmt(r.cacheRead, u.cacheReadTokens)} read · ${fmt(r.cacheWrite, u.cacheWriteTokens)} write · ${fmt(r.prompt, u.inputTokens)} uncached`;
+}
+
+/**
+ * Waterfall bar shares of the prompt. When any prompt counter was not reported the split is
+ * unknown (known: false) and no segment is drawn from a stand-in zero.
+ */
+export function usageBar(u: Usage): { known: boolean; read: number; write: number; uncached: number } {
+  const r = reportedCounters(u);
+  if (!r.prompt || !r.cacheRead || !r.cacheWrite || u.totalPromptTokens <= 0) {
+    return { known: false, read: 0, write: 0, uncached: 0 };
+  }
+  const total = u.totalPromptTokens;
+  return { known: true, read: u.cacheReadTokens / total, write: u.cacheWriteTokens / total, uncached: u.inputTokens / total };
+}
+
+/** Whether the counters needed to measure this turn's cache were reported. */
+function cacheMeasured(t: TurnSummary): boolean {
+  if (t.diagnosis.kind === "USAGE_UNAVAILABLE") return false;
+  const r = reportedCounters(t.usage);
+  return r.prompt && r.cacheRead && r.cacheWrite;
+}
+
+/** Inspector loss figure: dollars, re-read tokens, "none" for a measured zero, else "unknown". */
+export function turnLossLabel(t: TurnSummary): string {
+  const d = t.diagnosis;
+  if (d.wastedUsd !== null && d.wastedUsd > 0) return formatUsd(d.wastedUsd);
+  const tokens = d.wastedTokens ?? 0;
+  if (tokens > 0) {
+    const price = d.wastedUsd === null && t.costStatus !== "local" ? " · price unknown" : "";
+    const time = typeof d.wastedMs === "number" && d.wastedMs > 0 ? ` · ${formatSeconds(d.wastedMs)}` : "";
+    return `${formatTokens(tokens)} tok${price}${time}`;
+  }
+  if (d.wastedUsd === 0 || cacheMeasured(t)) return "none";
+  return "unknown";
 }

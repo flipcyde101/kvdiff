@@ -1,5 +1,17 @@
 import { describe, it, expect } from "vitest";
-import { KIND_LABEL, costLabel, hitLabel, isBreakTurn, sessionSpendLabel, sessionWastedLabel, turnCostLabel } from "../ui/src/labels.js";
+import {
+  KIND_LABEL,
+  costBreakdownLabel,
+  costLabel,
+  hitLabel,
+  isBreakTurn,
+  promptCountersLabel,
+  sessionSpendLabel,
+  sessionWastedLabel,
+  turnCostLabel,
+  turnLossLabel,
+  usageBar,
+} from "../ui/src/labels.js";
 import type { CostStatus, SessionSummary, TurnSummary } from "../src/types.js";
 
 function turn(costUsd: number | null, costStatus: CostStatus, d: Partial<TurnSummary["diagnosis"]> = {}): TurnSummary {
@@ -99,12 +111,14 @@ describe("H3: UI cost labels", () => {
     expect(sessionWastedLabel(session({ knownWastedUsd: 0.5, unpricedWasteTurnCount: 1, totalWastedTokens: 18_000 }))).toEqual({
       value: "$0.5000 known",
       unpricedNote: "+ 1 unpriced miss",
+      tone: "plain",
     });
     expect(sessionWastedLabel(session({ knownWastedUsd: null, unpricedWasteTurnCount: 2, totalWastedTokens: 18_000 }))).toEqual({
       value: "18,000 tok",
       unpricedNote: "price unknown for 2 misses",
+      tone: "plain",
     });
-    expect(sessionWastedLabel(session({ knownWastedUsd: 0, totalWastedUsd: 0 }))).toEqual({ value: "$0", unpricedNote: null });
+    expect(sessionWastedLabel(session({ knownWastedUsd: 0, totalWastedUsd: 0 }))).toEqual({ value: "$0", unpricedNote: null, tone: "plain" });
   });
 });
 
@@ -139,5 +153,80 @@ describe("COMPACTED in the UI labels", () => {
 
   it("names the kind in plain words", () => {
     expect(KIND_LABEL.COMPACTED).toBe("Context compacted");
+  });
+});
+
+// H3/M4 round 2: every displayed number respects its own availability; zero only for measured zero.
+describe("H3/M4: unavailable measurements never read as zero", () => {
+  it("unknown session loss with no token figure says Price unknown, not $0", () => {
+    expect(sessionWastedLabel(session({ knownWastedUsd: null, unpricedWasteTurnCount: 1, totalWastedTokens: 0 }))).toEqual({
+      value: "Price unknown",
+      unpricedNote: "1 miss without a known price",
+      tone: "muted",
+    });
+  });
+
+  it("no known loss figure at all is n/a, a measured zero is $0", () => {
+    expect(sessionWastedLabel(session({ knownWastedUsd: null, unpricedWasteTurnCount: 0, totalWastedTokens: 0 }))).toEqual({
+      value: "n/a",
+      unpricedNote: "No turn has a known loss figure",
+      tone: "muted",
+    });
+    expect(sessionWastedLabel(session({ knownWastedUsd: 0, unpricedWasteTurnCount: 0, totalWastedTokens: 0 })).value).toBe("$0");
+    expect(sessionWastedLabel(session({ knownWastedUsd: 0, unpricedWasteTurnCount: 2, totalWastedTokens: 0 }))).toEqual({
+      value: "$0 known",
+      unpricedNote: "+ 2 unpriced misses",
+      tone: "plain",
+    });
+  });
+
+  it("cost components: each null part says unknown, never $0", () => {
+    expect(costBreakdownLabel(session({ cacheReadCostUsd: 0.5, cacheWriteCostUsd: null, uncachedInputCostUsd: 0.25 }))).toBe(
+      "Read $0.5000 · Write unknown · Uncached $0.2500 · priced turns only"
+    );
+    expect(
+      costBreakdownLabel(session({ cacheReadCostUsd: 1, cacheWriteCostUsd: 0, uncachedInputCostUsd: 0, unpricedTurnCount: 0 }))
+    ).toBe("Read $1.00 · Write $0.0000 · Uncached $0.0000");
+    expect(costBreakdownLabel(session({}))).toBeNull();
+    expect(costBreakdownLabel(session({ cacheReadCostUsd: 0, cacheWriteCostUsd: 0, uncachedInputCostUsd: 0 }))).toBeNull();
+  });
+
+  it("prompt counters: an unreported counter reads unknown", () => {
+    const usage = {
+      inputTokens: 0,
+      cacheReadTokens: 1_200,
+      cacheWriteTokens: 0,
+      outputTokens: 0,
+      totalPromptTokens: 1_200,
+      usageAvailable: false,
+      reported: { prompt: true, cacheRead: true, cacheWrite: false, output: false },
+    };
+    expect(promptCountersLabel(usage)).toBe("1,200 read · unknown write · 0 uncached");
+    expect(promptCountersLabel({ ...usage, reported: undefined })).toBe("unknown read · unknown write · unknown uncached");
+    expect(promptCountersLabel({ ...usage, usageAvailable: undefined, reported: undefined })).toBe("1,200 read · 0 write · 0 uncached");
+  });
+
+  it("the waterfall bar is drawn only from reported counters", () => {
+    const full = { inputTokens: 25, cacheReadTokens: 50, cacheWriteTokens: 25, outputTokens: 1, totalPromptTokens: 100 };
+    expect(usageBar(full)).toEqual({ known: true, read: 0.5, write: 0.25, uncached: 0.25 });
+    expect(usageBar({ ...full, reported: { prompt: true, cacheRead: true, cacheWrite: false, output: true } })).toEqual({
+      known: false,
+      read: 0,
+      write: 0,
+      uncached: 0,
+    });
+    expect(usageBar({ ...full, usageAvailable: false }).known).toBe(false);
+  });
+
+  it("turn loss: unknown when nothing was measured, none only for a measured zero", () => {
+    const unavailable = turn(null, "unmeasured", { kind: "USAGE_UNAVAILABLE", wastedUsd: null, cacheHitRate: null });
+    unavailable.usage = { ...unavailable.usage, usageAvailable: false };
+    expect(turnLossLabel(unavailable)).toBe("unknown");
+    expect(turnLossLabel(turn(0.01, "priced", { wastedUsd: 0 }))).toBe("none");
+    expect(turnLossLabel(turn(null, "unpriced", { wastedUsd: null, wastedTokens: 0 }))).toBe("none");
+    expect(turnLossLabel(turn(null, "unpriced", { kind: "HISTORY_MUTATED", wastedUsd: null, wastedTokens: 9_000 }))).toBe(
+      "9,000 tok · price unknown"
+    );
+    expect(turnLossLabel(turn(1, "priced", { kind: "HISTORY_MUTATED", wastedUsd: 0.5, wastedTokens: 9_000 }))).toBe("$0.5000");
   });
 });

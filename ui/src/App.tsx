@@ -18,6 +18,7 @@ import {
 } from "./sessionTurns.js";
 import {
   KIND_LABEL,
+  costBreakdownLabel,
   costLabel,
   formatSeconds,
   formatTokens,
@@ -27,6 +28,7 @@ import {
   isCompactedTurn,
   sessionSpendLabel,
   sessionWastedLabel,
+  usageBar,
 } from "./labels.js";
 
 export { formatSeconds, formatTokens };
@@ -222,7 +224,10 @@ export function App() {
   });
   const filtered = breaksOnly || modelFilter !== "all";
   const selectedTurn = turns.find((t) => t.id === selectedTurnId) ?? null;
-  const maxPrompt = Math.max(1, ...visibleTurns.map((t) => t.usage.totalPromptTokens));
+  const maxPrompt = Math.max(
+    1,
+    ...visibleTurns.filter((t) => usageBar(t.usage).known).map((t) => t.usage.totalPromptTokens)
+  );
   const hitRate = activeSession ? activeSession.weightedCacheHitRate : null;
   const stale = Boolean(errorMsg) || streamDisconnected;
   const liveText = !loaded
@@ -235,8 +240,9 @@ export function App() {
         ? `Live · ${ago(lastUpdate)}`
         : "Live";
 
-  const wasted = activeSession ? sessionWastedLabel(activeSession) : { value: "$0", unpricedNote: null };
+  const wasted = activeSession ? sessionWastedLabel(activeSession) : null;
   const spend = activeSession ? sessionSpendLabel(activeSession) : null;
+  const breakdown = activeSession ? costBreakdownLabel(activeSession) : null;
 
   return (
     <div class="shell">
@@ -371,18 +377,12 @@ export function App() {
             <span class="stat-label">Session spend</span>
             <span class="stat-value">{spend?.value}</span>
             {spend?.note && <span class="stat-note">{spend.note}</span>}
-            {((activeSession.cacheReadCostUsd ?? 0) > 0 || (activeSession.cacheWriteCostUsd ?? 0) > 0) && (
-              <span class="stat-note">
-                Read {formatUsd(activeSession.cacheReadCostUsd ?? 0)} · Write{" "}
-                {formatUsd(activeSession.cacheWriteCostUsd ?? 0)} · Uncached{" "}
-                {formatUsd(activeSession.uncachedInputCostUsd ?? 0)}
-              </span>
-            )}
+            {breakdown && <span class="stat-note">{breakdown}</span>}
           </div>
           <div class={`stat ${(activeSession.knownWastedUsd ?? 0) > 0 || (activeSession.totalWastedTokens ?? 0) > 0 ? "hot" : ""}`}>
             <span class="stat-label">Lost to misses</span>
-            <span class="stat-value">{wasted.value}</span>
-            {wasted.unpricedNote && <span class="stat-note">{wasted.unpricedNote}</span>}
+            <span class={`stat-value ${wasted?.tone === "muted" ? "muted" : ""}`}>{wasted?.value}</span>
+            {wasted?.unpricedNote && <span class="stat-note">{wasted.unpricedNote}</span>}
             {(activeSession.totalWastedTokens ?? 0) > 0 && (
               <span class="stat-note">
                 {formatTokens(activeSession.totalWastedTokens)} tokens re-read
@@ -473,8 +473,8 @@ export function App() {
             <ol class="turns">
               {visibleTurns.map((t) => {
                 const isBreak = isBreakTurn(t);
-                const total = Math.max(1, t.usage.totalPromptTokens);
-                const scale = (total / maxPrompt) * 100;
+                const bar = usageBar(t.usage);
+                const scale = (Math.max(1, t.usage.totalPromptTokens) / maxPrompt) * 100;
                 const hit = hitLabel(t);
                 return (
                   <li key={t.id}>
@@ -486,11 +486,16 @@ export function App() {
                       onClick={() => selectTurn(t.id)}
                     >
                       <span class="t-index">{t.turnIndex}</span>
-                      <span class="bar" aria-hidden="true">
-                        <i class="seg-read" style={{ width: `${(t.usage.cacheReadTokens / total) * scale}%` }} />
-                        <i class="seg-write" style={{ width: `${(t.usage.cacheWriteTokens / total) * scale}%` }} />
-                        <i class="seg-uncached" style={{ width: `${(t.usage.inputTokens / total) * scale}%` }} />
-                      </span>
+                      {bar.known ? (
+                        <span class="bar" aria-hidden="true">
+                          <i class="seg-read" style={{ width: `${bar.read * scale}%` }} />
+                          <i class="seg-write" style={{ width: `${bar.write * scale}%` }} />
+                          <i class="seg-uncached" style={{ width: `${bar.uncached * scale}%` }} />
+                        </span>
+                      ) : (
+                        // Counters not reported: no split is drawn from stand-in zeros.
+                        <span class="bar bar-unknown" aria-hidden="true" title="Usage counters not reported" />
+                      )}
                       <span class={`t-hit ${hit.tone}`}>{hit.text}</span>
                       {t.healed || t.diagnosis.kind !== "NONE" ? (
                         <span class={`tag ${t.healed ? "healed" : isBreak ? "hot" : isCompactedTurn(t) ? "expected" : ""}`}>

@@ -1,7 +1,7 @@
 import { useState } from "preact/hooks";
 import type { TurnSummary } from "./api.js";
 import { highlightSnippetAt } from "../../src/diff/highlight.js";
-import { KIND_LABEL, formatSeconds, formatTokens, isBreakTurn, turnCostLabel } from "./labels.js";
+import { KIND_LABEL, formatTokens, isBreakTurn, promptCountersLabel, turnCostLabel, turnLossLabel } from "./labels.js";
 
 export { highlightSnippetAt };
 
@@ -31,11 +31,12 @@ export function DiffInspector({ turn }: Props) {
       : d.kind === "FIRST_TURN"
         ? "warm-up"
         : `${Math.round(d.cacheHitRate * 100)}%`;
-  const wastedUsd = d.wastedUsd ?? 0;
   const cost = turnCostLabel(turn);
   const compaction = d.kind === "COMPACTED" ? d.compaction : undefined;
-  const lossLabel = compaction ? "One-time re-cache" : wastedUsd > 0 ? "Lost to this miss" : "Re-read";
-  const lossHot = !compaction && (wastedUsd > 0 || (d.wastedTokens ?? 0) > 0);
+  const loss = turnLossLabel(turn);
+  const knownLoss = d.wastedUsd !== null && d.wastedUsd > 0;
+  const lossLabel = compaction ? "One-time re-cache" : knownLoss ? "Lost to this miss" : "Re-read";
+  const lossHot = !compaction && (knownLoss || (d.wastedTokens ?? 0) > 0);
 
   const copyJsonReport = async () => {
     try {
@@ -69,24 +70,18 @@ export function DiffInspector({ turn }: Props) {
       <dl class="figures">
         <div class="figure">
           <dt>Cache hit</dt>
-          <dd class={isBreak ? "hot" : ""}>{hit}</dd>
+          <dd class={hit === "n/a" ? "muted" : isBreak ? "hot" : ""}>{hit}</dd>
         </div>
         <div class="figure">
           <dt>Turn cost</dt>
-          <dd>
+          <dd class={turn.costUsd === null ? "muted" : ""}>
             {cost.text}
             {cost.note ? ` (${cost.note})` : ""}
           </dd>
         </div>
         <div class="figure">
           <dt>{lossLabel}</dt>
-          <dd class={lossHot ? "hot" : ""}>
-            {wastedUsd > 0
-              ? `$${wastedUsd.toFixed(4)}`
-              : (d.wastedTokens ?? 0) > 0
-                ? `${formatTokens(d.wastedTokens ?? 0)} tok${compaction && compaction.recacheUsd === null ? " · price unknown" : ""}${typeof d.wastedMs === "number" && d.wastedMs > 0 ? ` · ${formatSeconds(d.wastedMs)}` : ""}`
-                : "none"}
-          </dd>
+          <dd class={lossHot ? "hot" : loss === "unknown" ? "muted" : ""}>{loss}</dd>
         </div>
         <div class="figure">
           <dt>JSONPath</dt>
@@ -99,8 +94,7 @@ export function DiffInspector({ turn }: Props) {
         <div class="figure">
           <dt>Prompt tokens</dt>
           <dd>
-            {formatTokens(turn.usage.cacheReadTokens)} read · {formatTokens(turn.usage.cacheWriteTokens)} write ·{" "}
-            {formatTokens(turn.usage.inputTokens)} uncached
+            {promptCountersLabel(turn.usage)}
             {typeof turn.usage.promptMs === "number" && turn.usage.promptMs > 0
               ? ` · ${(turn.usage.promptMs / 1000).toFixed(1)} s eval`
               : ""}
