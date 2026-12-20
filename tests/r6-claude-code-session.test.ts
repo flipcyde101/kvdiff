@@ -22,8 +22,9 @@ import {
 /**
  * Claude Code sends no prompt_cache_key to Anthropic, so after H4 its compactions had no link to
  * their conversation. Its `metadata.user_id` names the session (`..._session_<uuid>`): the session
- * part alone, hashed, is the conversation key when no prompt_cache_key is sent. The account and
- * device parts are never read, and neither the raw value nor the session id is stored.
+ * part alone, hashed, is the conversation key (seventh review, H4: with a prompt_cache_key folded
+ * in when a client sends one, never replaced by it). The account and device parts are never read,
+ * and neither the raw value nor the session id is stored.
  */
 
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -78,8 +79,12 @@ describe("the Claude Code session key", () => {
     for (const metadata of none) expect(anthropicSessionKey(metadata)).toBeNull();
   });
 
-  it("a client prompt_cache_key wins, and other providers never read metadata", () => {
-    expect(fp({ prompt_cache_key: "conv-1", metadata: claudeCodeMetadata(SESSION_A), messages: [] }).explicitKey).toBe("conv-1");
+  it("a client prompt_cache_key never replaces the session (H4), and other providers never read metadata", () => {
+    // Seventh review, H4: the session stays part of the key, and the client's value is never stored raw (N15).
+    const both = fp({ prompt_cache_key: "conv-1", metadata: claudeCodeMetadata(SESSION_A), messages: [] }).explicitKey;
+    expect(both).toMatch(/^anthropic-session:[0-9a-f]{32}$/);
+    expect(both).not.toBe(fp({ prompt_cache_key: "conv-1", metadata: claudeCodeMetadata(SESSION_B), messages: [] }).explicitKey);
+    expect(both).not.toBe(anthropicSessionKey(claudeCodeMetadata(SESSION_A)));
     const openai = extractConversationFingerprint(
       "openai",
       Buffer.from(JSON.stringify({ metadata: claudeCodeMetadata(SESSION_A), messages: [{ role: "user", content: "hi" }] }), "utf8")

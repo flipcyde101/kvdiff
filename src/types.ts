@@ -177,6 +177,9 @@ export type CompactionEvidenceGap =
  * With evidence gaps the turn keeps ordinary miss accounting. With none and prefixService "unknown"
  * (kind NONE, wastedUsd null) nothing is counted and the loss is unmeasured: the structure is an
  * agent's own compaction, but the provider's counts cannot show the kept part was served.
+ * With predecessorTurnIndex set the turn was not compared with that turn at all: it is only a
+ * possible predecessor (no conversation identity links them), so the facts are a note, nothing is
+ * counted, and on a turn with no other comparison (FIRST_TURN) the loss is unmeasured (wastedUsd null).
  */
 export interface CompactionFacts {
   /** Conversation items (messages, Responses input items, Gemini contents) before, system messages excluded. */
@@ -232,6 +235,13 @@ export interface CompactionFacts {
   confidence?: "confirmed" | "possible";
   /** Set when confidence is "possible": the evidence that is missing. */
   evidenceGaps?: CompactionEvidenceGap[];
+  /**
+   * Set only on a note about a possible predecessor (evidenceGaps is ["baseline_not_proven"]): the
+   * turn this request may be a compaction of. The request was not compared with it (see
+   * CacheDiagnosis.prevTurnIndex for the comparison, if any), messagesBefore and replacedMessages
+   * describe that turn, and prefixService is absent.
+   */
+  predecessorTurnIndex?: number;
   /** True only for a confirmed compaction: its one miss is expected and not counted as a break or loss. */
   expected: boolean;
 }
@@ -241,12 +251,14 @@ export interface CompactionFacts {
  * the TurnRecord the store hands to the diagnosis builder; never stored.
  * - ancestor: the baseline's history is a proven prefix of this request (or it is the explicit
  *   Responses parent).
- * - predecessor: the newest turn with the same system prompt and cache key, and the recent turns with
- *   that system prompt form one chain: continuity, not ancestry (how a compaction is compared).
+ * - predecessor: the newest turn with the same system prompt and the same conversation identity (a
+ *   recognized session, see identifiesConversation), and the recent turns with that system prompt
+ *   form one chain: continuity, not ancestry (how a compaction is compared).
  * - edited: inferred edit; the baseline shares leading messages but is not a prefix. A separate
  *   branch from the same opener would look the same.
  * - unproven: nothing proves the relation (rows without history proofs, a sole divergent
- *   candidate, interleaved conversations sharing a system prompt).
+ *   candidate, interleaved conversations sharing a system prompt, a possible predecessor linked by
+ *   a cache-routing key or by the system prompt alone).
  */
 export type BaselineRelation = "ancestor" | "predecessor" | "edited" | "unproven";
 

@@ -8,8 +8,10 @@ import type { CacheDiagnosis, ProviderKind, TokenUsage, TurnRecord } from "../sr
 /**
  * Sixth review, H4: a turn is compared only with a proven ancestor in the same conversation. A
  * compaction's predecessor is not an ancestor (its history was rewritten), so it is linked only by
- * the same client conversation key. Without one, a continuation from another conversation that
- * shares the system prompt and tools gets no reliable comparison and no loss, never A's history.
+ * a conversation identity. Without one, a continuation from another conversation that shares the
+ * system prompt and tools gets no reliable comparison and no loss, never A's history.
+ * Seventh review, H4: a client prompt_cache_key is no such identity (one key can serve many
+ * conversations), so the same holds under a shared key; see r7-conversation-identity.test.ts.
  */
 
 const cleanups: Array<() => void> = [];
@@ -95,7 +97,7 @@ describe("H4: no key, no link between a continuation and another conversation", 
   });
 });
 
-describe("H4: the same client conversation key links a compaction to its predecessor", () => {
+describe("H4: a shared client cache key links no compaction to a predecessor", () => {
   const gpt = "gpt-5.4";
   const sys = { role: "system", content: "You are Codex, a coding agent. " + "x".repeat(150_000) };
   const chat = (key: string, msgs: unknown[]) => ({ model: gpt, prompt_cache_key: key, messages: [sys, ...msgs] });
@@ -103,14 +105,18 @@ describe("H4: the same client conversation key links a compaction to its predece
   const longGpt: TokenUsage = { inputTokens: 2_000, cacheReadTokens: 120_000, cacheWriteTokens: 0, outputTokens: 50, totalPromptTokens: 122_000 };
   const partialGpt: TokenUsage = { inputTokens: 37_800, cacheReadTokens: 45_000, cacheWriteTokens: 0, outputTokens: 50, totalPromptTokens: 82_800 };
 
-  it("same key: the partial prefix loss is counted against the keyed predecessor", () => {
+  it("same key: no comparison and no counted loss, only a note naming the possible predecessor", () => {
+    // Seventh review, H4 (Astra's table): this fixture used to count 37,800 tokens against turn A.
+    // Nothing shows the summary is A's: the key routes a cache and may serve another conversation.
     const store = newStore();
     const a = record(store, "openai", gpt, chat("conv-1", history(20)), longGpt);
     const b = record(store, "openai", gpt, chat("conv-1", [summary]), partialGpt);
-    expect(b.diagnosis.prevTurnIndex).toBe(a.turnIndex);
-    expect(b.diagnosis.kind).not.toBe("COMPACTED");
-    expect(b.diagnosis.compaction?.evidenceGaps).toEqual(["prefix_not_served"]);
-    expect(b.diagnosis.wastedTokens).toBe(37_800);
+    expect(b.diagnosis.prevTurnIndex).toBeNull();
+    expect(b.diagnosis.kind).toBe("FIRST_TURN");
+    expect(b.diagnosis.wastedTokens).toBe(0);
+    expect(b.diagnosis.compaction?.evidenceGaps).toEqual(["baseline_not_proven"]);
+    expect(b.diagnosis.compaction?.predecessorTurnIndex).toBe(a.turnIndex);
+    expect(store.getSessionSummary("s")!.totalWastedTokens).toBe(0);
   });
 
   it("another key: no comparison, no loss", () => {

@@ -4,6 +4,7 @@ import { diagnoseCacheBreak } from "../src/diff/diagnose.js";
 import { extractConversationFingerprint } from "../src/diff/thread.js";
 import type { NewTurn } from "../src/store.js";
 import type { CacheDiagnosis, ProviderKind, TokenUsage, TurnRecord } from "../src/types.js";
+import { SESSION_A, claudeCodeMetadata } from "./helpers/claude-code.js";
 
 /**
  * Fifth review, F01/F06/D01: the store keeps a compaction comparison whenever the request is an
@@ -68,8 +69,12 @@ function record(r: Rec): TurnRecord {
 }
 
 const claude = "claude-sonnet-4-5";
-/** The client's own conversation key: the only link from a rewritten history to its conversation (H4). */
-const KEYED = { prompt_cache_key: "conv-1" };
+/**
+ * The conversation identity: Claude Code's session, the only link from a rewritten history to its
+ * conversation. Seventh review, H4: these fixtures sent prompt_cache_key "conv-1", which routes a
+ * cache and links nothing.
+ */
+const KEYED = { metadata: claudeCodeMetadata(SESSION_A) };
 const system = [{ type: "text", text: "You are Claude Code, an interactive CLI coding agent.", cache_control: { type: "ephemeral" } }];
 const bigTools = [{ name: "bash_exec", description: "Execute a shell command. " + "x".repeat(150_000), input_schema: { type: "object" } }];
 const history = (n: number) =>
@@ -149,7 +154,27 @@ describe("D01: the public baseline helper agrees with atomic recording", () => {
     expect(store.selectBaseline("s", "anthropic", fp).compactionCandidate).not.toBeNull();
   });
 
-  it("a confirmed Codex compaction: the helper with a judge returns the predecessor atomic recording used", () => {
+  it("a confirmed Claude Code compaction: the helper with a judge returns the predecessor atomic recording used", () => {
+    const store = newStore();
+    const summary = { role: "user", content: CC_SUMMARY };
+    record({ store, provider: "anthropic", model: claude, body: { ...KEYED, model: claude, system, tools: ctools, messages: history(1) }, usage: { inputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 1_900, outputTokens: 50, totalPromptTokens: 2_000 } });
+    const t2 = record({ store, provider: "anthropic", model: claude, body: { ...KEYED, model: claude, system, tools: ctools, messages: history(31) }, usage: { inputTokens: 100, cacheReadTokens: 60_000, cacheWriteTokens: 900, outputTokens: 50, totalPromptTokens: 61_000 } });
+    const body = { ...KEYED, model: claude, system, tools: ctools, messages: [summary] };
+    const raw = Buffer.from(JSON.stringify(body), "utf8");
+    const fp = extractConversationFingerprint("anthropic", raw);
+    const usage = { inputTokens: 100, cacheReadTokens: 2_048, cacheWriteTokens: 200, outputTokens: 200, totalPromptTokens: 2_348 };
+    const diagnose = (prev: TurnRecord | null) =>
+      diagnoseCacheBreak({ provider: "anthropic", prevTurn: prev, currBody: raw, currModel: claude, currTimestampMs: clock + 1e6, currUsage: usage });
+    expect(diagnose(store.selectBaseline("s", "anthropic", fp).compactionCandidate).kind).toBe("COMPACTED");
+    expect(store.findBaselineTurn("s", "anthropic", fp, { diagnose })?.id).toBe(t2.id);
+    // Without a judge the helper returns the ordinary selection only.
+    expect(store.findBaselineTurn("s", "anthropic", fp)).toBeNull();
+  });
+
+  it("a Codex compaction under a prompt_cache_key alone: the helper returns no comparison, judge or not (H4)", () => {
+    // Seventh review, H4: this fixture (the same request, key and counts) used to return the
+    // 31-item turn. A prompt_cache_key routes a cache; it does not identify a conversation.
+    const KEYED = { prompt_cache_key: "conv-1" };
     const store = newStore();
     const model = "gpt-5.4";
     const instructions = "You are Codex, a coding agent running in a terminal.";
@@ -169,7 +194,11 @@ describe("D01: the public baseline helper agrees with atomic recording", () => {
     const usage = { inputTokens: 300, cacheReadTokens: 2_048, cacheWriteTokens: 0, outputTokens: 200, totalPromptTokens: 2_348 };
     const diagnose = (prev: TurnRecord | null) =>
       diagnoseCacheBreak({ provider: "openai", prevTurn: prev, currBody: raw, currModel: model, currTimestampMs: clock + 1e6, currUsage: usage });
-    expect(store.findBaselineTurn("s", "openai", fp, { diagnose })?.id).toBe(t2.id);
+    expect(store.findBaselineTurn("s", "openai", fp, { diagnose })).toBeNull();
+    expect(store.findBaselineTurn("s", "openai", fp)).toBeNull();
+    const sel = store.selectBaseline("s", "openai", fp);
+    expect(sel.compactionCandidate).toBeNull();
+    expect(sel.possiblePredecessor?.id).toBe(t2.id);
   });
 });
 

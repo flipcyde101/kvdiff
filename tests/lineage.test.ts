@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { KvStore } from "../src/store.js";
 import { createProxyServer } from "../src/proxy/server.js";
-import { extractConversationFingerprint } from "../src/diff/thread.js";
+import { extractConversationFingerprint, promptCacheKeyId } from "../src/diff/thread.js";
 import type { ProviderKind, TurnRecord } from "../src/types.js";
 
 function startMockUpstream(handler: http.RequestListener): Promise<{ server: http.Server; url: string }> {
@@ -190,7 +190,8 @@ describe("H4: baseline candidates are constrained by provider, key and history c
       messages: [{ role: "user", content: "hi" }, { role: "assistant", content: "x" }, { role: "user", content: "y" }],
     });
     expect(store.findBaselineTurn("k", "openai", other)).toBeNull();
-    const same = { ...other, explicitKey: "conv-1" };
+    // The stored key is a hash of the client's value, never the value itself (N15).
+    const same = { ...other, explicitKey: promptCacheKeyId("conv-1") };
     expect(store.findBaselineTurn("k", "openai", same)?.turnIndex).toBe(1);
     store.close();
   });
@@ -230,7 +231,7 @@ describe("H4: baseline candidates are constrained by provider, key and history c
           .prepare("SELECT explicit_key FROM turns WHERE id = ?")
           .get(t.id) as { explicit_key: string | null })
         .map((r) => r.explicit_key);
-      expect(keys).toEqual([null, "client-key"]);
+      expect(keys).toEqual([null, promptCacheKeyId("client-key")]);
       reopened.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });

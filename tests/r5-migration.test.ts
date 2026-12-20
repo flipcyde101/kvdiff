@@ -8,7 +8,7 @@ import { FINGERPRINT_VERSION } from "../src/diff/thread.js";
 
 /**
  * Fifth review, N02, N05, N06, D02, D03 (the version-4 financial migration gap): a database a 0.2
- * development build already settled (user_version 1-5, cost_version and fp_version set) is
+ * development build already settled (user_version 1-6, cost_version and fp_version set) is
  * recomputed from its stored data exactly like a 0.1.x upgrade, and a second open changes nothing.
  */
 
@@ -124,7 +124,7 @@ const curr100k = { inputTokens: 98_000, cacheReadTokens: 2_000, cacheWriteTokens
 const splitAbove = { inputTokens: 1_000, cacheReadTokens: 9_000, cacheWriteTokens: 2_000, cacheWrite5mTokens: 1_000, cacheWrite1hTokens: 3_000, outputTokens: 50, totalPromptTokens: 12_000 };
 
 describe("a settled development database is recomputed like a 0.1.x upgrade", () => {
-  for (const userVersion of [1, 2, 3, 4, 5]) {
+  for (const userVersion of [1, 2, 3, 4, 5, 6]) {
     it(`user_version ${userVersion}: every finding of the version-4 gap is repaired, and a second open changes nothing`, () => {
       const body = JSON.stringify({ model: "claude-sonnet-4-5", system: "sys", messages: [{ role: "user", content: "hi" }] });
       const path = settledDevDb(
@@ -145,7 +145,7 @@ describe("a settled development database is recomputed like a 0.1.x upgrade", ()
       );
 
       const first = snapshot(path);
-      expect(raw(path, "PRAGMA user_version")[0].user_version).toBe(6);
+      expect(raw(path, "PRAGMA user_version")[0].user_version).toBe(7);
 
       // Fingerprints: recomputed from the stored body, not the stale columns.
       expect(first.rows[0].fp_version).toBe(FINGERPRINT_VERSION);
@@ -187,8 +187,8 @@ describe("a settled development database is recomputed like a 0.1.x upgrade", ()
     });
   }
 
-  it("a 0.2.0 database (user_version 6) is not recomputed again", () => {
-    const path = settledDevDb([{ usage: splitAbove, hitRate: 0.75, diagnosis: diag("NONE", { cacheHitRate: 0.75 }) }], 6);
+  it("a 0.2.0 database (user_version 7) is not recomputed again", () => {
+    const path = settledDevDb([{ usage: splitAbove, hitRate: 0.75, diagnosis: diag("NONE", { cacheHitRate: 0.75 }) }], 7);
     const s = snapshot(path);
     expect(s.rows[0].cache_hit_rate).toBe(0.75);
     expect(s.rows[0].fp_version).toBe(2);

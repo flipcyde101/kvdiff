@@ -3,6 +3,7 @@ import { KvStore } from "../src/store.js";
 import { diagnoseCacheBreak } from "../src/diff/diagnose.js";
 import { extractConversationFingerprint } from "../src/diff/thread.js";
 import type { CacheDiagnosis, TokenUsage, TurnRecord } from "../src/types.js";
+import { SESSION_A, claudeCodeMetadata } from "./helpers/claude-code.js";
 
 /**
  * Sixth review, S02: the turn builder runs once and receives the final baseline. A provisional
@@ -19,7 +20,8 @@ const claude = "claude-sonnet-4-5";
 const system = [{ type: "text", text: "You are Claude Code.", cache_control: { type: "ephemeral" } }];
 const tools = [{ name: "Bash", description: "Run a shell command.", input_schema: { type: "object" } }];
 const history = (n: number) => Array.from({ length: n }, (_, i) => ({ role: i % 2 === 0 ? "user" : "assistant", content: `step ${i}` }));
-const body = (messages: unknown[]) => ({ prompt_cache_key: "conv-1", model: claude, system, tools, messages });
+// Seventh review, H4: the link is Claude Code's session; this fixture sent prompt_cache_key "conv-1", which links nothing.
+const body = (messages: unknown[]) => ({ metadata: claudeCodeMetadata(SESSION_A), model: claude, system, tools, messages });
 const SUMMARY = "This session is being continued from a previous conversation that ran out of context. Summary: lock added.";
 
 let clock = 1_768_000_000_000;

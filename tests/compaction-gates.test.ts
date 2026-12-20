@@ -5,6 +5,7 @@ import { extractConversationFingerprint } from "../src/diff/thread.js";
 import { evaluateCiGates, parseArgs } from "../src/cli.js";
 import { formatExitSummary, formatTurnLine } from "../src/launcher/hud.js";
 import type { TokenUsage, TurnRecord } from "../src/types.js";
+import { SESSION_A, claudeCodeMetadata } from "./helpers/claude-code.js";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
@@ -14,8 +15,12 @@ afterEach(() => {
 const model = "claude-sonnet-4-5";
 const system = "You are Claude Code.";
 const tools = [{ name: "bash_exec", description: "Run a command.", input_schema: { type: "object" } }];
-/** The client's own conversation key: the only link from a rewritten history to its conversation (H4). */
-const KEYED = { prompt_cache_key: "conv-1" };
+/**
+ * The conversation identity: Claude Code's session, the only link from a rewritten history to its
+ * conversation. Seventh review, H4: this fixture sent prompt_cache_key "conv-1", which routes a
+ * cache and links nothing.
+ */
+const KEYED = { metadata: claudeCodeMetadata(SESSION_A) };
 const history = Array.from({ length: 12 }, (_, i) => ({ role: i % 2 === 0 ? "user" : "assistant", content: `step ${i}` }));
 
 /** Record a request through the same baseline lineage the proxy uses. */

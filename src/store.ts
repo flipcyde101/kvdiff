@@ -7,6 +7,7 @@ import type {
   BaselineRelation,
   BodyStatus,
   CacheDiagnosis,
+  CompactionFacts,
   CostStatus,
   CostUncertaintyReason,
   GenerationStatus,
@@ -21,6 +22,8 @@ import {
   encodeHistory,
   extractConversationFingerprint,
   FINGERPRINT_VERSION,
+  identifiesConversation,
+  promptCacheKeyId,
   type ConversationFingerprint,
 } from "./diff/thread.js";
 import { costStatusFor, estimateCost, isCostAvailable } from "./pricing.js";
@@ -56,16 +59,16 @@ const ANCESTRY_CANDIDATES = 64;
 /** Pages read before the search is reported as truncated (no reliable comparison). */
 const ANCESTRY_MAX_PAGES = 32;
 /**
- * Schema version this build writes (PRAGMA user_version): 6, the kvdiff 0.2.0 schema. The released
- * builds (0.1.0 to 0.1.2) never set it (0). Versions 1 to 5 were written only by unreleased 0.2
- * development builds, so there is no per-version upgrade chain: a database below 6 has every derived
- * field (fingerprints and history hashes, prices, losses, hit rates, legacy compaction downgrades,
- * quarantine, excerpt provenance) recomputed once from its stored bodies, usage and diagnoses, by
+ * Schema version this build writes (PRAGMA user_version): 7, the kvdiff 0.2.0 schema. The released
+ * builds (0.1.0 to 0.1.2) never set it (0). Versions 1 to 6 were written only by unreleased 0.2
+ * development builds, so there is no per-version upgrade chain: a database below 7 has every derived
+ * field (fingerprints, hashed conversation keys and history hashes, prices, losses, hit rates, legacy
+ * compaction downgrades, quarantine, excerpt provenance) recomputed once from its stored bodies, usage and diagnoses, by
  * the same passes a 0.1.x database gets. Those passes are a fixed point over their own output, so a
  * development build's settled rows (including what an earlier migration already transformed) end
  * up exactly as a 0.1.x upgrade leaves them.
  */
-const SCHEMA_VERSION = 6;
+const SCHEMA_VERSION = 7;
 /**
  * Cost and measurement semantics a row was written with (cost_version), versioned apart from the
  * fingerprint: the current dated rate table, failed generations unmeasured, losses only with token
@@ -629,12 +632,13 @@ export class KvStore {
    * of 0.2, or any older build writing into a migrated database) are recomputed from their stored
    * body, history hashes included, so a resumed conversation links to them. A key --heal-cache-key
    * injected (kvdiff-<session>) is never a conversation key. A row without a body keeps its columns
-   * (minus an injected key) and gets fp_version 0: its history cannot be proven. Pages by rowid, a
-   * bounded batch per transaction; each row is marked when done, so an interrupted pass resumes.
+   * (minus an injected key, and with a client key an earlier build stored raw replaced by its hash,
+   * N15) and gets fp_version 0: its history cannot be proven. Pages by rowid, a bounded batch per
+   * transaction; each row is marked when done, so an interrupted pass resumes.
    */
   private recomputeFingerprints(): void {
     const select = this.db.prepare(`
-      SELECT id, session_id, provider, healed, raw_request_body, raw_request_body_gz FROM turns
+      SELECT id, session_id, provider, healed, explicit_key, raw_request_body, raw_request_body_gz FROM turns
       WHERE fp_version IS NULL AND id > ? ORDER BY id LIMIT ${MIGRATION_BATCH}
     `);
     const recomputed = this.db.prepare(`
@@ -642,11 +646,7 @@ export class KvStore {
         previous_response_id = COALESCE(?, previous_response_id), history_hashes = ?, fp_version = ?
       WHERE id = ?
     `);
-    const bodiless = this.db.prepare(`
-      UPDATE turns SET fp_version = 0,
-        explicit_key = CASE WHEN healed = 1 AND explicit_key = 'kvdiff-' || session_id THEN NULL ELSE explicit_key END
-      WHERE id = ?
-    `);
+    const bodiless = this.db.prepare("UPDATE turns SET fp_version = 0, explicit_key = ? WHERE id = ?");
     let after = 0;
     for (;;) {
       const rows = select.all(after) as unknown as Array<{
@@ -654,6 +654,7 @@ export class KvStore {
         session_id: string;
         provider: string;
         healed: number;
+        explicit_key: string | null;
         raw_request_body: string;
         raw_request_body_gz: Uint8Array | null;
       }>;
@@ -662,13 +663,12 @@ export class KvStore {
         for (const r of rows) {
           const body = decodeStoredBody(r.raw_request_body, r.raw_request_body_gz);
           if (body === null || body.length === 0) {
-            bodiless.run(r.id);
+            bodiless.run(storedKeyId(r.explicit_key, r.session_id), r.id);
             continue;
           }
-          const fp = extractConversationFingerprint(r.provider as ProviderKind, Buffer.from(body, "utf8"));
-          const injected = Number(r.healed) === 1 && fp.explicitKey === `kvdiff-${r.session_id}`;
+          const fp = withoutInjectedKey(r.session_id, extractConversationFingerprint(r.provider as ProviderKind, Buffer.from(body, "utf8")));
           recomputed.run(
-            injected ? null : fp.explicitKey,
+            fp.explicitKey,
             fp.firstUserHash,
             fp.systemHash,
             fp.messageCount,
@@ -971,9 +971,10 @@ export class KvStore {
     fingerprint?: ConversationFingerprint,
     options?: { storeBody?: boolean; ttl1h?: boolean }
   ): TurnRecord {
-    const fp =
-      fingerprint ??
-      extractConversationFingerprint(turn.provider, Buffer.from(turn.rawRequestBody, "utf8"));
+    const fp = withoutInjectedKey(
+      turn.sessionId,
+      fingerprint ?? extractConversationFingerprint(turn.provider, Buffer.from(turn.rawRequestBody, "utf8"))
+    );
     // Derived counts are recomputed once from the counters, never trusted from the caller (D05); the
     // same object is priced, persisted, folded into the live aggregate and returned.
     const storedUsage = withEffectivePrompt(turn.usage);
@@ -1109,6 +1110,9 @@ export class KvStore {
    * compaction comparison is resolved before the build with `options.diagnose`, a side-effect free
    * diagnosis of this request against a given baseline (see resolveBaseline). Without it the store
    * cannot judge the candidate, so it uses the ordinary selection: no compaction comparison.
+   * A possible predecessor (no conversation identity links it, H4) is never the baseline: when the
+   * request is structured as an agent's own compaction of it, the built turn gets a note and nothing
+   * else (see possiblePredecessorNote).
    */
   recordTurnAtomic(
     sessionId: string,
@@ -1133,6 +1137,10 @@ export class KvStore {
       // The builder runs once, against the final baseline (S02): a provisional compaction comparison
       // is resolved first with the caller's pure diagnosis, and without one it is not offered.
       const prevTurn = options?.diagnose ? resolveBaseline(selection, options.diagnose) : selection.turn;
+      const note =
+        options?.diagnose && selection.possiblePredecessor && prevTurn === selection.turn
+          ? possiblePredecessorNote(options.diagnose(selection.possiblePredecessor), selection.possiblePredecessor)
+          : null;
       let built = buildTurn(prevTurn, turnIndex);
       // A truncated search is recorded whatever the diagnosis (R10).
       if (selection.searchTruncated) built = { ...built, diagnosis: { ...built.diagnosis, baselineSearchTruncated: true } };
@@ -1153,6 +1161,7 @@ export class KvStore {
           },
         };
       }
+      if (note) built = withPossiblePredecessor(built, note);
       const saved = this.recordTurn(built, fingerprint, options);
       this.db.exec("COMMIT");
       return saved;
@@ -1178,19 +1187,21 @@ export class KvStore {
    * 1. A Responses API continuation (`previous_response_id`) is compared with the turn whose
    *    response has that ID, and with nothing else: an unknown parent is not guessed from another
    *    chain.
-   * 2. Otherwise only turns with the same client cache key qualify (null-safe: a keyed request never
-   *    matches another key's or an unkeyed turn, and back). Keys kvdiff injects are never stored.
+   * 2. Otherwise only turns with the same key qualify (see ConversationFingerprint.explicitKey;
+   *    null-safe: a keyed request never matches another key's or an unkeyed turn, and back). The key
+   *    kvdiff injects is never one (see withoutInjectedKey).
    * 3. Same first user message, no more messages than this request. With one such turn it is the
    *    baseline. With several (concurrent subagents and helpers often share an opener), see
    *    chooseAncestor(): a proven ancestor, or no reliable comparison at all, never the newest guess.
    * 4. A request whose history is shaped like a compaction of the newest turn with the same system
-   *    prompt and the same client conversation key (fewer messages, most of that turn's history
-   *    gone) also gets that turn as a provisional compaction comparison, when the recent turns with
-   *    this system prompt form one chain ("predecessor"; see compactionPredecessor()), even when a
-   *    shorter proven ancestor was found (R03). Without a key nothing links a rewritten history to a
-   *    conversation, so there is no such comparison (H4). It is kept only when the request is an
-   *    agent's continuation of that conversation (see keepsCompactionComparison); otherwise the
-   *    ordinary result stands (D01).
+   *    prompt and the same key (fewer messages, most of that turn's history gone) also gets that
+   *    turn as a provisional compaction comparison, when the key is a conversation identity (a
+   *    recognized session, see identifiesConversation) and the recent turns with this system prompt
+   *    form one chain ("predecessor"; see compactionPredecessor()), even when a shorter proven
+   *    ancestor was found (R03). It is kept only when the request is an agent's continuation of that
+   *    conversation (see keepsCompactionComparison); otherwise the ordinary result stands (D01).
+   *    Under a cache-routing key, no key, or interleaved traffic nothing links a rewritten history
+   *    to a conversation (H4): that turn is only a `possiblePredecessor`, never a comparison.
    * 5. Nothing else: a system prompt shared with another conversation proves nothing (H4). A request
    *    that carries history with no proven parent gets no reliable comparison (unreliableCandidates
    *    0); a single-message request with a new opener is a fresh conversation.
@@ -1214,8 +1225,10 @@ export class KvStore {
   /**
    * The ordinary baseline with the reason one was withheld (`unreliableCandidates`: the number of
    * earlier turns sharing the opener when none could be proven an ancestor of this request, or the
-   * bounded search was truncated, `searchTruncated`), and the provisional compaction comparison of
-   * rule 4 (`compactionCandidate`, relation "predecessor").
+   * bounded search was truncated, `searchTruncated`), the provisional compaction comparison of
+   * rule 4 (`compactionCandidate`, relation "predecessor") and, when there is none, the turn the
+   * request may be a compaction of without proof that it continues its conversation
+   * (`possiblePredecessor`, relation "unproven": material for a note, never a baseline).
    */
   selectBaseline(
     sessionId: string,
@@ -1226,9 +1239,11 @@ export class KvStore {
     turn: TurnRecord | null;
     unreliableCandidates: number | null;
     compactionCandidate: TurnRecord | null;
+    possiblePredecessor: TurnRecord | null;
     /** The opener search stopped at its bound with candidates left unread (R10). */
     searchTruncated: boolean;
   } {
+    fp = withoutInjectedKey(sessionId, fp);
     const startedBefore = opts.startedAtMs !== undefined ? `AND ${STARTED} < ?` : "";
     const startParams: number[] = opts.startedAtMs !== undefined ? [opts.startedAtMs] : [];
     const eligible = `
@@ -1245,11 +1260,13 @@ export class KvStore {
       return row ? hydrateTurn(row) : null;
     };
     let compactionCandidate: TurnRecord | null = null;
+    let possiblePredecessor: TurnRecord | null = null;
     let truncated = false;
     const found = (turn: TurnRecord | null, relation: BaselineRelation) => ({
       turn: turn ? { ...turn, baselineRelation: relation } : null,
       unreliableCandidates: null,
       compactionCandidate,
+      possiblePredecessor,
       searchTruncated: truncated,
     });
 
@@ -1304,16 +1321,17 @@ export class KvStore {
       // so its predecessor is never among the candidates above; a shorter proven ancestor (an earlier
       // turn of the same conversation) must not hide it (R03).
       const pick = this.compactionPredecessor(sessionId, provider, fp, filters, startParams);
-      if (pick && pick.relation === "predecessor" && pick.id !== chosen?.id) {
+      if (pick && pick.id !== chosen?.id) {
         const t = byId(pick.id);
-        compactionCandidate = t ? { ...t, baselineRelation: "predecessor" } : null;
+        if (t && pick.relation === "predecessor") compactionCandidate = { ...t, baselineRelation: "predecessor" };
+        else if (t) possiblePredecessor = { ...t, baselineRelation: "unproven" };
       }
       if (candidates.length > 0) {
         // Behind a truncated search the turns read are not all the candidates: an unseen stronger
         // ancestor or closer edit may exist, so nothing read is a reliable comparison unless the
         // newest candidate decides it on its own (R10).
         if (chosen === null || (truncated && !newestDecides(candidates, fp))) {
-          return { turn: null, unreliableCandidates: candidates.length, compactionCandidate, searchTruncated: truncated };
+          return { turn: null, unreliableCandidates: candidates.length, compactionCandidate, possiblePredecessor, searchTruncated: truncated };
         }
         return found(byId(chosen.id), chosen.relation);
       }
@@ -1321,17 +1339,18 @@ export class KvStore {
 
     // Only a proven ancestor is a comparison (H4): a request that carries history no earlier turn is
     // proven a parent of gets no reliable comparison, never the newest turn with its system prompt.
-    return { turn: null, unreliableCandidates: fp.messageCount > 1 ? 0 : null, compactionCandidate, searchTruncated: false };
+    return { turn: null, unreliableCandidates: fp.messageCount > 1 ? 0 : null, compactionCandidate, possiblePredecessor, searchTruncated: false };
   }
 
   /**
-   * The turn a request that looks like a context compaction should be compared with: the newest
-   * eligible turn with the same system prompt and key, when its history is longer than this request
-   * and most of it is gone here (its stored history hashes against this request's: fewer messages
-   * and at least two of them no longer in front). It is the proven "predecessor" only when the turn
-   * before it with the same system prompt is its ancestor or the turn it compacted, so the recent traffic
-   * with this system prompt is one conversation; otherwise the relation is "unproven" and the
-   * diagnosis keeps ordinary accounting. Rows without comparable history are never used.
+   * The turn a request that looks like a context compaction may continue: the newest eligible turn
+   * with the same system prompt and key, when its history is longer than this request and most of
+   * it is gone here (its stored history hashes against this request's: fewer messages and at least
+   * two of them no longer in front). It is the proven "predecessor" only when the key is a
+   * conversation identity (H4: a cache-routing key or no key links nothing) and the turn before it
+   * with the same system prompt is its ancestor or the turn it compacted, so the recent traffic with
+   * this system prompt is one conversation; otherwise the relation is "unproven" and the turn is
+   * never a baseline. Rows without comparable history are never used.
    */
   private compactionPredecessor(
     sessionId: string,
@@ -1340,9 +1359,7 @@ export class KvStore {
     filters: string,
     startParams: number[]
   ): { id: number; relation: BaselineRelation } | null {
-    // A rewritten history proves nothing about ancestry: only the client's own conversation key
-    // links a compaction to the conversation it continues (H4).
-    if (fp.explicitKey === null || !fp.systemHash || !fp.history || fp.history.kind !== "messages" || fp.messageCount < 1) return null;
+    if (!fp.systemHash || !fp.history || fp.history.kind !== "messages" || fp.messageCount < 1) return null;
     const rows = this.db
       .prepare(`
         SELECT id, turn_index, message_count, history_hashes, break_kind,
@@ -1372,7 +1389,9 @@ export class KvStore {
       // A compaction of q that kept q as its comparison is a link too (a second compaction in one
       // conversation), confirmed or not (see keepsCompactionComparison).
       (p.prev_turn_index !== null && Number(p.prev_turn_index) === Number(q.turn_index) && compactionLink(p.break_kind, p.compaction_json));
-    return { id: Number(p.id), relation: oneChain ? "predecessor" : "unproven" };
+    // A rewritten history proves nothing about ancestry: only a conversation identity links a
+    // compaction to the conversation it continues (H4).
+    return { id: Number(p.id), relation: oneChain && identifiesConversation(fp.explicitKey) ? "predecessor" : "unproven" };
   }
 
   /** The query plan of the opener lookup (rule 3), for checking it stays on an index. */
@@ -1931,6 +1950,66 @@ function compactionLink(kind: string, compactionJson: string | null): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * The key --heal-cache-key injects (`kvdiff-<session id>`) routes the cache of a whole session: it is
+ * never a conversation key, whoever reads the fingerprint (the proxy's own check compares raw values).
+ */
+function withoutInjectedKey(sessionId: string, fp: ConversationFingerprint): ConversationFingerprint {
+  return fp.explicitKey !== null && fp.explicitKey === injectedKeyId(sessionId) ? { ...fp, explicitKey: null } : fp;
+}
+
+function injectedKeyId(sessionId: string): string {
+  return promptCacheKeyId(`kvdiff-${sessionId}`);
+}
+
+/**
+ * The key of a row without a body, in this build's form (N15): an injected key is dropped, a key
+ * already hashed is kept, and a client key an earlier build stored raw is replaced by its hash.
+ */
+function storedKeyId(key: string | null, sessionId: string): string | null {
+  if (key === null || key === `kvdiff-${sessionId}`) return null;
+  const id = /^(?:anthropic-session|prompt-cache-key):[0-9a-f]{32}$/.test(key) ? key : promptCacheKeyId(key);
+  return id === injectedKeyId(sessionId) ? null : id;
+}
+
+/**
+ * The note for a request structured as an agent's own compaction of `candidate` (every structural
+ * check passes) when nothing proves the two belong to one conversation (H4): the compaction facts
+ * with the candidate named, and no claim about the kept part's service, which was judged against a
+ * turn that may be another conversation's. Null when the diagnosis against the candidate shows
+ * anything less than that structure.
+ */
+function possiblePredecessorNote(d: CacheDiagnosis, candidate: TurnRecord): CompactionFacts | null {
+  const c = d.compaction;
+  if (!c || c.confidence !== "possible" || !c.evidenceGaps || !c.evidenceGaps.includes("baseline_not_proven")) return null;
+  if (c.evidenceGaps.some((g) => g !== "baseline_not_proven" && g !== "prefix_not_served")) return null;
+  const { prefixService: _judgedAgainstCandidate, ...facts } = c;
+  return { ...facts, evidenceGaps: ["baseline_not_proven"], recacheUsd: null, expected: false, predecessorTurnIndex: candidate.turnIndex };
+}
+
+/**
+ * Adds a possible-predecessor note to a built turn. The turn keeps its own comparison; with none
+ * (FIRST_TURN) its zero loss was never measured against the conversation it may continue, so the
+ * loss becomes unknown instead of a recorded $0. A turn whose own diagnosis already carries
+ * compaction facts, or whose usage was not measured, is left as built.
+ */
+function withPossiblePredecessor(turn: NewTurn, note: CompactionFacts): NewTurn {
+  const d = turn.diagnosis;
+  if (d.compaction || d.kind === "USAGE_UNAVAILABLE") return turn;
+  const notCompared = d.kind === "FIRST_TURN";
+  const text =
+    ` Possibly a context compaction of turn #${note.predecessorTurnIndex} (${note.messagesBefore} → ${note.messagesAfter} messages): ` +
+    "the request is structured like one, but no conversation identity links it to that turn (they share a system prompt and " +
+    "at most a cache-routing key), so it is not compared with it" +
+    (notCompared
+      ? " and no loss is counted: a loss on the unchanged tools and system prompt, if there was one, is unmeasured."
+      : "; the comparison above stands.");
+  return {
+    ...turn,
+    diagnosis: { ...d, compaction: note, summary: d.summary + text, ...(notCompared ? { wastedUsd: null } : {}) },
+  };
 }
 
 /**

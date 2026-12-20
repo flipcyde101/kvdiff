@@ -3,6 +3,7 @@ import { KvStore } from "../src/store.js";
 import { diagnoseCacheBreak } from "../src/diff/diagnose.js";
 import { extractConversationFingerprint } from "../src/diff/thread.js";
 import type { ProviderKind, TokenUsage, TurnRecord } from "../src/types.js";
+import { SESSION_A, claudeCodeMetadata } from "./helpers/claude-code.js";
 
 /**
  * R03 (third review): live recording must find a compaction's real predecessor, which has more
@@ -55,8 +56,13 @@ function record(store: KvStore, provider: ProviderKind, model: string, body: unk
   );
 }
 
-/** The client's own conversation key: the only link from a rewritten history to its conversation (H4). */
-const KEYED = { prompt_cache_key: "conv-1" };
+/**
+ * The conversation identity: Claude Code's session, the only link from a rewritten history to its
+ * conversation. Seventh review, H4: these fixtures sent prompt_cache_key "conv-1", which routes a
+ * cache and links nothing; the Codex fixture below keeps it and is no longer compared.
+ */
+const KEYED = { metadata: claudeCodeMetadata(SESSION_A) };
+const ROUTED = { prompt_cache_key: "conv-1" };
 
 function newStore(): KvStore {
   const store = new KvStore(":memory:");
@@ -89,23 +95,29 @@ describe("Codex Responses compaction through recordTurnAtomic (1 → 31 → 1 it
     ],
   };
 
-  it("compares the compacted request with the 31-item turn and confirms the compaction", () => {
+  it("finds the 31-item turn as the possible predecessor; under a prompt_cache_key alone it is a note, not a comparison", () => {
+    // Seventh review, H4: this fixture used to be compared with the 31-item turn and confirmed as
+    // COMPACTED. Its only link is a prompt_cache_key, which routes a cache and may serve another
+    // conversation, so the turn is still found (R03) but nothing is attributed to it.
     const store = newStore();
-    record(store, "openai", model, { ...KEYED, model, instructions, tools, input: [task] }, {
+    record(store, "openai", model, { ...ROUTED, model, instructions, tools, input: [task] }, {
       inputTokens: 3_000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 100, totalPromptTokens: 3_000,
     }, "/v1/responses");
-    const t2 = record(store, "openai", model, { ...KEYED, model, instructions, tools, input: [task, ...work] }, {
+    const t2 = record(store, "openai", model, { ...ROUTED, model, instructions, tools, input: [task, ...work] }, {
       inputTokens: 1_000, cacheReadTokens: 60_000, cacheWriteTokens: 0, outputTokens: 300, totalPromptTokens: 61_000,
     }, "/v1/responses");
     // The summary is longer than the original task: neither fewer bytes nor a shorter prompt than turn 1.
-    const t3 = record(store, "openai", model, { ...KEYED, model, instructions, tools, input: [summary] }, {
+    const t3 = record(store, "openai", model, { ...ROUTED, model, instructions, tools, input: [summary] }, {
       inputTokens: 2_300, cacheReadTokens: 2_048, cacheWriteTokens: 0, outputTokens: 200, totalPromptTokens: 4_348,
     }, "/v1/responses");
-    expect(t3.diagnosis.prevTurnIndex).toBe(t2.turnIndex);
-    expect(t3.diagnosis.kind).toBe("COMPACTED");
-    expect(t3.diagnosis.compaction).toMatchObject({ messagesBefore: 31, messagesAfter: 1, keptMessages: 0, confidence: "confirmed" });
+    expect(t3.diagnosis.prevTurnIndex).toBeNull();
+    expect(t3.diagnosis.kind).toBe("FIRST_TURN");
+    expect(t3.diagnosis.compaction).toMatchObject({
+      messagesBefore: 31, messagesAfter: 1, keptMessages: 0, confidence: "possible", evidenceGaps: ["baseline_not_proven"],
+      predecessorTurnIndex: t2.turnIndex,
+    });
     const s = store.getSessionSummary("s")!;
-    expect(s).toMatchObject({ breakCount: 0, compactionCount: 1 });
+    expect(s).toMatchObject({ breakCount: 0, compactionCount: 0, totalWastedTokens: 0 });
   });
 });
 

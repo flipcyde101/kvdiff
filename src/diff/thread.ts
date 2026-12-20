@@ -2,6 +2,13 @@ import { createHash } from "node:crypto";
 import type { ProviderKind } from "../types.js";
 
 export interface ConversationFingerprint {
+  /**
+   * What partitions this request's comparisons, always a namespaced hash (never a client's raw
+   * value, N15): `anthropic-session:<32 hex>` for a recognized conversation identity (Claude Code's
+   * session, with the client's cache key folded in when it sends one), `prompt-cache-key:<32 hex>`
+   * for a client `prompt_cache_key` alone (a cache-routing key, not an identity: see
+   * identifiesConversation), else null.
+   */
   explicitKey: string | null;
   firstUserHash: string | null;
   systemHash: string | null;
@@ -22,7 +29,7 @@ export interface ConversationFingerprint {
  * Version of the fingerprint and history-hash algorithm. Stored per row (fp_version); a row written
  * by another version, or by an older build into a migrated database, is recomputed from its body.
  */
-export const FINGERPRINT_VERSION = 3;
+export const FINGERPRINT_VERSION = 4;
 
 /**
  * Comparable history of a request:
@@ -124,6 +131,8 @@ const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 /** Claude Code's `metadata.user_id`: `user_<64 hex>_account_<uuid or empty>_session_<uuid>`, whole. */
 const CLAUDE_CODE_USER_ID = new RegExp(`^user_[0-9a-f]{64}_account_(?:${UUID})?_session_(${UUID})$`, "i");
 const SESSION_UUID = new RegExp(`^${UUID}$`, "i");
+const SESSION_NAMESPACE = "anthropic-session:";
+const CACHE_KEY_NAMESPACE = "prompt-cache-key:";
 
 /**
  * Conversation key of an Anthropic Messages request from Claude Code's `metadata.user_id`, which
@@ -154,7 +163,43 @@ export function anthropicSessionKey(metadata: unknown): string | null {
   }
   if (session === null) return null;
   const digest = createHash("sha256").update(`kvdiff:anthropic-session:${session.toLowerCase()}`, "utf8").digest("hex");
-  return `anthropic-session:${digest.slice(0, 32)}`;
+  return `${SESSION_NAMESPACE}${digest.slice(0, 32)}`;
+}
+
+/**
+ * The stored form of a client's `prompt_cache_key`: `prompt-cache-key:` + 32 hex of SHA-256 of the
+ * trimmed value. Clients put user, tenant and repository names in that key, so the raw value never
+ * reaches the database (N15); the namespace keeps a client value out of the session namespace.
+ */
+export function promptCacheKeyId(clientKey: string): string {
+  const digest = createHash("sha256").update(`kvdiff:prompt-cache-key:${clientKey.trim()}`, "utf8").digest("hex");
+  return `${CACHE_KEY_NAMESPACE}${digest.slice(0, 32)}`;
+}
+
+/**
+ * Whether a fingerprint key names one conversation (a recognized session identity), so a rewritten
+ * history may be linked to the turn it compacted. A client `prompt_cache_key` routes a cache and can
+ * be shared by a user's or a tenant's every conversation: it partitions ordinary comparisons, which
+ * also need a proven ancestor, but links nothing on its own (H4).
+ */
+export function identifiesConversation(key: string | null | undefined): boolean {
+  return typeof key === "string" && /^anthropic-session:[0-9a-f]{32}$/.test(key);
+}
+
+/**
+ * The fingerprint key of a request (see ConversationFingerprint.explicitKey). A recognized session
+ * is always part of it, so two sessions never match whatever cache key they share, and a client
+ * cache key sent with it still partitions within the session: a difference in either is a veto.
+ */
+function conversationKey(provider: ProviderKind, parsed: Record<string, unknown>): string | null {
+  const clientKey =
+    typeof parsed.prompt_cache_key === "string" && parsed.prompt_cache_key.trim().length > 0
+      ? promptCacheKeyId(parsed.prompt_cache_key)
+      : null;
+  const session = provider === "anthropic" ? anthropicSessionKey(parsed.metadata) : null;
+  if (session === null || clientKey === null) return session ?? clientKey;
+  const digest = createHash("sha256").update(`kvdiff:session+cache-key:${session}:${clientKey}`, "utf8").digest("hex");
+  return `${SESSION_NAMESPACE}${digest.slice(0, 32)}`;
 }
 
 /**
@@ -194,12 +239,7 @@ export function extractConversationFingerprint(
     return { explicitKey: null, firstUserHash: null, systemHash: null, messageCount: 0 };
   }
 
-  const clientKey =
-    typeof parsed.prompt_cache_key === "string" && parsed.prompt_cache_key.trim().length > 0
-      ? parsed.prompt_cache_key.trim()
-      : null;
-  // The client's conversation key; Claude Code sends none to Anthropic, so its session stands in.
-  const explicitKey = clientKey ?? (provider === "anthropic" ? anthropicSessionKey(parsed.metadata) : null);
+  const explicitKey = conversationKey(provider, parsed);
 
   if (provider === "anthropic") {
     const systemHash =
