@@ -55,8 +55,8 @@ export function mergeSessions<S extends { id: string; turnCount: number }>(snaps
  * M16: whether a sessions snapshot overlapped live updates in a way the merge cannot order. A live
  * session the snapshot does not list may be new, or may have been deleted after the update; a live
  * session whose turn count differs from the snapshot's may be newer, or a replaced session that
- * reused the ID. Turn counts cannot tell these apart, so the caller refreshes once more, and that
- * follow-up snapshot (taken after the overlap) is the authority.
+ * reused the ID. Turn counts cannot tell these apart, so the caller refreshes again (see
+ * `createReconcileScheduler`) until a snapshot has no ambiguous overlap; that one is the authority.
  */
 export function sessionsNeedFollowUp<S extends { id: string; turnCount: number }>(snapshot: S[], liveDuringRequest: S[]): boolean {
   const byId = new Map(snapshot.map((s) => [s.id, s]));
@@ -151,6 +151,50 @@ export function createTurnsLoader(
     cancel() {
       inflight?.abort();
       inflight = null;
+    },
+  };
+}
+
+export interface ReconcileScheduler {
+  /** A completed refresh was ambiguous: run one more, unless one is already scheduled. */
+  ambiguous(): void;
+  /** A completed refresh was unambiguous: the next ambiguity starts from the base delay again. */
+  settled(): void;
+  /** Drop a scheduled run (on unmount). */
+  cancel(): void;
+}
+
+/**
+ * M16: coalesced reconciliation of the session list. Every completed refresh that is still
+ * ambiguous (see `sessionsNeedFollowUp`), a follow-up included, schedules one more refresh; requests
+ * while one is pending are coalesced into it. Consecutive ambiguous refreshes back off (base, x2,
+ * x4, ... up to `maxDelayMs`) so sustained activity does not turn into a refresh loop, and an
+ * unambiguous refresh resets the backoff.
+ */
+export function createReconcileScheduler(
+  run: () => void,
+  opts: { baseDelayMs?: number; maxDelayMs?: number } = {}
+): ReconcileScheduler {
+  const base = opts.baseDelayMs ?? 250;
+  const max = opts.maxDelayMs ?? 10_000;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let streak = 0;
+  return {
+    ambiguous() {
+      if (timer !== null) return;
+      const delay = Math.min(max, base * 2 ** streak);
+      streak++;
+      timer = setTimeout(() => {
+        timer = null;
+        run();
+      }, delay);
+    },
+    settled() {
+      streak = 0;
+    },
+    cancel() {
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
     },
   };
 }

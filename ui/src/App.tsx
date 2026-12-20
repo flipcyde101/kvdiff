@@ -12,11 +12,13 @@ import { DiffInspector } from "./DiffInspector.js";
 import { shouldScrollToInspector } from "./layout.js";
 import { startRecoveryProbe } from "./recoveryProbe.js";
 import {
+  createReconcileScheduler,
   createTurnsLoader,
   EMPTY_TURNS_VIEW,
   mergeSessions,
   sessionsNeedFollowUp,
   turnsFor,
+  type ReconcileScheduler,
   type SessionTurnsView,
   type TurnsLoader,
 } from "./sessionTurns.js";
@@ -86,23 +88,28 @@ export function App() {
   const scrollToInspectorPending = useRef(false);
   const streamWasDown = useRef(false);
 
-  const loadAll = async (preserveSelection = true, followUp = false): Promise<void> => {
+  // M16: an ambiguous refresh (follow-ups included) schedules a coalesced one, with backoff.
+  const reconcileRef = useRef<ReconcileScheduler | null>(null);
+  if (!reconcileRef.current) reconcileRef.current = createReconcileScheduler(() => void loadAll(true));
+  const reconcile = reconcileRef.current;
+
+  const loadAll = async (preserveSelection = true): Promise<void> => {
     sessionsRequest.current?.abort();
     const ctrl = new AbortController();
     sessionsRequest.current = ctrl;
     const liveDuring = new Map<string, SessionSummary>();
     liveSessionsDuringRequest.current = liveDuring;
     setRefreshing(true);
-    // M16: set when live updates overlapped this snapshot ambiguously; one follow-up refresh then
-    // settles deletions and reused session IDs (a follow-up never schedules another).
-    let refreshAgain = false;
+    // M16: set when live updates overlapped this snapshot ambiguously (deletions, reused session
+    // IDs); another refresh is then scheduled, and so on until a snapshot is unambiguous.
+    let ambiguous: boolean | null = null;
     try {
       const snapshot = await fetchSessions(ctrl.signal);
       if (sessionsRequest.current !== ctrl) return;
       // An older snapshot must not undo totals a live event already showed.
       const live = [...liveDuring.values()];
       const list = mergeSessions(snapshot, live);
-      refreshAgain = !followUp && sessionsNeedFollowUp(snapshot, live);
+      ambiguous = sessionsNeedFollowUp(snapshot, live);
       if (liveSessionsDuringRequest.current === liveDuring) liveSessionsDuringRequest.current = null;
       setErrorMsg(null);
       setSessions(list);
@@ -146,7 +153,8 @@ export function App() {
         sessionsRequest.current = null;
         setLoaded(true);
         setRefreshing(false);
-        if (refreshAgain && !ctrl.signal.aborted) void loadAll(true, true);
+        if (ambiguous === true && !ctrl.signal.aborted) reconcile.ambiguous();
+        else if (ambiguous === false) reconcile.settled();
       }
     }
   };
@@ -203,6 +211,7 @@ export function App() {
       clearInterval(timer);
       unsubscribe();
       loader.cancel();
+      reconcile.cancel();
       sessionsRequest.current?.abort();
     };
   }, []);
