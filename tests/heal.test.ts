@@ -283,8 +283,9 @@ describe("N4: timestamp matching walks the request once", () => {
       counts[n] = { arrays: jsonSpanReadCounts.arrays, objects: jsonSpanReadCounts.objects };
     }
     // arrays: a constant number of reads; objects: linear in the parts, never quadratic
+    // (one validation pass over the system parts, H8, then the two walks)
     expect(counts[800].arrays).toBe(counts[50].arrays);
-    expect(counts[800].objects).toBeLessThanOrEqual(2 * 800 + 20);
+    expect(counts[800].objects).toBeLessThanOrEqual(3 * 800 + 20);
   });
 
   it("walks leading OpenAI system messages once", () => {

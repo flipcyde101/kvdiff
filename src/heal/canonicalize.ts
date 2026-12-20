@@ -5,6 +5,7 @@ import {
   hasDuplicateKeys,
   isArrayAt,
   isObjectAt,
+  isStringAt,
   readArray,
   readObject,
   readString,
@@ -220,47 +221,198 @@ function defaultOperation(provider: ProviderKind, root: JsonObjectSpans): HealOp
   return findMember(root, "messages") ? "openai.chat" : "openai.responses";
 }
 
-/** Whether `span` is an object whose member `key` is a JSON string. */
-function hasStringMember(buf: Buffer, span: JsonSpan, key: string): boolean {
-  if (!isObjectAt(buf, span)) return false;
-  const value = findMember(readObject(buf, span.start), key)?.value;
-  return value !== undefined && readString(buf, value) !== undefined;
+/** Prefix of the heal note recorded on a turn whose request kvdiff left alone (H8). */
+export const HEAL_SKIPPED_PREFIX = "heal skipped: ";
+
+/*
+ * H8: an ALLOWLIST of request shapes. Healing runs only when every field it can touch (the tool
+ * list, the system prompt strings, the root object) and the containers around them (messages and
+ * their contents, input items, Gemini contents and parts) match the operation's known schema. One
+ * unrecognised element anywhere in those containers stops EVERY transformation (tool sorting,
+ * timestamp pinning and key injection alike), and the reason is returned so the turn can record
+ * it. Reasons name only fixed schema keys and array indexes, never request text.
+ */
+
+const ANTHROPIC_ROLES = new Set(["user", "assistant"]);
+const CHAT_ROLES = new Set(["system", "developer", "user", "assistant", "tool", "function"]);
+const RESPONSES_ROLES = new Set(["user", "assistant", "system", "developer"]);
+
+const isNullAt = (buf: Buffer, span: JsonSpan): boolean => buf[span.start] === 0x6e; // n(ull)
+const stringAt = (buf: Buffer, span: JsonSpan | undefined): string | undefined =>
+  span !== undefined && isStringAt(buf, span) ? readString(buf, span) : undefined;
+const memberOf = (obj: JsonObjectSpans, key: string): JsonSpan | undefined => findMember(obj, key)?.value;
+
+/** Array elements of `span`, or null when it is not an array. */
+function arrayElements(buf: Buffer, span: JsonSpan | undefined): JsonSpan[] | null {
+  return span !== undefined && isArrayAt(buf, span) ? readArray(buf, span.start).elements : null;
 }
 
-/**
- * True when the body has the request shape of `operation` (see HealOperation), down to its
- * elements: every chat / Messages message is an object with a string `role`, every Responses input
- * item an object with a string `role` or `type`, every Gemini content an object. Anything else is
- * a payload kvdiff does not know, and it is forwarded byte-for-byte.
- */
-function hasOperationShape(buf: Buffer, root: JsonObjectSpans, operation: HealOperation): boolean {
-  const member = (key: string) => findMember(root, key)?.value;
-  const elements = (span: JsonSpan | undefined) => (span !== undefined && isArrayAt(buf, span) ? readArray(buf, span.start).elements : null);
+/** Null when `span` is an array of objects that each carry a string `type` (typed content parts). */
+function typedPartsProblem(buf: Buffer, span: JsonSpan, path: string): string | null {
+  const parts = arrayElements(buf, span);
+  if (parts === null) return `${path} is not a string or a list of typed parts`;
+  for (let i = 0; i < parts.length; i++) {
+    if (!isObjectAt(buf, parts[i])) return `${path}[${i}] is not an object`;
+    const part = readObject(buf, parts[i].start);
+    const type = stringAt(buf, memberOf(part, "type"));
+    if (type === undefined) return `${path}[${i}] has no string type`;
+    const text = memberOf(part, "text");
+    if (type === "text" && (text === undefined || !isStringAt(buf, text))) return `${path}[${i}] text part has no string text`;
+  }
+  return null;
+}
+
+/** Null when `span` is a message content kvdiff knows: a string or typed parts (or null where allowed). */
+function contentProblem(buf: Buffer, span: JsonSpan | undefined, path: string, nullable: boolean): string | null {
+  if (span === undefined || isNullAt(buf, span)) return nullable ? null : `${path} is missing`;
+  if (isStringAt(buf, span)) return null;
+  return typedPartsProblem(buf, span, path);
+}
+
+/** Null when `span` (a message or input item) is an object with a role kvdiff knows and a known content. */
+function messageProblem(buf: Buffer, span: JsonSpan, path: string, roles: Set<string>, nullableAssistant: boolean): string | null {
+  if (!isObjectAt(buf, span)) return `${path} is not an object`;
+  const msg = readObject(buf, span.start);
+  const role = stringAt(buf, memberOf(msg, "role"));
+  if (role === undefined) return `${path} has no string role`;
+  if (!roles.has(role)) return `${path} has an unsupported role`;
+  return contentProblem(buf, memberOf(msg, "content"), `${path}.content`, nullableAssistant && role === "assistant");
+}
+
+/** Null when Gemini `span` is a Content object: optional string role, `parts` a list of objects. */
+function geminiContentProblem(buf: Buffer, span: JsonSpan, path: string): string | null {
+  if (!isObjectAt(buf, span)) return `${path} is not an object`;
+  const content = readObject(buf, span.start);
+  const role = memberOf(content, "role");
+  if (role !== undefined && !isStringAt(buf, role)) return `${path}.role is not a string`;
+  const parts = arrayElements(buf, memberOf(content, "parts"));
+  if (parts === null) return `${path}.parts is not a list`;
+  for (let i = 0; i < parts.length; i++) {
+    if (!isObjectAt(buf, parts[i])) return `${path}.parts[${i}] is not an object`;
+    const text = memberOf(readObject(buf, parts[i].start), "text");
+    if (text !== undefined && !isStringAt(buf, text)) return `${path}.parts[${i}].text is not a string`;
+  }
+  return null;
+}
+
+/** Null when every element of the operation's conversation container has a supported shape. */
+function conversationProblem(buf: Buffer, root: JsonObjectSpans, operation: HealOperation): string | null {
+  const member = (key: string) => memberOf(root, key);
   switch (operation) {
     case "anthropic.messages":
     case "openai.chat": {
-      const messages = elements(member("messages"));
-      return messages !== null && messages.every((el) => hasStringMember(buf, el, "role"));
+      const messages = arrayElements(buf, member("messages"));
+      if (messages === null) return "messages is not a list";
+      const anthropic = operation === "anthropic.messages";
+      for (let i = 0; i < messages.length; i++) {
+        const p = messageProblem(buf, messages[i], `messages[${i}]`, anthropic ? ANTHROPIC_ROLES : CHAT_ROLES, !anthropic);
+        if (p) return p;
+      }
+      if (anthropic) {
+        const system = member("system");
+        if (system !== undefined && !isStringAt(buf, system)) {
+          const p = typedPartsProblem(buf, system, "system");
+          if (p) return p;
+        }
+      }
+      return null;
     }
     case "openai.responses": {
+      const instructions = member("instructions");
+      if (instructions !== undefined && !isNullAt(buf, instructions) && !isStringAt(buf, instructions)) {
+        return "instructions is not a string";
+      }
       const input = member("input");
-      if (input === undefined) return false;
-      if (buf[input.start] === 0x22) return true;
-      const items = elements(input);
-      return items !== null && items.every((el) => hasStringMember(buf, el, "role") || hasStringMember(buf, el, "type"));
+      if (input === undefined) return "input is missing";
+      if (isStringAt(buf, input)) return null;
+      const items = arrayElements(buf, input);
+      if (items === null) return "input is not a string or a list";
+      for (let i = 0; i < items.length; i++) {
+        if (!isObjectAt(buf, items[i])) return `input[${i}] is not an object`;
+        const item = readObject(buf, items[i].start);
+        if (memberOf(item, "role") !== undefined) {
+          const p = messageProblem(buf, items[i], `input[${i}]`, RESPONSES_ROLES, false);
+          if (p) return p;
+        } else if (stringAt(buf, memberOf(item, "type")) === undefined) {
+          return `input[${i}] has no string role or type`;
+        }
+      }
+      return null;
     }
     case "gemini.generateContent": {
-      const contents = elements(member("contents"));
-      return contents !== null && contents.every((el) => isObjectAt(buf, el));
+      const contents = arrayElements(buf, member("contents"));
+      if (contents === null) return "contents is not a list";
+      for (let i = 0; i < contents.length; i++) {
+        const p = geminiContentProblem(buf, contents[i], `contents[${i}]`);
+        if (p) return p;
+      }
+      for (const key of ["systemInstruction", "system_instruction"]) {
+        const si = member(key);
+        if (si === undefined) continue;
+        const p = geminiContentProblem(buf, si, key);
+        if (p) return p;
+      }
+      return null;
     }
     default:
-      return false;
+      return "this operation has no supported healing";
   }
 }
 
-/** A tool definition kvdiff can sort: an object with a non-empty name (`name` or `function.name`). */
-function isNamedDefinition(buf: Buffer, el: JsonSpan): boolean {
-  return isObjectAt(buf, el) && sortKeyOf(buf, el) !== "";
+/**
+ * The tool list's shape: `problem` when any element is not a valid definition for the operation
+ * (healing stops entirely), else whether the list may be sorted. A valid built-in tool (`{"type":
+ * "web_search"}`) keeps the list as sent without blocking other healing.
+ */
+function toolsShape(buf: Buffer, root: JsonObjectSpans, provider: ProviderKind, operation: HealOperation): { problem: string | null; sortable: boolean } {
+  const toolsSpan = memberOf(root, "tools");
+  if (toolsSpan === undefined) return { problem: null, sortable: false };
+  const tools = arrayElements(buf, toolsSpan);
+  if (tools === null) return { problem: "tools is not a list", sortable: false };
+  let sortable = tools.length > 0;
+  for (let i = 0; i < tools.length; i++) {
+    const path = `tools[${i}]`;
+    if (!isObjectAt(buf, tools[i])) return { problem: `${path} is not an object`, sortable: false };
+    const tool = readObject(buf, tools[i].start);
+    if (provider === "gemini") {
+      for (const declKey of ["functionDeclarations", "function_declarations"]) {
+        const declSpan = memberOf(tool, declKey);
+        if (declSpan === undefined) continue;
+        const decls = arrayElements(buf, declSpan);
+        if (decls === null) return { problem: `${path}.${declKey} is not a list`, sortable: false };
+        for (let j = 0; j < decls.length; j++) {
+          if (!isObjectAt(buf, decls[j]) || !stringAt(buf, memberOf(readObject(buf, decls[j].start), "name"))) {
+            return { problem: `${path}.${declKey}[${j}] has no name`, sortable: false };
+          }
+        }
+      }
+      continue;
+    }
+    const typeSpan = memberOf(tool, "type");
+    if (typeSpan !== undefined && !isStringAt(buf, typeSpan)) return { problem: `${path}.type is not a string`, sortable: false };
+    const type = stringAt(buf, typeSpan);
+    if (operation === "anthropic.messages") {
+      if (!stringAt(buf, memberOf(tool, "name"))) return { problem: `${path} has no name`, sortable: false };
+      const cc = memberOf(tool, "cache_control");
+      if (cc !== undefined && !isObjectAt(buf, cc)) return { problem: `${path}.cache_control is not an object`, sortable: false };
+      continue;
+    }
+    // OpenAI Chat Completions and Responses: every tool has a string type.
+    if (type === undefined) return { problem: `${path} has no string type`, sortable: false };
+    if (type !== "function") {
+      sortable = false; // a built-in tool: valid, but the list is kept as sent
+      continue;
+    }
+    if (operation === "openai.chat") {
+      const fn = memberOf(tool, "function");
+      if (fn === undefined || !isObjectAt(buf, fn) || !stringAt(buf, memberOf(readObject(buf, fn.start), "name"))) {
+        return { problem: `${path}.function has no name`, sortable: false };
+      }
+    } else if (!stringAt(buf, memberOf(tool, "name"))) {
+      return { problem: `${path} has no name`, sortable: false };
+    }
+  }
+  return { problem: null, sortable };
 }
 
 export interface HealOptions {
@@ -482,25 +634,30 @@ export function healRequestPayload(
   provider: ProviderKind,
   rawBody: Buffer,
   options?: HealOptions
-): { body: Buffer; changes: string[] } {
+): { body: Buffer; changes: string[]; skipped?: string } {
   const unchanged = { body: rawBody, changes: [] as string[] };
+  const skip = (reason: string) => ({ ...unchanged, skipped: reason });
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawBody.toString("utf8"));
   } catch {
-    return unchanged;
+    return skip("body is not JSON");
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return unchanged;
+    return skip("body is not a JSON object");
   }
 
   try {
     const root = readObject(rawBody, skipWs(rawBody, 0));
     // The upstream's choice between duplicate keys is not ours to second-guess
-    if (hasDuplicateKeys(root)) return unchanged;
+    if (hasDuplicateKeys(root)) return skip("body has duplicate keys");
 
     const operation = options?.operation ?? defaultOperation(provider, root);
-    if (!hasOperationShape(rawBody, root, operation)) return unchanged;
+    // H8: validate every relevant element before any mutation is queued.
+    const problem = conversationProblem(rawBody, root, operation);
+    if (problem) return skip(problem);
+    const tools = toolsShape(rawBody, root, provider, operation);
+    if (tools.problem) return skip(tools.problem);
 
     const edits: ByteEdit[] = [];
     const changes: string[] = [];
@@ -508,25 +665,19 @@ export function healRequestPayload(
     const toolsMember = findMember(root, "tools");
     if (options?.sortTools !== false && toolsMember && isArrayAt(rawBody, toolsMember.value)) {
       const toolsArr = readArray(rawBody, toolsMember.value.start);
-      // Every tool must be an object (a definition); anything else is not a shape kvdiff sorts.
-      // Gemini tool entries hold the declarations; elsewhere each tool needs its own name, so a
-      // built-in tool (`{"type":"web_search"}`) keeps the list as sent.
-      const sortable =
-        provider === "gemini"
-          ? toolsArr.elements.every((el) => isObjectAt(rawBody, el))
-          : toolsArr.elements.every((el) => isNamedDefinition(rawBody, el));
-      if (toolsArr.elements.length > 0 && sortable) {
+      // Validated above: every tool is a definition of the operation. Gemini groups are sorted one
+      // by one; elsewhere the list is sorted only when every tool is a named function (a built-in
+      // tool such as `{"type":"web_search"}` keeps the list as sent).
+      if (provider === "gemini" || tools.sortable) {
         if (provider === "gemini") {
           let declCount = 0;
           for (const entry of toolsArr.elements) {
-            if (!isObjectAt(rawBody, entry)) continue;
             const block = readObject(rawBody, entry.start);
             for (const declKey of ["functionDeclarations", "function_declarations"]) {
               const decls = findMember(block, declKey);
-              if (!decls || !isArrayAt(rawBody, decls.value)) continue;
+              if (!decls) continue;
               const declArr = readArray(rawBody, decls.value.start);
               if (declArr.elements.length === 0) continue;
-              if (!declArr.elements.every((el) => isNamedDefinition(rawBody, el))) continue;
               const bytes = reorderPlain(rawBody, declArr);
               if (bytes) {
                 edits.push({ start: declArr.start, end: declArr.end, bytes });
@@ -571,6 +722,6 @@ export function healRequestPayload(
     JSON.parse(body.toString("utf8")); // defensive: never forward something we broke
     return { body, changes };
   } catch {
-    return unchanged;
+    return skip("body could not be read safely");
   }
 }

@@ -23,7 +23,7 @@ import type { StreamOutcome } from "../providers/anthropic.js";
 import { extractGeminiModel } from "../providers/gemini.js";
 import { cacheTtlMs, cacheTtlPolicy, diagnoseCacheBreak } from "../diff/diagnose.js";
 import { extractConversationFingerprint } from "../diff/thread.js";
-import { acceptsPromptCacheKey, healOperationForRoute, healRequestPayload } from "../heal/canonicalize.js";
+import { acceptsPromptCacheKey, HEAL_SKIPPED_PREFIX, healOperationForRoute, healRequestPayload } from "../heal/canonicalize.js";
 import { createUsageAccumulator, StreamingUsageSseParser } from "./sse.js";
 import { extractResponseId } from "../providers/response-id.js";
 import {
@@ -1478,9 +1478,9 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
         }
         const cacheKey = opts.healCacheKey && acceptsPromptCacheKey(provider, pathname) ? `kvdiff-${sessionId}` : undefined;
         const operation = healOperationForRoute(provider, generationPath(pathname, opts.routePrefix));
-        const healRes =
+        const healRes: { body: Buffer; changes: string[]; skipped?: string } =
           operation === null
-            ? { body: inspectReqBuf, changes: [] as string[] }
+            ? { body: inspectReqBuf, changes: [], skipped: "this route has no supported healing" }
             : healRequestPayload(provider, inspectReqBuf, {
                 operation,
                 // Explicit: the helper's own default sorts tools, which only --heal may enable.
@@ -1497,6 +1497,9 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
           if (cacheKey && healRes.changes.some((c) => c.startsWith("injected stable prompt_cache_key"))) {
             injectedCacheKey = cacheKey;
           }
+        } else if (healRes.skipped) {
+          // H8: forwarded byte-for-byte; the turn says why (fixed schema words and indexes only).
+          healChanges = [`${HEAL_SKIPPED_PREFIX}${healRes.skipped}`];
         }
       }
 

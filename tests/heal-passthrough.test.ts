@@ -222,7 +222,8 @@ describe("H8: healing only touches supported generation requests", () => {
   });
 
   it("healRequestPayload honours the operation it is given", () => {
-    const chatShaped = Buffer.from('{"model":"gpt-5","tools":[{"name":"z"},{"name":"a"}],"messages":[]}', "utf8");
+    // Valid Chat Completions tools (round 4, H8: a tool without `type` is not one, and is never healed)
+    const chatShaped = Buffer.from('{"model":"gpt-5","tools":[{"type":"function","function":{"name":"z"}},{"type":"function","function":{"name":"a"}}],"messages":[]}', "utf8");
     expect(healRequestPayload("openai", chatShaped, { operation: "openai.completions", cacheKey: "k" }).changes).toEqual([]);
     // a chat-shaped body is not a Responses request: nothing is transformed
     expect(healRequestPayload("openai", chatShaped, { operation: "openai.responses", cacheKey: "k" }).changes).toEqual([]);
