@@ -262,13 +262,6 @@ export function usageBar(u: Usage): { known: boolean; read: number; write: numbe
   return { known: true, read: u.cacheReadTokens / total, write: u.cacheWriteTokens / total, uncached: u.inputTokens / total };
 }
 
-/** Whether the counters needed to measure this turn's cache were reported. */
-function cacheMeasured(t: TurnSummary): boolean {
-  if (t.diagnosis.kind === "USAGE_UNAVAILABLE") return false;
-  const r = reportedCounters(t.usage);
-  return r.prompt && r.cacheRead && r.cacheWrite;
-}
-
 /** Inspector loss figure: dollars, re-read tokens, "none" for a measured zero, else "unknown". */
 export function turnLossLabel(t: TurnSummary): string {
   const figure = lossFigure(t);
@@ -284,7 +277,10 @@ function lossFigure(t: TurnSummary): string {
     const time = typeof d.wastedMs === "number" && d.wastedMs > 0 ? ` · ${formatSeconds(d.wastedMs)}` : "";
     return `${formatTokens(tokens)} tok${price}${time}`;
   }
-  if (d.wastedUsd === 0 || cacheMeasured(t)) return "none";
+  // H3: "none" only for a loss that was measured as zero (dollars or re-read tokens recorded as 0).
+  // Complete prompt counters alone do not say a loss was measured: an absent figure is unknown.
+  if (d.kind === "USAGE_UNAVAILABLE") return "unknown";
+  if (d.wastedUsd === 0 || d.wastedTokens === 0) return "none";
   return "unknown";
 }
 
