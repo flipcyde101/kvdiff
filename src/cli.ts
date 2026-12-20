@@ -270,8 +270,11 @@ Share reports (report --format md|html):
   the target, then published: renamed over it with --force, hard-linked without (atomic, never
   replacing a file), so a failed write leaves any earlier report untouched. Where hard links are
   unavailable (FAT32, exFAT, some network shares) the report is created exclusively and written in
-  place instead: it never replaces a file and is removed if the write fails, but it is not atomic
-  (a reader can see it half written). publish_unsupported means even an exclusive create is
+  place instead: it never replaces a file, but it is not atomic (a reader can see it half
+  written), and if that write fails the partial file is left in place (kvdiff never deletes the
+  destination) and the error says so ("partialOutput":true): delete it before retrying. Portable
+  Node has no atomic rename-unless-exists, so this is the only no-clobber option there.
+  publish_unsupported means even an exclusive create is
   unsupported: choose another --out location. Other filesystem failures are write_failed with the
   errno. Permissions on POSIX: a new report is created 0600 and --force keeps the replaced file's
   mode. Windows ignores these modes: the report gets the folder's inherited permissions (ACLs),

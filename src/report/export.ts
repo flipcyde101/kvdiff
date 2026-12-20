@@ -1,22 +1,30 @@
 /**
  * `kvdiff report --format md|html`: render a share report and write it to stdout or a file.
- * Publication is one algorithm (round 5, A10 / C03 / C08):
- * 1. Write the whole report to a uniquely named temporary file (`.kvdiff-<hex>.tmp`, B06/B07) in
- *    the destination directory and fsync it. A name collision is retried; a file of that name
- *    that this call did not create is never touched.
+ * Publication is one algorithm (round 6, A10 / C03 / C08 / 6A08 / 6A09):
+ * 1. Write the whole report to a temporary file with a unique random name (`.kvdiff-<hex>.tmp`,
+ *    B06/B07) in the destination directory and fsync it. A name collision is retried; a file of
+ *    that name that this call did not create is never touched.
  * 2. Publish it:
  *    - --force: rename the temp file over the destination (atomic; a transient EPERM/EACCES/EBUSY
  *      from Windows antivirus or indexers is retried).
- *    - otherwise: hard-link it to the destination (atomic and no-clobber: the link fails with
- *      EEXIST, `output_exists`, when anything is there), then remove the temp name.
+ *    - otherwise: hard-link the temp file to the destination (atomic and no-clobber: the link
+ *      fails with EEXIST, `output_exists`, when anything is there).
  *    - only when the location does not support hard links (EPERM, ENOTSUP, EXDEV, ... from the
- *      link: FAT32, exFAT, some network shares): create the destination exclusively (never
- *      replacing a file) and write and fsync the report into it. This fallback is NOT atomic: a
- *      reader can see a partly written file, and a crash can leave one behind. If the write
- *      fails, the destination is removed only while it is still the file this call created
- *      (same device and inode), so another export's report at that path is never deleted.
- *      `publish_unsupported` only when the exclusive create is unsupported too.
- * 3. The temp file is removed exactly once (it is gone after a successful rename).
+ *      link: FAT32, exFAT, some network shares): remove the temp file first (so the disk never
+ *      needs room for two copies), then create the destination exclusively (never replacing a
+ *      file) and write and fsync the report into it. This fallback is NOT atomic: a reader can
+ *      see a partly written file, and a failed write or a crash can leave one behind. A failed
+ *      write is `write_failed` with `partialOutput: true` and says so; the partial file is left
+ *      for the user to remove, because kvdiff cannot prove the path still names its own file (a
+ *      concurrent export may have replaced it). `publish_unsupported` only when the exclusive
+ *      create is unsupported too.
+ * 3. Cleanup removes only the temp file this call created (by its unique name), at most once and
+ *    never after it was consumed by a rename. The destination is never removed.
+ * Why no atomic no-clobber publication without hard links: portable Node has no "rename unless
+ * the target exists" (renameat2 RENAME_NOREPLACE is Linux-only and not exposed; Windows MoveFileEx
+ * without REPLACE_EXISTING is not reachable from fs.rename, which always replaces). Checking for
+ * the target and then renaming is a race that can clobber a report written in between, so where
+ * links are missing the exclusive create is the only no-clobber choice, at the cost of atomicity.
  * Errors are ShareReportError with a stable code: `output_exists`, `publish_unsupported`, or
  * `write_failed` with the underlying `errno` for every ordinary filesystem failure (a name too
  * long, no space, permission denied, I/O error, ...).
@@ -28,7 +36,6 @@
 import {
   closeSync,
   fchmodSync,
-  fstatSync,
   fsyncSync,
   linkSync,
   openSync,
@@ -203,15 +210,17 @@ function renameWithRetry(io: ShareExportIo, from: string, to: string): void {
   }
 }
 
-/** Device and inode of a file, or null when the filesystem does not give a usable inode. */
-function identityOf(st: { dev: bigint; ino: bigint }): string | null {
-  return st.ino === 0n ? null : `${st.dev}:${st.ino}`;
+/** A failed direct write into the destination: it may now hold a partial report (6A09). */
+class PartialOutputError extends Error {
+  constructor(readonly cause: unknown) {
+    super((cause as Error).message);
+  }
 }
 
 /**
  * A10 fallback where hard links are unsupported: create `target` exclusively (never replacing a
- * file), then write and sync the report into it. Not atomic (see the file comment). On a failed
- * write the destination is removed only while it is still the file created here (C03).
+ * file), then write and sync the report into it. Not atomic (see the file comment). A failed
+ * write leaves the destination as it is (C03: it is never removed) and is reported as partial.
  */
 function writeTargetExclusive(io: ShareExportIo, target: string, content: string, linkCode: string): void {
   let fd: number;
@@ -227,39 +236,10 @@ function writeTargetExclusive(io: ShareExportIo, target: string, content: string
       { path: target, errno: code }
     );
   }
-  let created: string | null = null;
-  try {
-    created = identityOf(fstatSync(fd, { bigint: true }));
-  } catch {
-    created = null;
-  }
   try {
     fillAndClose(io, fd, content, NEW_REPORT_MODE);
   } catch (err) {
-    let current: string | null = null;
-    try {
-      current = identityOf(statSync(target, { bigint: true }));
-    } catch {
-      current = null;
-    }
-    if (created !== null && current === created) removeQuietly(target);
-    else if (created === null && current === null && errnoOf(err) !== undefined) {
-      (err as Error).message += ` (a partly written ${target} may remain: this filesystem cannot confirm it is this export's own, so it was not removed)`;
-    }
-    throw err;
-  }
-}
-
-/** Publish the finished temp file at `target` without replacing anything (hard link, else the fallback). */
-function publishNoClobber(io: ShareExportIo, tmp: string, target: string, content: string): void {
-  try {
-    io.link(tmp, target);
-    return;
-  } catch (err) {
-    const code = errnoOf(err);
-    // EEXIST is output_exists; an ordinary error (C08: a name too long, no space, ...) is write_failed.
-    if (code === undefined || !LINK_UNSUPPORTED.has(code)) throw err;
-    writeTargetExclusive(io, target, content, code);
+    throw new PartialOutputError(err);
   }
 }
 
@@ -297,12 +277,30 @@ export function exportShareReport(
     tmp = writeTemp(io, target, content, reportMode(target, opts.force));
     if (opts.force) {
       renameWithRetry(io, tmp, target);
-      tmp = null;
+      tmp = null; // consumed by the rename: the name is no longer ours
     } else {
-      publishNoClobber(io, tmp, target, content);
+      try {
+        io.link(tmp, target);
+      } catch (err) {
+        const code = errnoOf(err);
+        // EEXIST is output_exists; an ordinary error (C08: a name too long, no space, ...) is write_failed.
+        if (code === undefined || !LINK_UNSUPPORTED.has(code)) throw err;
+        // 6A08: one copy on disk at a time. Only our own uniquely named temp file is removed.
+        removeQuietly(tmp);
+        tmp = null;
+        writeTargetExclusive(io, target, content, code);
+      }
     }
   } catch (err) {
     if (err instanceof ShareReportError) throw err;
+    if (err instanceof PartialOutputError) {
+      throw new ShareReportError(
+        "write_failed",
+        `Could not write ${target}: ${err.message}. A partly written ${target} may remain; kvdiff never removes ` +
+          `the destination, so check it and delete it before retrying.`,
+        { path: target, errno: errnoOf(err.cause) ?? null, partialOutput: true }
+      );
+    }
     const code = errnoOf(err);
     if (code === "EEXIST") {
       throw new ShareReportError("output_exists", `${target} already exists. Pass --force to overwrite it, or choose another --out.`, {

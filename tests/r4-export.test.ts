@@ -96,7 +96,8 @@ describe("A10: publication without hard links falls back safely", () => {
     expect(readdirSync(dir)).toEqual(["r.md"]);
   });
 
-  it("a failed fallback write removes only the destination it created, so a retry works", () => {
+  // Round 6 (C03 / 6A09): the destination is never removed; the partial file is reported instead.
+  it("a failed fallback write leaves the partial destination, says so, and a retry after removing it works", () => {
     const dir = tempDir();
     const out = join(dir, "r.md");
     let writes = 0;
@@ -108,8 +109,9 @@ describe("A10: publication without hard links falls back safely", () => {
         defaultShareExportIo.write(fd, data);
       },
     };
-    expect(() => exportShareReport(report, opts(out, false, io))).toThrow(/EIO/);
-    expect(readdirSync(dir)).toEqual([]);
+    expect(() => exportShareReport(report, opts(out, false, io))).toThrow(/EIO.*partly written/);
+    expect(readdirSync(dir)).toEqual(["r.md"]);
+    rmSync(out);
     exportShareReport(report, opts(out, false, noLinks("ENOTSUP")));
     expect(readFileSync(out, "utf8")).toContain("kvdiff cache report");
   });
