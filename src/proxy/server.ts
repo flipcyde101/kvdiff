@@ -886,28 +886,49 @@ export const parentWaitStats = { candidateChecks: 0 };
 /** Largest backward clock step (ms) the arrival clock rides out instead of following. */
 const ARRIVAL_BACKSTEP_LIMIT_MS = 1_000;
 
+const DAY_MS = 86_400_000;
+const utcDayOf = (ms: number): number => Math.floor(ms / DAY_MS);
+
+/** One request's start: the ordering value kvdiff stores, and the raw clock sample it came from. */
+export interface ArrivalStamp {
+  /** Request start in arrival order (stored as `requestStartedMs`); see `createArrivalClock`. */
+  startedAtMs: number;
+  /** The raw clock sample, unadjusted: used for elapsed time (latency). */
+  realMs: number;
+}
+
 /**
- * A05 / B05: request-start times that are strictly increasing in arrival order and stay on the real
- * clock. A request whose millisecond is new gets that millisecond exactly. One that arrives in the
- * same millisecond as the previous request, or after a small backward clock step (at most
- * ARRIVAL_BACKSTEP_LIMIT_MS, e.g. T, T+1, T), gets the previous value plus the smallest step a
- * double can still tell apart (2^-12 ms near today's clock), so 4,096 arrivals fit inside one
- * real millisecond and the calendar day, the price schedule and latency stay the real clock's.
- * Only beyond that (or after a small backward step) does a value run ahead of the clock, by a
- * fraction of a millisecond per extra arrival. A larger backward adjustment is followed: ordering
- * across it falls back to the store's turn order.
+ * A05 / B05 / C04: request starts in arrival order that stay on the real clock's calendar day.
+ * A request whose millisecond is new gets that millisecond exactly. One that arrives in the same
+ * millisecond as the previous request, or after a small backward clock step (at most
+ * ARRIVAL_BACKSTEP_LIMIT_MS between two RAW samples, so a step of exactly one second is ridden
+ * out), gets the previous value plus the smallest step a double can still tell apart (2^-12 ms
+ * near today's clock). An ordering value is never moved onto another UTC day than its raw sample:
+ * past the 4,096th arrival in a day's last millisecond the value repeats (ordering then falls back
+ * to the store's turn order), and a backward step across midnight follows the real clock. A
+ * backward adjustment of more than ARRIVAL_BACKSTEP_LIMIT_MS is followed too. Each stamp keeps its
+ * raw sample (`realMs`) for elapsed time, so latency never includes the ordering offset.
  */
-export function createArrivalClock(now: () => number): () => number {
+export function createArrivalClock(now: () => number): () => ArrivalStamp {
   let last = Number.NEGATIVE_INFINITY;
+  let lastRaw = Number.NEGATIVE_INFINITY;
   return () => {
     const t = now();
-    if (t > last || t < last - ARRIVAL_BACKSTEP_LIMIT_MS) {
+    const prevRaw = lastRaw;
+    lastRaw = t;
+    if (t > last || t < prevRaw - ARRIVAL_BACKSTEP_LIMIT_MS) {
       last = t;
-      return t;
+      return { startedAtMs: t, realMs: t };
     }
     const ulp = 2 ** (Math.floor(Math.log2(Math.abs(last) || 1)) - 52);
-    last += Math.max(2 ** -12, ulp);
-    return last;
+    const next = last + Math.max(2 ** -12, ulp);
+    if (utcDayOf(next) !== utcDayOf(t)) {
+      // C04: stay on the real day: repeat the day's last value, or follow the clock back across midnight.
+      if (utcDayOf(last) !== utcDayOf(t)) last = t;
+      return { startedAtMs: last, realMs: t };
+    }
+    last = next;
+    return { startedAtMs: next, realMs: t };
   };
 }
 
@@ -1548,7 +1569,8 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
       }
 
       // Reverse proxy LLM API traffic
-      const startedAt = nextStartedAt();
+      const arrival = nextStartedAt();
+      const startedAt = arrival.startedAtMs;
       const provider = detectProvider(normalized, req.headers, Boolean(opts.upstreamLocal));
       const upstreamBase = resolveUpstreamBase(provider, opts);
       // Everything except a provider's generation routes streams through unbuffered and unrecorded.
@@ -1880,7 +1902,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
                     endpoint: pathname,
                     model,
                     statusCode,
-                    latencyMs: Math.max(0, Math.round(nowMs - startedAt)),
+                    latencyMs: Math.max(0, Math.round(nowMs - arrival.realMs)),
                     healed,
                     healChanges,
                     usage,
