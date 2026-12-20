@@ -252,7 +252,7 @@ describe("COMPACTED: OpenAI", () => {
       { inputTokens: 500, cacheReadTokens: 30_000, cacheWriteTokens: 0, outputTokens: 100, totalPromptTokens: 30_500 },
       "/v1/chat/completions"
     );
-    const d = diagnose("openai", model, prev, { model, tools, messages: [sys, { role: "user", content: "Summary of the conversation so far: ..." }, { role: "user", content: "continue" }] }, {
+    const d = diagnose("openai", model, prev, { model, tools, messages: [sys, { role: "user", content: "This session is being continued from a previous conversation. Summary so far: ..." }, { role: "user", content: "continue" }] }, {
       inputTokens: 700,
       cacheReadTokens: 2_048,
       cacheWriteTokens: 0,
