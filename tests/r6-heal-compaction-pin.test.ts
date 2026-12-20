@@ -55,7 +55,8 @@ async function setup() {
         await fetch(`${proxy.url}/v1/messages`, {
           method: "POST",
           headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" },
-          body: JSON.stringify({ model: "claude-sonnet-4-5", system: sys(clock), tools: bigTools, messages: history(n) }),
+          // One client conversation key: without it no compaction comparison exists at all (H4).
+          body: JSON.stringify({ prompt_cache_key: "conv-1", model: "claude-sonnet-4-5", system: sys(clock), tools: bigTools, messages: history(n) }),
         })
       ).text();
       const want = seen.length;
