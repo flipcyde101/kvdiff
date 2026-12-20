@@ -793,6 +793,31 @@ export interface CiGateResult {
 }
 
 /**
+ * N31: whether a hit rate (0..1) is below a percentage, ignoring the last few bits of either
+ * number. `rate * 100 < percent` failed a rate exactly at the threshold whenever the product lost
+ * a bit (0.58 * 100 is 57.99999999999999), and dividing the threshold instead moves the same
+ * error to fractional thresholds (0.9 / 100 is 0.009000000000000001). Both numbers are within
+ * two units in the last place of their true values, so a gap of at most four is not a difference;
+ * one token short of the threshold is still far larger than that for any real session.
+ */
+export function hitRateBelow(rate: number, percent: number): boolean {
+  const threshold = percent / 100;
+  return rate < threshold && threshold - rate > 4 * Number.EPSILON * threshold;
+}
+
+/**
+ * A failing rate as a percentage that reads below the threshold: one decimal as elsewhere, cut
+ * (not rounded) to more only when rounding would print the threshold itself ("58.0% is below 58%").
+ */
+function failingRateText(rate: number, percent: number): string {
+  let text = (rate * 100).toFixed(1);
+  for (let digits = 1; Number(text) >= percent && digits <= 9; digits++) {
+    text = (Math.floor(rate * 100 * 10 ** digits) / 10 ** digits).toFixed(digits);
+  }
+  return text;
+}
+
+/**
  * Judge the requested gates. `recording` is the proxy's drain result: a turn still in progress,
  * a recording that failed and a 2xx response kvdiff could not read all mean the session data is
  * incomplete, so an otherwise passing gate reports insufficient data instead.
@@ -826,8 +851,8 @@ export function evaluateCiGates(
         `--min-hit-rate ${opts.minHitRate}% cannot be checked: no turns with measured cache usage after warm-up ` +
           `(${summary?.turnCount ?? 0} recorded turns)`
       );
-    } else if (rate * 100 < opts.minHitRate) {
-      failures.push(`weighted cache hit rate ${(rate * 100).toFixed(1)}% is below --min-hit-rate ${opts.minHitRate}%`);
+    } else if (hitRateBelow(rate, opts.minHitRate)) {
+      failures.push(`weighted cache hit rate ${failingRateText(rate, opts.minHitRate)}% is below --min-hit-rate ${opts.minHitRate}%`);
     }
   }
   if (recording) {
