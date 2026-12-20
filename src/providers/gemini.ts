@@ -1,4 +1,4 @@
-import type { TokenUsage } from "../types.js";
+import type { TokenUsage, UsageConflict } from "../types.js";
 import { errorLabel, type StreamOutcome, type UsageAccumulator } from "./anthropic.js";
 
 function asRecord(v: unknown): Record<string, unknown> | null {
@@ -91,9 +91,19 @@ export function createGeminiUsageAccumulator(): UsageAccumulator {
       // totalTokenCount = prompt + tool-use prompt + candidates + thoughts.
       let outputTokens = 0;
       let sawOutput = false;
+      let conflict: UsageConflict | undefined;
       if (sawCandidates) {
         sawOutput = true;
         outputTokens = candidatesTokens + thoughtsTokens;
+        // A total the categories do not add up to leaves output tokens unresolved (N08): the
+        // output is not stated as complete, and the conflict is kept.
+        if (sawPrompt && totalTokens !== undefined) {
+          const explained = totalPrompt + toolUsePromptTokens + candidatesTokens + thoughtsTokens;
+          if (totalTokens !== explained) {
+            conflict = { code: "TOTAL_TOKENS_UNEXPLAINED", reported: totalTokens, used: explained };
+            sawOutput = false;
+          }
+        }
       } else if (sawPrompt && totalTokens !== undefined) {
         // No candidates count (an empty or blocked answer, or thoughts only): output, thoughts
         // included, is what the total leaves over.
@@ -118,6 +128,7 @@ export function createGeminiUsageAccumulator(): UsageAccumulator {
       if (sawToolUse) result.toolUsePromptTokens = toolUsePromptTokens;
       // Gemini reports no cache-write counter; writes are billed inside the prompt tokens.
       result.cacheWriteImplied = true;
+      if (conflict) result.conflicts = [conflict];
       return result;
     },
   };

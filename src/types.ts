@@ -71,6 +71,25 @@ export interface TokenUsage {
    * not part of the cacheable request prefix. Billed as uncached input.
    */
   toolUsePromptTokens?: number;
+  /**
+   * Provider counters that contradict each other, with the value reported and the value used.
+   * The counter they make unreliable is marked unreported, so the turn is not priced as exact.
+   */
+  conflicts?: UsageConflict[];
+}
+
+/**
+ * A contradiction between provider counters (used: the value kept in the usage):
+ * - CACHE_WRITE_ABOVE_PROMPT: an explicit cache-write count larger than the prompt left after
+ *   cache reads (OpenAI); the writes are capped at that remainder and the cache-write counter is
+ *   unreported, so the price and the cache measurement are unavailable.
+ * - TOTAL_TOKENS_UNEXPLAINED: a total the reported categories do not add up to (Gemini); used is
+ *   the sum of the categories, and the output counter is unreported, so the price is unavailable.
+ */
+export interface UsageConflict {
+  code: "CACHE_WRITE_ABOVE_PROMPT" | "TOTAL_TOKENS_UNEXPLAINED";
+  reported: number;
+  used: number;
 }
 
 /** Stable codes for assumptions a cost estimate had to make (see estimateCost). */

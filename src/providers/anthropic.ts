@@ -36,6 +36,12 @@ export interface UsageAccumulator {
   /** Signals the SSE `data: [DONE]` sentinel (OpenAI-compatible streams). */
   markDone(): void;
   outcome(): StreamOutcome;
+  /**
+   * The number of choices the request asked for (OpenAI n). A multi-choice stream without a
+   * terminal event is complete only when that many choices have finished; without it, every
+   * choice seen finishing counts.
+   */
+  expectChoices?(n: number): void;
 }
 
 /** First non-empty string among the candidates, for naming a provider error. */

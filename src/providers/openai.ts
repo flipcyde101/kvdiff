@@ -30,6 +30,8 @@ export function createOpenAiUsageAccumulator(): UsageAccumulator {
   /** Choice indexes seen and finished: a multi-choice generation ends when every choice has finished. */
   const choicesSeen = new Set<number>();
   const choicesFinished = new Set<number>();
+  /** Choices the request asked for (n), when the caller knows it. */
+  let expectedChoices = 1;
   let sawPrompt = false;
   let sawCacheRead = false;
   let sawOutput = false;
@@ -131,8 +133,13 @@ export function createOpenAiUsageAccumulator(): UsageAccumulator {
     markDone(): void {
       terminal = true;
     },
+    expectChoices(n: number): void {
+      if (Number.isInteger(n) && n > 1) expectedChoices = n;
+    },
     outcome(): StreamOutcome {
-      const choicesDone = choicesSeen.size > 0 && [...choicesSeen].every((i) => choicesFinished.has(i));
+      // Every choice seen has finished, and as many choices as the request asked for were seen (M3).
+      const choicesDone =
+        choicesSeen.size >= expectedChoices && [...choicesSeen].every((i) => choicesFinished.has(i));
       return { terminal: (terminal || choicesDone) && providerError === null, providerError };
     },
     finish(): TokenUsage {
@@ -161,6 +168,14 @@ export function createOpenAiUsageAccumulator(): UsageAccumulator {
         reported,
       };
       if (!sawCacheWrite) result.cacheWriteImplied = true;
+      // An explicit write count larger than the prompt left after reads cannot all be writes, and
+      // which counter is wrong is unknown: keep both values, and treat the write counter as
+      // unreported so neither the price nor the cache measurement is stated as exact (R11).
+      if (sawCacheWrite && cacheWrite > writes) {
+        result.conflicts = [{ code: "CACHE_WRITE_ABOVE_PROMPT", reported: cacheWrite, used: writes }];
+        result.reported = { ...reported, cacheWrite: false };
+        result.usageAvailable = false;
+      }
       if (reasoningTokens !== undefined) result.reasoningTokens = reasoningTokens;
       if (promptMs !== undefined) result.promptMs = promptMs;
       if (promptEvalTokens !== undefined) result.promptEvalTokens = promptEvalTokens;

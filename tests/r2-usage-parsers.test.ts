@@ -128,3 +128,38 @@ describe("Anthropic accumulator outcome is unchanged", () => {
     expect(acc.outcome().terminal).toBe(true);
   });
 });
+
+describe("R11 / M3 / N08 (third review): contradictory or incomplete provider counters", () => {
+  it("R11: explicit OpenAI writes above the prompt left after reads are a recorded conflict, never an exact price", () => {
+    const u = parseOpenAiUsage({
+      usage: { input_tokens: 2_000, output_tokens: 5, input_tokens_details: { cached_tokens: 1_500, cache_write_tokens: 1_200 } },
+    });
+    expect(u.cacheWriteTokens).toBe(500);
+    expect(u.conflicts).toEqual([{ code: "CACHE_WRITE_ABOVE_PROMPT", reported: 1_200, used: 500 }]);
+    expect(u.reported?.cacheWrite).toBe(false);
+    expect(costStatusFor("gpt-5.4", "openai", u)).toBe("unmeasured");
+    // Consistent explicit writes stay measured.
+    const ok = parseOpenAiUsage({ usage: { input_tokens: 2_000, output_tokens: 5, input_tokens_details: { cached_tokens: 500, cache_write_tokens: 1_200 } } });
+    expect(ok.conflicts).toBeUndefined();
+    expect(costStatusFor("gpt-5.4", "openai", ok)).toBe("priced");
+  });
+
+  it("M3: an n=2 stream is not complete when choice 1 never appeared", () => {
+    const acc = createOpenAiUsageAccumulator();
+    acc.expectChoices?.(2);
+    acc.push({ object: "chat.completion.chunk", choices: [{ index: 0, delta: { content: "a" }, finish_reason: null }] });
+    acc.push({ object: "chat.completion.chunk", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] });
+    expect(acc.outcome().terminal).toBe(false);
+    acc.push({ object: "chat.completion.chunk", choices: [{ index: 1, delta: {}, finish_reason: "stop" }] });
+    expect(acc.outcome().terminal).toBe(true);
+  });
+
+  it("N08: Gemini candidates without thoughts and a larger total do not report complete output", () => {
+    const u = parseGeminiUsage({ usageMetadata: { promptTokenCount: 1_000, candidatesTokenCount: 200, totalTokenCount: 1_300 } });
+    expect(u.reported?.output).toBe(false);
+    expect(u.conflicts).toEqual([{ code: "TOTAL_TOKENS_UNEXPLAINED", reported: 1_300, used: 1_200 }]);
+    expect(costStatusFor("gemini-2.5-pro", "gemini", u)).toBe("unmeasured");
+    const consistent = parseGeminiUsage({ usageMetadata: { promptTokenCount: 1_000, candidatesTokenCount: 200, totalTokenCount: 1_200 } });
+    expect(consistent.conflicts).toBeUndefined();
+  });
+});
