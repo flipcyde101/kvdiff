@@ -266,12 +266,16 @@ Share reports (report --format md|html):
   output_exists, excerpts_unavailable, write_failed, publish_unsupported); under --json as
   {"error":{"code":...}}, and success prints {"schemaVersion":2,"format","sessionId","path",
   "bytes","redacted","excerpts","excerptsIncluded","excerptCount"}: "redacted":false and
-  "excerpts":"raw" with --include-excerpts. A file is written to a temporary file first and then
-  moved into place, so a failed write leaves any earlier report untouched. A new report file is
-  created with mode 0600; --force keeps the permissions of the file it replaces. Without --force
-  the file is published with a hard link; where hard links are unavailable (FAT32, exFAT, some
-  network shares) it is created exclusively instead, never replacing a file, and removed again if
-  the write fails. publish_unsupported means even that failed: choose another --out location.
+  "excerpts":"raw" with --include-excerpts. A file is written whole to a temporary file next to
+  the target, then published: renamed over it with --force, hard-linked without (atomic, never
+  replacing a file), so a failed write leaves any earlier report untouched. Where hard links are
+  unavailable (FAT32, exFAT, some network shares) the report is created exclusively and written in
+  place instead: it never replaces a file and is removed if the write fails, but it is not atomic
+  (a reader can see it half written). publish_unsupported means even an exclusive create is
+  unsupported: choose another --out location. Other filesystem failures are write_failed with the
+  errno. Permissions on POSIX: a new report is created 0600 and --force keeps the replaced file's
+  mode. Windows ignores these modes: the report gets the folder's inherited permissions (ACLs),
+  also under --force.
 
 Prune rules:
   kvdiff prune [--older-than <dur>]

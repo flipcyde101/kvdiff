@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { chmodSync, existsSync, linkSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultShareExportIo, exportShareReport, type ShareExportIo } from "../src/report/export.js";
@@ -114,7 +114,9 @@ describe("A10: publication without hard links falls back safely", () => {
     expect(readFileSync(out, "utf8")).toContain("kvdiff cache report");
   });
 
-  it("publish_unsupported only when the exclusive create fails too, naming another --out", () => {
+  // C08 (round 5): an ordinary error from the exclusive create is write_failed with its errno;
+  // publish_unsupported is only for an unsupported create (tests/r5-export.test.ts).
+  it("an ordinary exclusive-create failure in the fallback is write_failed with its errno", () => {
     const dir = tempDir();
     const out = join(dir, "r.md");
     let creates = 0;
@@ -131,8 +133,8 @@ describe("A10: publication without hard links falls back safely", () => {
     } catch (e) {
       err = e;
     }
-    expect((err as { code?: string }).code).toBe("publish_unsupported");
-    expect((err as Error).message).toMatch(/another --out/);
+    expect((err as { code?: string }).code).toBe("write_failed");
+    expect((err as { details?: { errno?: string } }).details?.errno).toBe("EACCES");
     expect(readdirSync(dir)).toEqual([]);
   });
 
@@ -206,7 +208,33 @@ describe("B07: temporary-file ownership", () => {
     expect((err as { code?: string }).code).toBe("output_exists");
     expect(readdirSync(dir)).toEqual(["r.md"]);
     expect(readFileSync(out, "utf8")).toBe("previous");
-    // sanity: hard links are available here, so the default path above used them
-    linkSync(out, join(dir, "probe"));
+  });
+
+  it("the no-clobber path is the hard link: EEXIST from it is output_exists, with no fallback create", () => {
+    // An io spy, not a real link probe, so a filesystem without hard links cannot fail this test.
+    const dir = tempDir();
+    const out = join(dir, "r.md");
+    writeFileSync(out, "previous");
+    const calls: string[] = [];
+    const io: ShareExportIo = {
+      ...defaultShareExportIo,
+      createExclusive: (path, mode) => {
+        calls.push(path === out ? "create-target" : "create-temp");
+        return defaultShareExportIo.createExclusive(path, mode);
+      },
+      link: () => {
+        calls.push("link");
+        throw Object.assign(new Error("EEXIST: file already exists, link"), { code: "EEXIST" });
+      },
+    };
+    let err: unknown;
+    try {
+      exportShareReport(report, opts(out, false, io));
+    } catch (e) {
+      err = e;
+    }
+    expect((err as { code?: string }).code).toBe("output_exists");
+    expect(calls).toEqual(["create-temp", "link"]);
+    expect(readdirSync(dir)).toEqual(["r.md"]);
   });
 });

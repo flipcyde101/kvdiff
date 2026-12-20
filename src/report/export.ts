@@ -1,25 +1,34 @@
 /**
  * `kvdiff report --format md|html`: render a share report and write it to stdout or a file.
- * The file is written whole (and synced) to a temporary file next to the target first and only
- * then published: renamed over the target with --force, hard-linked in without it (a link fails
- * when the target exists, so nothing is ever overwritten unless forced). A failed write never
- * truncates an earlier report or leaves a partial file behind.
- * - Permissions (B01): a forced replacement keeps the replaced file's permission bits; a new
- *   report is created 0600 (owner read/write only), since it can hold raw prompt excerpts. On
- *   Windows the file inherits the directory's ACLs and no mode is applied.
- * - No hard links (A10: FAT32/exFAT, some SMB shares): a new report is written straight to the
- *   target with an exclusive create (it never replaces a file; EEXIST is `output_exists`), synced,
- *   and removed again if the write fails, so a retry starts clean. A reader can see that file
- *   while it is being written. `publish_unsupported` only when even the exclusive create fails.
- *   With --force the temp file is renamed over the target, retrying a transient EPERM/EACCES/EBUSY
- *   (Windows antivirus and indexers hold files briefly).
- * - Temporary files (B06, B07): a short random name (`.kvdiff-<hex>.tmp`) in the target
- *   directory; a name collision is retried, and only a file this call created is ever removed.
- * Errors are ShareReportError with a stable code.
+ * Publication is one algorithm (round 5, A10 / C03 / C08):
+ * 1. Write the whole report to a uniquely named temporary file (`.kvdiff-<hex>.tmp`, B06/B07) in
+ *    the destination directory and fsync it. A name collision is retried; a file of that name
+ *    that this call did not create is never touched.
+ * 2. Publish it:
+ *    - --force: rename the temp file over the destination (atomic; a transient EPERM/EACCES/EBUSY
+ *      from Windows antivirus or indexers is retried).
+ *    - otherwise: hard-link it to the destination (atomic and no-clobber: the link fails with
+ *      EEXIST, `output_exists`, when anything is there), then remove the temp name.
+ *    - only when the location does not support hard links (EPERM, ENOTSUP, EXDEV, ... from the
+ *      link: FAT32, exFAT, some network shares): create the destination exclusively (never
+ *      replacing a file) and write and fsync the report into it. This fallback is NOT atomic: a
+ *      reader can see a partly written file, and a crash can leave one behind. If the write
+ *      fails, the destination is removed only while it is still the file this call created
+ *      (same device and inode), so another export's report at that path is never deleted.
+ *      `publish_unsupported` only when the exclusive create is unsupported too.
+ * 3. The temp file is removed exactly once (it is gone after a successful rename).
+ * Errors are ShareReportError with a stable code: `output_exists`, `publish_unsupported`, or
+ * `write_failed` with the underlying `errno` for every ordinary filesystem failure (a name too
+ * long, no space, permission denied, I/O error, ...).
+ * Permissions (B01, C07): on POSIX a new report is 0600 (owner read/write only, it can hold raw
+ * prompt excerpts) and --force keeps the replaced file's permission bits. Windows ignores POSIX
+ * modes: the report gets the folder's inherited ACLs, a forced replacement included (the replaced
+ * file's own ACL is not carried over).
  */
 import {
   closeSync,
   fchmodSync,
+  fstatSync,
   fsyncSync,
   linkSync,
   openSync,
@@ -117,6 +126,13 @@ function removeQuietly(path: string): void {
   }
 }
 
+const errnoOf = (err: unknown): string | undefined => (err as NodeJS.ErrnoException | null)?.code;
+
+/** Link errors that mean "no hard links at this location" (Windows maps ERROR_INVALID_FUNCTION to EISDIR). */
+const LINK_UNSUPPORTED = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EXDEV", "EMLINK", ...(isWindows ? ["EISDIR"] : [])]);
+/** Create errors that mean "no exclusive create at this location". */
+const CREATE_UNSUPPORTED = new Set(["ENOTSUP", "EOPNOTSUPP", "ENOSYS"]);
+
 /** B01: the permission bits to give the report: those of the file it replaces, else 0600. */
 function reportMode(target: string, force: boolean): number {
   if (!force) return NEW_REPORT_MODE;
@@ -128,8 +144,20 @@ function reportMode(target: string, force: boolean): number {
   }
 }
 
+/** Write all of `content` to `fd` with the exact mode (POSIX only) and sync it; always closes `fd`. */
+function fillAndClose(io: ShareExportIo, fd: number, content: string, mode: number): void {
+  try {
+    // The creation mode is narrowed by the umask; set the exact bits. Windows ignores POSIX modes.
+    if (!isWindows) fchmodSync(fd, mode);
+    io.write(fd, content);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /**
- * Create and fill a temporary file next to `target`. Returns its path; on failure removes only a
+ * Create and fill a temporary file next to `target`. Returns its path; on failure removes only the
  * file this call created (B07) and rethrows. A name that is already taken is retried.
  */
 function writeTemp(io: ShareExportIo, target: string, content: string, mode: number): string {
@@ -141,23 +169,16 @@ function writeTemp(io: ShareExportIo, target: string, content: string, mode: num
       fd = io.createExclusive(tmp, mode);
     } catch (err) {
       // Someone else's file: never ours to remove. Try another name.
-      if ((err as NodeJS.ErrnoException).code === "EEXIST") {
+      if (errnoOf(err) === "EEXIST") {
         lastCollision = err as NodeJS.ErrnoException;
         continue;
       }
       throw err;
     }
     try {
-      try {
-        // The creation mode is narrowed by the umask; set the exact bits (POSIX only).
-        if (!isWindows) fchmodSync(fd, mode);
-        io.write(fd, content);
-        fsyncSync(fd);
-      } finally {
-        closeSync(fd);
-      }
+      fillAndClose(io, fd, content, mode);
     } catch (err) {
-      removeQuietly(tmp);
+      removeQuietly(tmp); // created exclusively above: ours
       throw err;
     }
     return tmp;
@@ -175,64 +196,71 @@ function renameWithRetry(io: ShareExportIo, from: string, to: string): void {
       io.rename(from, to);
       return;
     } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
+      const code = errnoOf(err);
       if (attempt >= RENAME_ATTEMPTS || !code || !TRANSIENT_RENAME.has(code)) throw err;
       sleepSync(RENAME_RETRY_MS * attempt);
     }
   }
 }
 
+/** Device and inode of a file, or null when the filesystem does not give a usable inode. */
+function identityOf(st: { dev: bigint; ino: bigint }): string | null {
+  return st.ino === 0n ? null : `${st.dev}:${st.ino}`;
+}
+
 /**
- * A10 fallback without hard links: create `target` exclusively (never replacing a file), write,
- * sync and close it. EEXIST is rethrown (output_exists); a failed create is publish_unsupported;
- * a failed write removes only the file this call created.
+ * A10 fallback where hard links are unsupported: create `target` exclusively (never replacing a
+ * file), then write and sync the report into it. Not atomic (see the file comment). On a failed
+ * write the destination is removed only while it is still the file created here (C03).
  */
-function writeTargetExclusive(io: ShareExportIo, target: string, content: string, linkCode: string | undefined): void {
+function writeTargetExclusive(io: ShareExportIo, target: string, content: string, linkCode: string): void {
   let fd: number;
   try {
     fd = io.createExclusive(target, NEW_REPORT_MODE);
   } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === "EEXIST") throw err;
+    const code = errnoOf(err);
+    if (code === undefined || !CREATE_UNSUPPORTED.has(code)) throw err; // EEXIST and ordinary errors
     throw new ShareReportError(
       "publish_unsupported",
-      `Could not create ${target}: this location supports neither hard links (${linkCode ?? "unknown"}) nor an exclusive create (${code ?? "unknown"}). ` +
+      `Could not create ${target}: this location supports neither hard links (${linkCode}) nor an exclusive create (${code}). ` +
         `Nothing was written. Choose another --out location.`,
-      { path: target, errno: code ?? null }
+      { path: target, errno: code }
     );
   }
+  let created: string | null = null;
   try {
-    try {
-      if (!isWindows) fchmodSync(fd, NEW_REPORT_MODE);
-      io.write(fd, content);
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
+    created = identityOf(fstatSync(fd, { bigint: true }));
+  } catch {
+    created = null;
+  }
+  try {
+    fillAndClose(io, fd, content, NEW_REPORT_MODE);
   } catch (err) {
-    removeQuietly(target); // ours: created exclusively above
+    let current: string | null = null;
+    try {
+      current = identityOf(statSync(target, { bigint: true }));
+    } catch {
+      current = null;
+    }
+    if (created !== null && current === created) removeQuietly(target);
+    else if (created === null && current === null && errnoOf(err) !== undefined) {
+      (err as Error).message += ` (a partly written ${target} may remain: this filesystem cannot confirm it is this export's own, so it was not removed)`;
+    }
     throw err;
   }
 }
 
-/** Put the finished temporary file at `target`: replace it when forced, else only if absent. */
-function publish(io: ShareExportIo, tmp: string, target: string, force: boolean, content: string): void {
-  if (force) {
-    renameWithRetry(io, tmp, target);
-    return;
-  }
+/** Publish the finished temp file at `target` without replacing anything (hard link, else the fallback). */
+function publishNoClobber(io: ShareExportIo, tmp: string, target: string, content: string): void {
   try {
-    // A hard link fails with EEXIST when the target exists, so no check-then-write race can overwrite it.
     io.link(tmp, target);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === "EEXIST") throw err;
-    // No hard links here (EPERM, ENOTSUP, EXDEV, ...): the exclusive-create fallback.
-    removeQuietly(tmp);
-    writeTargetExclusive(io, target, content, code);
     return;
+  } catch (err) {
+    const code = errnoOf(err);
+    // EEXIST is output_exists; an ordinary error (C08: a name too long, no space, ...) is write_failed.
+    if (code === undefined || !LINK_UNSUPPORTED.has(code)) throw err;
+    writeTargetExclusive(io, target, content, code);
   }
-  removeQuietly(tmp);
 }
 
 export function exportShareReport(
@@ -263,18 +291,19 @@ export function exportShareReport(
   if (target === null) return { ...base, path: null };
 
   const io = opts.io ?? defaultShareExportIo;
+  // The temp file this call owns until it is published by rename (then the name is no longer ours).
+  let tmp: string | null = null;
   try {
-    const tmp = writeTemp(io, target, content, reportMode(target, opts.force));
-    try {
-      publish(io, tmp, target, opts.force, content);
-    } catch (err) {
-      // Ours, and not published (a successful rename or link leaves nothing at tmp to remove).
-      removeQuietly(tmp);
-      throw err;
+    tmp = writeTemp(io, target, content, reportMode(target, opts.force));
+    if (opts.force) {
+      renameWithRetry(io, tmp, target);
+      tmp = null;
+    } else {
+      publishNoClobber(io, tmp, target, content);
     }
   } catch (err) {
     if (err instanceof ShareReportError) throw err;
-    const code = (err as NodeJS.ErrnoException).code;
+    const code = errnoOf(err);
     if (code === "EEXIST") {
       throw new ShareReportError("output_exists", `${target} already exists. Pass --force to overwrite it, or choose another --out.`, {
         path: target,
@@ -284,6 +313,8 @@ export function exportShareReport(
       path: target,
       errno: code ?? null,
     });
+  } finally {
+    if (tmp !== null) removeQuietly(tmp);
   }
   return { ...base, path: target };
 }
