@@ -1044,7 +1044,8 @@ export async function main(
         commandErr = err;
       } finally {
         // Turns from the command's last responses can still be in flight; read results only after.
-        recordingDrain = await proxy.drainRecordings(RECORDING_DRAIN_TIMEOUT_MS);
+        // The same scope as the summary and gates: this run's session only (A07).
+        recordingDrain = await proxy.drainRecordings(RECORDING_DRAIN_TIMEOUT_MS, { sessionId });
         if (!recordingDrain.drained) {
           process.stderr.write(
             `[kvdiff] warning: ${recordingDrain.pending} turn recording(s) still in progress after ${RECORDING_DRAIN_TIMEOUT_MS} ms; ` +

@@ -909,6 +909,15 @@ export interface DrainResult {
   unreadable: number;
 }
 
+/**
+ * A07: what a drain covers. With `sessionId`, only that session's pending recordings are awaited
+ * and only its failed / unreadable counts are reported, the same scope as that session's summary.
+ * Without it: every session on this listener.
+ */
+export interface DrainScope {
+  sessionId?: string;
+}
+
 export async function createProxyServer(opts: ProxyServerOptions): Promise<{
   server: http.Server;
   url: string;
@@ -921,7 +930,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
    * Wait until every in-flight turn recording is stored, at most `timeoutMs` (default 5 s).
    * Call before reading results (summaries, CI gates) or closing the store.
    */
-  drainRecordings: (timeoutMs?: number) => Promise<DrainResult>;
+  drainRecordings: (timeoutMs?: number, scope?: DrainScope) => Promise<DrainResult>;
   /** Drains pending recordings (bounded), then stops the listener. */
   close: (opts?: { drainTimeoutMs?: number }) => Promise<void>;
 }> {
@@ -1070,19 +1079,26 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
     }
     return sameMsArrivals === 0 ? now : now + sameMsArrivals / 1000;
   };
-  let failedRecordings = 0;
-  let unreadableResponses = 0;
-  const drainRecordings = async (timeoutMs = DEFAULT_DRAIN_TIMEOUT_MS): Promise<DrainResult> => {
+  // Failed recordings and unreadable responses, in total and per session (A07).
+  const outcomeCounts = { failed: 0, unreadable: 0 };
+  const outcomeBySession = new Map<string, { failed: number; unreadable: number }>();
+  const countOutcome = (sessionId: string, kind: "failed" | "unreadable"): void => {
+    outcomeCounts[kind]++;
+    const c = outcomeBySession.get(sessionId) ?? { failed: 0, unreadable: 0 };
+    c[kind]++;
+    outcomeBySession.set(sessionId, c);
+  };
+  const drainRecordings = async (timeoutMs = DEFAULT_DRAIN_TIMEOUT_MS, scope: DrainScope = {}): Promise<DrainResult> => {
     const deadline = Date.now() + Math.max(0, timeoutMs);
-    const counts = () => ({ failed: failedRecordings, unreadable: unreadableResponses });
-    while (pendingRecordings.size > 0) {
+    const sid = scope.sessionId;
+    const counts = () => (sid === undefined ? { ...outcomeCounts } : { ...(outcomeBySession.get(sid) ?? { failed: 0, unreadable: 0 }) });
+    const pendingNow = (): Array<Promise<void>> =>
+      sid === undefined ? [...pendingRecordings] : [...(pendingBySession.get(sid) ?? [])].map((e) => e.done);
+    for (let waiting = pendingNow(); waiting.length > 0; waiting = pendingNow()) {
       const remaining = deadline - Date.now();
-      if (remaining <= 0) return { drained: false, pending: pendingRecordings.size, ...counts() };
+      if (remaining <= 0) return { drained: false, pending: waiting.length, ...counts() };
       let timer: NodeJS.Timeout | undefined;
-      await Promise.race([
-        Promise.all([...pendingRecordings]),
-        new Promise<void>((r) => (timer = setTimeout(r, remaining))),
-      ]);
+      await Promise.race([Promise.all(waiting), new Promise<void>((r) => (timer = setTimeout(r, remaining)))]);
       clearTimeout(timer);
     }
     return { drained: true, pending: 0, ...counts() };
@@ -1254,8 +1270,22 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
       const startedAt = nextStartedAt();
       const provider = detectProvider(normalized, req.headers, Boolean(opts.upstreamLocal));
       const upstreamBase = resolveUpstreamBase(provider, opts);
+      // Everything except a provider's generation routes streams through unbuffered and unrecorded.
+      const isGeneration = req.method === "POST" && isGenerationEndpoint(provider, pathname, opts.routePrefix);
+      const sessionHeader = req.headers["x-kvdiff-session"];
+      const sessionId =
+        (typeof sessionHeader === "string" && sessionHeader.trim()) || opts.defaultSessionId;
+      if (isGeneration) {
+        // A06: a pending recording from the moment the request is identified, before any await
+        // (upstream verification included), so a drain can never miss it. Settled on every path.
+        const pending = trackPendingRecording(sessionId);
+        settleRecording = pending.settle;
+        registerResponseId = pending.registerResponseId;
+        recordingSeq = pending.seq;
+      }
       const refusal = await verifyUpstreamBeforeUse(upstreamBase);
       if (refusal) {
+        settleRecording();
         res.writeHead(refusal.status, { "content-type": "application/json; charset=utf-8" });
         res.end(JSON.stringify({ error: refusal.code, message: refusal.message }));
         return;
@@ -1267,19 +1297,10 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
         provider === "openai" && Boolean(opts.upstreamOpenAiIsClientBase)
       );
 
-      // Everything except a provider's generation routes streams through unbuffered and unrecorded.
-      if (req.method !== "POST" || !isGenerationEndpoint(provider, pathname, opts.routePrefix)) {
+      if (!isGeneration) {
         forwardUnchanged(req, res, upstreamUrl, accessToken);
         return;
       }
-      const sessionHeader = req.headers["x-kvdiff-session"];
-      const sessionId =
-        (typeof sessionHeader === "string" && sessionHeader.trim()) || opts.defaultSessionId;
-      // From here until the turn is stored (or the exchange fails) this request is a pending recording.
-      const pending = trackPendingRecording(sessionId);
-      settleRecording = pending.settle;
-      registerResponseId = pending.registerResponseId;
-      recordingSeq = pending.seq;
 
       const { buf: rawReqBuf, truncated: reqTruncated } = await readStreamToBuffer(req, maxRequestBytes);
       if (reqTruncated) {
@@ -1448,7 +1469,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
               if (sseParser) {
                 if (sseDecodeFailure) {
                   // A stream kvdiff cannot read says nothing reliable about usage or completion.
-                  unreadableResponses++;
+                  countOutcome(sessionId, "unreadable");
                   logSkippedInspection(
                     `response to ${req.method} ${pathname}`,
                     `response_${sseDecodeFailure}`,
@@ -1469,14 +1490,14 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
                 );
                 if (respDecoded.status !== "identity" && respDecoded.status !== "decoded") {
                   // Compressed bytes are never parsed as JSON; without a readable body there is no turn.
-                  unreadableResponses++;
+                  countOutcome(sessionId, "unreadable");
                   logSkippedInspection(`response to ${req.method} ${pathname}`, `response_${respDecoded.reason}`, describeDecodeFailure(respDecoded));
                   return;
                 }
                 const parsedBody = parseProviderBody(provider, respDecoded.body.toString("utf8"));
                 if (parsedBody.kind === "malformed") {
                   // An HTTP 2xx alone is not a complete generation: an unreadable body is no turn.
-                  unreadableResponses++;
+                  countOutcome(sessionId, "unreadable");
                   logSkippedInspection(
                     `response to ${req.method} ${pathname}`,
                     "response_malformed",
@@ -1590,7 +1611,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
                 });
               }
             } catch (persistErr) {
-              failedRecordings++;
+              countOutcome(sessionId, "failed");
               process.stderr.write(`[kvdiff] warning: failed to record turn: ${(persistErr as Error).message}\n`);
             } finally {
               settleRecording();
