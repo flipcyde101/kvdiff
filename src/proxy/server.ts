@@ -118,14 +118,24 @@ const MIME_TYPES: Record<string, string> = {
  * - local-openai: the OpenAI routes plus llama.cpp's native `/completion`
  * - gemini: `/{v1,v1beta,v1alpha}/models/<model>:{generateContent,streamGenerateContent}`, also with
  *   the Vertex AI `projects/<p>/locations/<l>/publishers/google/` segment before `models/`
+ *   (Vertex AI's own beta version is `v1beta1`)
  */
 const GENERATION_ROUTES: Record<ProviderKind, RegExp> = {
   anthropic: /^\/v1\/messages$/,
   openai: /^(?:\/v1)?\/(?:chat\/completions|responses|completions)$/,
   "local-openai": /^(?:\/v1)?\/(?:chat\/completions|responses|completions)$|^\/completion$/,
   gemini:
-    /^\/v1(?:beta|alpha)?\/(?:projects\/[^/]+\/locations\/[^/]+\/publishers\/google\/)?models\/[^/:]+:(?:generateContent|streamGenerateContent)$/,
+    /^\/v1(?:beta1?|alpha)?\/(?:projects\/[^/]+\/locations\/[^/]+\/publishers\/google\/)?models\/[^/:]+:(?:generateContent|streamGenerateContent)$/,
 };
+
+/**
+ * Paths only Google's APIs have: a model method call (`/v1beta/models/<model>:<method>`, the
+ * generation routes and `:countTokens` alike), and a Vertex AI resource
+ * (`/v1/projects/<p>/locations/<l>/...`, whoever the publisher). OpenAI, Anthropic and the local
+ * servers have neither shape.
+ */
+const GOOGLE_ONLY_ROUTE =
+  /^\/v1(?:beta1?|alpha)?\/models\/[^/:]+:[A-Za-z]+$|^\/v1(?:beta1)?\/projects\/[^/]+\/locations\/[^/]+\//;
 
 function normalizeRoutePrefix(prefix: string | undefined): string {
   const trimmed = (prefix ?? "").trim().replace(/\/+$/, "");
@@ -147,6 +157,24 @@ function generationPath(pathname: string, routePrefix?: string): string {
   const prefix = normalizeRoutePrefix(routePrefix);
   if (prefix && clean.startsWith(`${prefix}/`)) clean = clean.slice(prefix.length);
   return clean;
+}
+
+/**
+ * The provider a request is for, which decides the upstream it (and its credentials) go to.
+ * N14: read from the path WITHOUT the configured route prefix, and a path only Google's APIs have
+ * is Gemini whatever the headers say. Vertex AI and OAuth clients authenticate with
+ * `Authorization: Bearer`, not `x-goog-api-key`; behind a route prefix, on `/v1alpha/` or on a
+ * Vertex AI path such a request was taken for OpenAI and sent, token included, to the OpenAI
+ * upstream. Every other path is left to `detectProvider` (path and credential headers).
+ */
+export function requestProvider(
+  pathname: string,
+  headers: http.IncomingHttpHeaders,
+  opts: Pick<ProxyServerOptions, "routePrefix" | "upstreamLocal">
+): ProviderKind {
+  const route = generationPath(pathname, opts.routePrefix);
+  if (GOOGLE_ONLY_ROUTE.test(route)) return "gemini";
+  return detectProvider(route, headers, Boolean(opts.upstreamLocal));
 }
 
 function normalizeIncomingUrl(rawUrl: string): { pathname: string; search: string; normalized: string } {
@@ -1701,7 +1729,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
       // Reverse proxy LLM API traffic
       const arrival = nextStartedAt();
       const startedAt = arrival.startedAtMs;
-      const provider = detectProvider(normalized, req.headers, Boolean(opts.upstreamLocal));
+      const provider = requestProvider(pathname, req.headers, opts);
       const upstreamBase = resolveUpstreamBase(provider, opts);
       // Everything except a provider's generation routes streams through unbuffered and unrecorded.
       const isGeneration = req.method === "POST" && isGenerationEndpoint(provider, pathname, opts.routePrefix);
