@@ -15,11 +15,25 @@ import type {
   TurnRecord,
   TurnSummary,
 } from "./types.js";
-import { extractConversationFingerprint, type ConversationFingerprint } from "./diff/thread.js";
+import {
+  compareHistory,
+  encodeHistory,
+  extractConversationFingerprint,
+  FINGERPRINT_VERSION,
+  type ConversationFingerprint,
+} from "./diff/thread.js";
 import { costStatusFor, estimateCost, isCostAvailable } from "./pricing.js";
 import { cacheTtlMs, cacheTtlPolicy } from "./diff/diagnose.js";
 
 const GZIP_MIN_BYTES = 256;
+/** Rows per transaction in open-time migrations, so memory stays bounded on large databases. */
+const MIGRATION_BATCH = 256;
+/** Newest candidates sharing an opener that are checked for ancestry. */
+const ANCESTRY_CANDIDATES = 64;
+/** Schema version this build writes (PRAGMA user_version). */
+const SCHEMA_VERSION = 3;
+/** A turn's request start; older rows only have their completion time. Matches the expression indexes. */
+const STARTED = "COALESCE(request_started_ms, timestamp_ms)";
 const GENERATION_STATUSES: ReadonlySet<string> = new Set<GenerationStatus>(["complete", "provider_error", "unterminated"]);
 const MAX_DECOMPRESSED_BODY_BYTES = 32 * 1024 * 1024;
 
@@ -325,6 +339,8 @@ export class KvStore {
         cache_ttl_max_ms INTEGER,
         generation_status TEXT,
         cost_uncertain TEXT,
+        fp_version INTEGER,
+        history_hashes TEXT,
         FOREIGN KEY (session_id) REFERENCES sessions(id)
       );
 
@@ -408,60 +424,114 @@ export class KvStore {
       // The assumptions a known cost rests on (e.g. contradictory cache-write counters); NULL on older rows.
       this.db.exec("ALTER TABLE turns ADD COLUMN cost_uncertain TEXT;");
     }
+    if (!existing.has("fp_version")) {
+      // Fingerprint algorithm a row was written with (FINGERPRINT_VERSION). NULL: written by an older
+      // build (before or after this migration), so recomputed from its body on the next open.
+      this.db.exec("ALTER TABLE turns ADD COLUMN fp_version INTEGER;");
+    }
+    if (!existing.has("history_hashes")) {
+      // Versioned per-message prefix hashes (see encodeHistory) that prove ancestry between turns.
+      this.db.exec("ALTER TABLE turns ADD COLUMN history_hashes TEXT;");
+    }
+    // Partial indexes keep the every-open passes below to the rows they still have to fix.
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_turns_fp_pending ON turns (id) WHERE fp_version IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_turns_cost_pending ON turns (id) WHERE cost_status IS NULL OR cost_status = 'legacy';
+    `);
     const version = Number((this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version);
     if (version < 1) {
       // Older builds stored the key --heal-cache-key injected (kvdiff-<session>) as the conversation's
       // explicit key, which made every turn of the session one "conversation". Only client-supplied
       // keys identify a conversation.
       this.db.exec("UPDATE turns SET explicit_key = NULL WHERE healed = 1 AND explicit_key = 'kvdiff-' || session_id;");
-      this.db.exec("PRAGMA user_version = 1;");
     }
-    if (version < 2) {
-      this.backfillFingerprints();
-      this.db.exec("PRAGMA user_version = 2;");
-    }
+    // Every open, not once: an older build can keep writing rows with its own algorithm into a
+    // migrated database, and those rows must be comparable with the ones this build writes.
+    this.recomputeFingerprints();
     this.repriceLegacyTurns();
     this.db.exec(`
-      CREATE INDEX IF NOT EXISTS idx_turns_session_first_user
-        ON turns (session_id, first_user_hash, turn_index DESC);
+      DROP INDEX IF EXISTS idx_turns_session_first_user;
+      DROP INDEX IF EXISTS idx_turns_session_system_hash;
+      CREATE INDEX IF NOT EXISTS idx_turns_session_first_user_started
+        ON turns (session_id, first_user_hash, ${STARTED} DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_turns_session_system_hash_started
+        ON turns (session_id, provider, system_hash, ${STARTED} DESC, id DESC);
       CREATE INDEX IF NOT EXISTS idx_turns_session_explicit_key
         ON turns (session_id, explicit_key, turn_index DESC);
-      CREATE INDEX IF NOT EXISTS idx_turns_session_system_hash
-        ON turns (session_id, provider, system_hash, turn_index DESC);
       CREATE INDEX IF NOT EXISTS idx_turns_session_response_id
         ON turns (session_id, response_id);
     `);
+    if (version < SCHEMA_VERSION) this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
   }
 
-  /**
-   * Rows from kvdiff 0.1.x got null fingerprints when the columns were added, so a resumed
-   * historical conversation looked like a new one. Recompute them from the stored body where there
-   * is one. Runs once (user_version 2).
-   */
-  private backfillFingerprints(): void {
-    const rows = this.db
-      .prepare(`
-        SELECT id, provider, raw_request_body, raw_request_body_gz FROM turns
-        WHERE first_user_hash IS NULL AND system_hash IS NULL AND explicit_key IS NULL AND message_count = 0
-          AND (length(raw_request_body) > 0 OR COALESCE(length(raw_request_body_gz), 0) > 0)
-      `)
-      .all() as unknown as Array<{ id: number; provider: string; raw_request_body: string; raw_request_body_gz: Uint8Array | null }>;
-    if (rows.length === 0) return;
-    const update = this.db.prepare(
-      "UPDATE turns SET explicit_key = ?, first_user_hash = ?, system_hash = ?, message_count = ?, previous_response_id = ? WHERE id = ?"
-    );
+  /** Runs `fn` in one transaction (rolled back on error). */
+  private inTransaction(fn: () => void): void {
     this.db.exec("BEGIN");
     try {
-      for (const r of rows) {
-        const body = decodeStoredBody(r.raw_request_body, r.raw_request_body_gz);
-        if (body === null || body.length === 0) continue;
-        const fp = extractConversationFingerprint(r.provider as ProviderKind, Buffer.from(body, "utf8"));
-        update.run(fp.explicitKey, fp.firstUserHash, fp.systemHash, fp.messageCount, fp.previousResponseId ?? null, r.id);
-      }
+      fn();
       this.db.exec("COMMIT");
     } catch (err) {
       this.db.exec("ROLLBACK");
       throw err;
+    }
+  }
+
+  /**
+   * Rows written without this build's fingerprint (fp_version NULL: kvdiff 0.1.x, the previous builds
+   * of 0.2, or any older build writing into a migrated database) are recomputed from their stored
+   * body, history hashes included, so a resumed conversation links to them. A key --heal-cache-key
+   * injected (kvdiff-<session>) is never a conversation key. A row without a body keeps its columns
+   * (minus an injected key) and gets fp_version 0: its history cannot be proven. Pages by rowid, a
+   * bounded batch per transaction; each row is marked when done, so an interrupted pass resumes.
+   */
+  private recomputeFingerprints(): void {
+    const select = this.db.prepare(`
+      SELECT id, session_id, provider, healed, raw_request_body, raw_request_body_gz FROM turns
+      WHERE fp_version IS NULL AND id > ? ORDER BY id LIMIT ${MIGRATION_BATCH}
+    `);
+    const recomputed = this.db.prepare(`
+      UPDATE turns SET explicit_key = ?, first_user_hash = ?, system_hash = ?, message_count = ?,
+        previous_response_id = COALESCE(?, previous_response_id), history_hashes = ?, fp_version = ?
+      WHERE id = ?
+    `);
+    const bodiless = this.db.prepare(`
+      UPDATE turns SET fp_version = 0,
+        explicit_key = CASE WHEN healed = 1 AND explicit_key = 'kvdiff-' || session_id THEN NULL ELSE explicit_key END
+      WHERE id = ?
+    `);
+    let after = 0;
+    for (;;) {
+      const rows = select.all(after) as unknown as Array<{
+        id: number;
+        session_id: string;
+        provider: string;
+        healed: number;
+        raw_request_body: string;
+        raw_request_body_gz: Uint8Array | null;
+      }>;
+      if (rows.length === 0) return;
+      this.inTransaction(() => {
+        for (const r of rows) {
+          const body = decodeStoredBody(r.raw_request_body, r.raw_request_body_gz);
+          if (body === null || body.length === 0) {
+            bodiless.run(r.id);
+            continue;
+          }
+          const fp = extractConversationFingerprint(r.provider as ProviderKind, Buffer.from(body, "utf8"));
+          const injected = Number(r.healed) === 1 && fp.explicitKey === `kvdiff-${r.session_id}`;
+          recomputed.run(
+            injected ? null : fp.explicitKey,
+            fp.firstUserHash,
+            fp.systemHash,
+            fp.messageCount,
+            fp.previousResponseId ?? null,
+            encodeHistory(fp.history),
+            FINGERPRINT_VERSION,
+            r.id
+          );
+        }
+      });
+      after = rows[rows.length - 1].id;
     }
   }
 
@@ -475,12 +545,14 @@ export class KvStore {
    * every open; repriced rows are never legacy again, so it only touches rows still unresolved.
    */
   private repriceLegacyTurns(): void {
-    const rows = this.db
-      .prepare(`
-        SELECT id, provider, model, usage_json, diagnosis_json, timestamp_ms, raw_request_body, raw_request_body_gz
-        FROM turns WHERE cost_status IS NULL OR cost_status = 'legacy'
-      `)
-      .all() as unknown as Array<{
+    // Paged by rowid (a bounded batch per transaction); rows that stay legacy are stepped over.
+    const select = this.db.prepare(`
+      SELECT id, provider, model, usage_json, diagnosis_json, timestamp_ms, raw_request_body, raw_request_body_gz
+      FROM turns WHERE (cost_status IS NULL OR cost_status = 'legacy') AND id > ? ORDER BY id LIMIT ${MIGRATION_BATCH}
+    `);
+    let after = 0;
+    for (;;) {
+      const rows = select.all(after) as unknown as Array<{
       id: number;
       provider: string;
       model: string;
@@ -490,7 +562,24 @@ export class KvStore {
       raw_request_body: string;
       raw_request_body_gz: Uint8Array | null;
     }>;
-    if (rows.length === 0) return;
+      if (rows.length === 0) return;
+      this.repriceBatch(rows);
+      after = rows[rows.length - 1].id;
+    }
+  }
+
+  private repriceBatch(
+    rows: Array<{
+      id: number;
+      provider: string;
+      model: string;
+      usage_json: string;
+      diagnosis_json: string;
+      timestamp_ms: number;
+      raw_request_body: string;
+      raw_request_body_gz: Uint8Array | null;
+    }>
+  ): void {
     const update = this.db.prepare(`
       UPDATE turns SET cost_status = ?, cost_usd = ?, cache_read_cost_usd = ?, cache_write_cost_usd = ?,
         uncached_input_cost_usd = ?, wasted_usd = ?, diagnosis_json = ?, cost_uncertain = ?
@@ -639,8 +728,8 @@ export class KvStore {
         explicit_key, first_user_hash, system_hash, message_count,
         cache_read_cost_usd, cache_write_cost_usd, uncached_input_cost_usd, cost_status,
         response_id, previous_response_id, request_started_ms, body_status,
-        cache_ttl_min_ms, cache_ttl_max_ms, generation_status, cost_uncertain
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        cache_ttl_min_ms, cache_ttl_max_ms, generation_status, cost_uncertain, fp_version, history_hashes
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const res = stmt.run(
       turn.sessionId,
@@ -677,7 +766,9 @@ export class KvStore {
       cacheTtl?.minMs ?? null,
       cacheTtl?.maxMs ?? null,
       generationStatus,
-      costUncertainReasons ? JSON.stringify(costUncertainReasons) : null
+      costUncertainReasons ? JSON.stringify(costUncertainReasons) : null,
+      FINGERPRINT_VERSION,
+      encodeHistory(fp.history)
     );
 
     const id = Number(res.lastInsertRowid);

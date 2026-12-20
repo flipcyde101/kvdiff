@@ -11,6 +11,81 @@ export interface ConversationFingerprint {
    * parent turn explicitly. Absent or null for every other request shape.
    */
   previousResponseId?: string | null;
+  /**
+   * The conversation history this request sends (see HistoryProof), so a stored turn can be proven
+   * an ancestor of a later request. Absent when the body has no comparable history.
+   */
+  history?: HistoryProof;
+}
+
+/**
+ * Version of the fingerprint and history-hash algorithm. Stored per row (fp_version); a row written
+ * by another version, or by an older build into a migrated database, is recomputed from its body.
+ */
+export const FINGERPRINT_VERSION = 3;
+
+/**
+ * Comparable history of a request:
+ * - messages: rolling hashes over the non-system messages (prefix[i] covers messages 0..i), so
+ *   history A is a prefix of history B exactly when B.prefix[A.length - 1] === A's last hash.
+ * - prompt: a raw-text completion prompt, compared by prefix.
+ */
+export type HistoryProof = { kind: "messages"; prefix: string[] } | { kind: "prompt"; text: string };
+
+function rollingPrefix(messages: readonly unknown[], ignore: ReadonlySet<string>): string[] {
+  const out: string[] = [];
+  let prev = "";
+  for (const m of messages) {
+    prev = createHash("sha256").update(prev).update(hashValue(stripIgnored(m, ignore))).digest("hex").slice(0, 16);
+    out.push(prev);
+  }
+  return out;
+}
+
+/**
+ * Compact, versioned storage form of a history proof: "m1:" + 16 hex per message, or
+ * "p1:<length>:<hash of the whole prompt>". Null when there is nothing to prove.
+ */
+export function encodeHistory(h: HistoryProof | undefined): string | null {
+  if (!h) return null;
+  if (h.kind === "messages") return h.prefix.length > 0 ? `m1:${h.prefix.join("")}` : null;
+  return h.text.length > 0 ? `p1:${h.text.length}:${hashValue(h.text)}` : null;
+}
+
+/**
+ * How a stored history relates to the current request: `ancestor` when the stored history is a
+ * prefix of the current one, and the number of leading messages they share. Null when the stored
+ * value is missing, of another version or of another shape: nothing is proven.
+ */
+export function compareHistory(
+  stored: string | null | undefined,
+  current: HistoryProof | undefined
+): { ancestor: boolean; shared: number; length: number } | null {
+  if (!stored || !current) return null;
+  if (stored.startsWith("m1:") && current.kind === "messages") {
+    const body = stored.slice(3);
+    if (body.length === 0 || body.length % 16 !== 0) return null;
+    const length = body.length / 16;
+    const at = (i: number): string => body.slice(i * 16, i * 16 + 16);
+    const cur = current.prefix;
+    // Rolling hashes: equal at i means equal at every j < i, so the shared length is a binary search.
+    let lo = 0;
+    let hi = Math.min(length, cur.length);
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (at(mid - 1) === cur[mid - 1]) lo = mid;
+      else hi = mid - 1;
+    }
+    return { ancestor: lo === length, shared: lo, length };
+  }
+  if (stored.startsWith("p1:") && current.kind === "prompt") {
+    const m = /^p1:(\d+):([0-9a-f]{16})$/.exec(stored);
+    if (!m) return null;
+    const length = Number(m[1]);
+    const ancestor = current.text.length >= length && hashValue(current.text.slice(0, length)) === m[2];
+    return { ancestor, shared: ancestor ? 1 : 0, length: 1 };
+  }
+  return null;
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -94,7 +169,9 @@ export function extractConversationFingerprint(
     const firstUser = msgs.find((m) => isRecord(m) && m.role === "user") ?? msgs[0];
     const firstUserHash =
       firstUser !== undefined ? hashValue(stripIgnored(firstUser, ANTHROPIC_IGNORED)) : null;
-    return { explicitKey, firstUserHash, systemHash, messageCount: msgs.length };
+    // Breakpoints move every turn, so they are not part of the history.
+    const history: HistoryProof = { kind: "messages", prefix: rollingPrefix(msgs, ANTHROPIC_IGNORED) };
+    return { explicitKey, firstUserHash, systemHash, messageCount: msgs.length, history };
   }
 
   if (provider === "gemini") {
@@ -102,7 +179,8 @@ export function extractConversationFingerprint(
     const systemHash = sys !== undefined ? hashValue(sys) : null;
     const contents = Array.isArray(parsed.contents) ? parsed.contents : [];
     const firstUserHash = contents.length > 0 ? hashValue(contents[0]) : null;
-    return { explicitKey, firstUserHash, systemHash, messageCount: contents.length };
+    const history: HistoryProof = { kind: "messages", prefix: rollingPrefix(contents, EMPTY_IGNORED) };
+    return { explicitKey, firstUserHash, systemHash, messageCount: contents.length, history };
   }
 
   // OpenAI-compatible (Chat Completions, Responses API, /completion)
@@ -115,7 +193,8 @@ export function extractConversationFingerprint(
     const systemHash = sysEnd > 0 ? hashValue(msgs.slice(0, sysEnd)) : null;
     const nonSys = msgs.slice(sysEnd);
     const firstUserHash = nonSys.length > 0 ? hashValue(stripIgnored(nonSys[0], EMPTY_IGNORED)) : null;
-    return { explicitKey, firstUserHash, systemHash, messageCount: nonSys.length };
+    const history: HistoryProof = { kind: "messages", prefix: rollingPrefix(nonSys, EMPTY_IGNORED) };
+    return { explicitKey, firstUserHash, systemHash, messageCount: nonSys.length, history };
   }
 
   if ("input" in parsed || "instructions" in parsed) {
@@ -145,16 +224,19 @@ export function extractConversationFingerprint(
     if (Array.isArray(input)) {
       const nonSys = input.slice(sysEnd);
       const firstUserHash = nonSys.length > 0 ? hashValue(nonSys[0]) : null;
-      return { explicitKey, firstUserHash, systemHash, messageCount: nonSys.length };
+      const history: HistoryProof = { kind: "messages", prefix: rollingPrefix(nonSys, EMPTY_IGNORED) };
+      return { explicitKey, firstUserHash, systemHash, messageCount: nonSys.length, history };
     }
     if (typeof input === "string") {
       // `input: "hi"` is shorthand for one user message; hash it like `[{ role: "user", content: "hi" }]`
       // so a later full-history request of the same conversation links back to it.
+      const asMessage = { role: "user", content: input };
       return {
         explicitKey,
-        firstUserHash: input.length > 0 ? hashValue({ role: "user", content: input }) : null,
+        firstUserHash: input.length > 0 ? hashValue(asMessage) : null,
         systemHash,
         messageCount: 1,
+        history: { kind: "messages", prefix: input.length > 0 ? rollingPrefix([asMessage], EMPTY_IGNORED) : [] },
       };
     }
     return { explicitKey, firstUserHash: null, systemHash, messageCount: 0 };
@@ -167,6 +249,7 @@ export function extractConversationFingerprint(
       firstUserHash: prefix.length > 0 ? hashValue(prefix) : null,
       systemHash: null,
       messageCount: 1,
+      history: { kind: "prompt", text: parsed.prompt },
     };
   }
 
