@@ -434,9 +434,9 @@ export interface HealOptions {
    * field (`Current time: ...`, `Current date and time: ...`) at a line or sentence start whose
    * whole value is the clock, or a whole line stating the clock (`Today's date is ...`). Never
    * prose such as "only when the date is ..." or a rule that follows the value ("Current time:
-   * 17:00 or later requires approval"). Only the value's bytes are replaced, and only when every
-   * other character of the text is identical. See `CLOCK_FIELD_RE`, `clockFieldEnds` and
-   * `CLOCK_LINE_RE`.
+   * 17:00 or later requires approval"), including one that wraps onto the next line (M8). Only the
+   * value's bytes are replaced, and only when every other character of the text is identical. See
+   * `CLOCK_FIELD_RE`, `clockFieldEnds`, `continuesOnNextLine` and `CLOCK_LINE_RE`.
    */
   healTimestamps?: boolean;
   /** Baseline raw JSON body from the previous turn in this conversation thread. */
@@ -471,22 +471,75 @@ const NEXT_FIELD_RE = new RegExp(String.raw`^[ \t]*[;|][ \t]*${FIELD_LABEL}[ \t]
 /** Words that continue a condition into the next sentence (`17:00. Or later, ...`). */
 const CONTINUATION_RE = /^(?:or|and|but|nor|unless|until|after|before|then|otherwise|onwards|later|earlier|only|except)\b/i;
 
+/** How far past a clock value (or a line break) the field-boundary checks look (B02: bounded). */
+const BOUNDARY_LOOKAHEAD = 160;
+
+/** Offsets of every line terminator in `text`, found once (B02). */
+function lineBreaks(text: string): number[] {
+  const out: number[] = [];
+  const re = /[\r\n\u2028\u2029]/g;
+  for (let m = re.exec(text); m !== null; m = re.exec(text)) out.push(m.index);
+  return out;
+}
+
+/** End of the line containing `at`: the first line terminator at or after it, else text.length. */
+function lineEndAt(breaks: number[], at: number, textLength: number): number {
+  let lo = 0;
+  let hi = breaks.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (breaks[mid] < at) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo < breaks.length ? breaks[lo] : textLength;
+}
+
+/**
+ * A lowercase line that is itself a one-word field (`cwd: /repo`, `model=x`), not a wrapped
+ * sentence. A lowercase multi-word line (`requires approval: ask first`) is read as a continuation.
+ */
+const FIELD_LINE_RE = /^[a-z][\w.-]{0,40}[ \t]*[:=]/;
+
+/**
+ * M8: whether the line ending at `lineEnd` CONTINUES on the next line, as a soft-wrapped sentence
+ * does (`Current time: 17:00` / `or later requires approval.`). The next line continues it when it
+ * starts with a continuation word, or with a lowercase letter or `(`, `,`, `;`, `&` and is not a
+ * one-word field. A blank line (paragraph break), a capitalised sentence, a tag, a bullet or the
+ * end of the text ends it. Deliberately narrow: when in doubt the value is not pinned.
+ */
+function continuesOnNextLine(text: string, lineEnd: number): boolean {
+  if (lineEnd >= text.length) return false;
+  const nextStart = text.startsWith("\r\n", lineEnd) ? lineEnd + 2 : lineEnd + 1;
+  const ahead = text.slice(nextStart, nextStart + BOUNDARY_LOOKAHEAD);
+  const firstLine = ahead.split(/[\r\n\u2028\u2029]/, 1)[0];
+  const next = firstLine.replace(/^[ \t]+/, "");
+  if (next === "") return false;
+  if (CONTINUATION_RE.test(next)) return true;
+  if (FIELD_LINE_RE.test(next)) return false;
+  return /^[a-z(,;&]/.test(next);
+}
+
 /**
  * Whether the clock value ending at `at` is the WHOLE value of its field: nothing follows it on
- * the line, or only a closing `.`/`;`/`|`, or an unambiguous boundary before more content (a new
- * sentence that is not a continuation, another field, a table cell). Plain whitespace followed by
- * prose (`Current time: 17:00 or later requires approval`) is a rule, not a field, and so is a
- * comma clause.
+ * the line (or only a closing `.`/`;`/`|`) and the sentence does not continue on the next line,
+ * or an unambiguous boundary before more content on the same line (a new sentence that is not a
+ * continuation, another field, a table cell). Plain whitespace followed by prose (`Current time:
+ * 17:00 or later requires approval`) is a rule, not a field, and so is a comma clause or a value
+ * whose sentence wraps onto the next line (M8). B02: every check reads a bounded window after
+ * `at`; the line end comes from `breaks`, computed once per text.
  */
-function clockFieldEnds(text: string, at: number): boolean {
-  const lineEnd = text.slice(at).search(/[\r\n\u2028\u2029]/);
-  const rest = lineEnd < 0 ? text.slice(at) : text.slice(at, at + lineEnd);
-  if (/^[ \t]*[.;|]?[ \t]*$/.test(rest)) return true;
+function clockFieldEnds(text: string, at: number, breaks: number[]): boolean {
+  const lineEnd = lineEndAt(breaks, at, text.length);
+  const end = Math.min(lineEnd, at + BOUNDARY_LOOKAHEAD);
+  const rest = text.slice(at, end);
+  if (end === lineEnd && /^[ \t]*[.;|]?[ \t]*$/.test(rest)) return !continuesOnNextLine(text, lineEnd);
   if (NEXT_FIELD_RE.test(rest)) return true;
   // A table cell: `| Current time: 09:00 | Model: x |`.
   if (/^[ \t]+\|[ \t]/.test(rest)) return true;
-  const sentence = /^[.!?][ \t]+(\S.*)$/.exec(rest);
-  return sentence !== null && /^[A-Z<*•-]/.test(sentence[1]) && !CONTINUATION_RE.test(sentence[1]);
+  const sentence = /^[.!?][ \t]+(\S)/.exec(rest);
+  if (sentence === null) return false;
+  const after = rest.slice(sentence[0].length - 1);
+  return /^[A-Z<*•-]/.test(after) && !CONTINUATION_RE.test(after);
 }
 
 /** A whole line that only states the clock: `Today is 2026-12-17.`, `Today's date is ...`. */
@@ -495,11 +548,15 @@ const CLOCK_LINE_RE = new RegExp(String.raw`${LINE_START}(${LINE_LABEL}[ \t]+)($
 /** Decoded [start, end) of each recognized clock value in `text`, in order and non-overlapping. */
 function clockValueSpans(text: string): Array<[number, number]> {
   const spans: Array<[number, number]> = [];
+  let breaks: number[] | null = null;
   for (const re of [CLOCK_FIELD_RE, CLOCK_LINE_RE]) {
     for (const m of text.matchAll(re)) {
       const valueStart = (m.index ?? 0) + m[0].length - m[2].length;
       const valueEnd = valueStart + m[2].length;
-      if (re === CLOCK_FIELD_RE && !clockFieldEnds(text, valueEnd)) continue;
+      breaks ??= lineBreaks(text);
+      if (re === CLOCK_FIELD_RE ? !clockFieldEnds(text, valueEnd, breaks) : continuesOnNextLine(text, lineEndAt(breaks, valueEnd, text.length))) {
+        continue;
+      }
       spans.push([valueStart, valueEnd]);
     }
   }
