@@ -780,8 +780,9 @@ export class KvStore {
       fp.previousResponseId ?? null,
       turn.requestStartedMs ?? null,
       persistBody ? "stored" : "not_stored",
-      cacheTtl?.minMs ?? null,
-      cacheTtl?.maxMs ?? null,
+      // 0/0 records "writes no cache" (e.g. no Anthropic breakpoint); NULL means not known.
+      cacheTtl === null ? 0 : (cacheTtl?.minMs ?? null),
+      cacheTtl === null ? 0 : (cacheTtl?.maxMs ?? null),
       generationStatus,
       costUncertainReasons ? JSON.stringify(costUncertainReasons) : null,
       FINGERPRINT_VERSION,
@@ -1445,7 +1446,12 @@ function hydrateTurnSummary(row: RawTurnSummaryRow): TurnSummary {
     bodyStatus,
     ...(row.cache_ttl_min_ms !== null && row.cache_ttl_min_ms !== undefined &&
     row.cache_ttl_max_ms !== null && row.cache_ttl_max_ms !== undefined
-      ? { cacheTtl: { minMs: Number(row.cache_ttl_min_ms), maxMs: Number(row.cache_ttl_max_ms) } }
+      ? {
+          cacheTtl:
+            Number(row.cache_ttl_max_ms) === 0
+              ? null
+              : { minMs: Number(row.cache_ttl_min_ms), maxMs: Number(row.cache_ttl_max_ms) },
+        }
       : {}),
     generationStatus:
       row.generation_status && GENERATION_STATUSES.has(row.generation_status)

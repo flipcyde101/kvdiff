@@ -339,7 +339,12 @@ describe("provider-specific cache lifetime", () => {
   });
 
   it("Anthropic uses 5 minutes by default and 1 hour when cache_control asks for it", () => {
-    expect(run("anthropic", "m", prev, curr, usage(2_000, 0), 1_900, 6 * 60_000).kind).toBe("TTL_EXPIRED");
+    const cc = { cache_control: { type: "ephemeral" } };
+    const prev5m = JSON.stringify({ model: "m", ...cc, messages: turns(3) });
+    const curr5m = JSON.stringify({ model: "m", ...cc, messages: turns(5) });
+    expect(run("anthropic", "m", prev5m, curr5m, usage(2_000, 0), 1_900, 6 * 60_000).kind).toBe("TTL_EXPIRED");
+    // Without any breakpoint Anthropic caches nothing, so nothing can expire (M12).
+    expect(run("anthropic", "m", prev, curr, usage(2_000, 0), 1_900, 6 * 60_000).kind).not.toBe("TTL_EXPIRED");
     const prev1h = JSON.stringify({ model: "m", system: [{ type: "text", text: "s", cache_control: { type: "ephemeral", ttl: "1h" } }], messages: turns(3) });
     const curr1h = JSON.stringify({ model: "m", system: [{ type: "text", text: "s", cache_control: { type: "ephemeral", ttl: "1h" } }], messages: turns(5) });
     const d = run("anthropic", "m", prev1h, curr1h, usage(2_000, 0), 1_900, 6 * 60_000);
@@ -455,7 +460,8 @@ describe("fallbacks and formatting boundaries", () => {
     const prev1h = JSON.stringify({ model: "m", system: [{ type: "text", text: "s", cache_control: { type: "ephemeral", ttl: "1h" } }], messages: [] });
     const d = run("anthropic", "m", prev1h, prev1h, usage(2_000, 0), 1_900, 61 * 60_000);
     expect(d.summary).toContain("(>1h anthropic cache TTL of the previous prefix)");
-    const d5 = run("anthropic", "m", JSON.stringify({ messages: [] }), JSON.stringify({ messages: [] }), usage(2_000, 0), 1_900, 6 * 60_000);
+    const auto = JSON.stringify({ cache_control: { type: "ephemeral" }, messages: [] });
+    const d5 = run("anthropic", "m", auto, auto, usage(2_000, 0), 1_900, 6 * 60_000);
     expect(d5.summary).toContain("(>5m anthropic cache TTL of the previous prefix)");
   });
 });

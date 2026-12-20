@@ -185,18 +185,18 @@ function anthropicBreakpoints(body: Record<string, unknown>): unknown[] {
 }
 
 /**
- * The lifetime of the cache prefix a request writes or refreshes, or null when the provider has
- * no time-based expiry (local servers). Anthropic breakpoints can mix 1h and 5m lifetimes (1h
- * ones first): the prefix up to the last 1h breakpoint lives an hour, the rest five minutes, so
- * the policy is a range.
+ * The lifetime of the cache prefix a request writes or refreshes, or null when it writes none:
+ * local servers have no time-based expiry, and an Anthropic request without a cache_control
+ * breakpoint caches nothing. Anthropic breakpoints can mix 1h and 5m lifetimes (1h ones first):
+ * the prefix up to the last 1h breakpoint lives an hour, the rest five minutes, so the policy is a
+ * range. An unknown body (null) gets the provider's default lifetime.
  */
 export function cacheTtlPolicy(provider: ProviderKind, body: Record<string, unknown> | null): CacheTtlPolicy | null {
   if (provider === "local-openai") return null;
   if (provider === "anthropic") {
-    const ttls = (body ? anthropicBreakpoints(body) : []).map((cc) =>
-      isAnthropic1hCacheControl(cc) ? 60 * MINUTE_MS : 5 * MINUTE_MS
-    );
-    if (ttls.length === 0) return { minMs: 5 * MINUTE_MS, maxMs: 5 * MINUTE_MS };
+    if (body === null) return { minMs: 5 * MINUTE_MS, maxMs: 5 * MINUTE_MS };
+    const ttls = anthropicBreakpoints(body).map((cc) => (isAnthropic1hCacheControl(cc) ? 60 * MINUTE_MS : 5 * MINUTE_MS));
+    if (ttls.length === 0) return null;
     return { minMs: Math.min(...ttls), maxMs: Math.max(...ttls) };
   }
   const ttl = cacheTtlMs(provider, body) ?? 5 * MINUTE_MS;
@@ -597,9 +597,24 @@ export function diagnoseCacheBreak(params: {
       ? prevTurn.cacheTtl
       : cacheTtlPolicy(provider, null);
   const policyKnown = prevObj !== null || prevTurn.cacheTtl !== undefined;
-  const gapMs = (params.currRequestStartMs ?? currTimestampMs) - (prevTurn.requestStartedMs ?? prevTurn.timestampMs);
-  const verdict = ttlVerdict(prevPolicy, gapMs, currUsage.cacheReadTokens);
-  const gapText = `${Math.round(gapMs / 1000)}s elapsed between the two requests' starts`;
+  // Rows from older versions have only a completion time: their start is estimated from latency.
+  const startEstimated = prevTurn.requestStartedMs === undefined || prevTurn.requestStartedMs === null;
+  const prevStartMs = startEstimated
+    ? prevTurn.timestampMs - Math.max(0, prevTurn.latencyMs || 0)
+    : (prevTurn.requestStartedMs as number);
+  const gapMs = (params.currRequestStartMs ?? currTimestampMs) - prevStartMs;
+  // Nothing can expire that was never cached: an Anthropic baseline that reported neither cache
+  // reads nor writes had no cached prefix. Implicit caches (OpenAI, Gemini) do not report writes, so
+  // a baseline without reads may or may not have left one behind.
+  const prevUsage = prevTurn.usage;
+  const prevCountersReported = prevUsage.usageAvailable !== false && prevUsage.reported?.cacheWrite === true && prevUsage.reported?.cacheRead === true;
+  const prevCachedNothing =
+    provider === "anthropic" && prevCountersReported && prevUsage.cacheReadTokens === 0 && prevUsage.cacheWriteTokens === 0;
+  const prevCacheUnconfirmed = (provider === "openai" || provider === "gemini") && prevUsage.cacheReadTokens === 0;
+  const verdict = prevCachedNothing ? null : ttlVerdict(prevPolicy, gapMs, currUsage.cacheReadTokens);
+  const gapText =
+    `${Math.round(gapMs / 1000)}s elapsed between the two requests' starts` +
+    (startEstimated ? " (the previous start is estimated from its completion time and latency)" : "");
   let ttlUncertain = false;
 
   if (currModel !== prevTurn.model) {
@@ -648,8 +663,11 @@ export function diagnoseCacheBreak(params: {
     // The cached prefix is byte-identical; the miss came from outside the request body.
     if (verdict === "expired" && prevPolicy) {
       kind = "TTL_EXPIRED";
-      ttlUncertain = !policyKnown;
+      ttlUncertain = !policyKnown || startEstimated || prevCacheUnconfirmed;
       summary = `Prefix bytes matched, but ${gapText} (>${formatTtl(prevPolicy.maxMs)} ${provider} cache TTL of the previous prefix).`;
+      if (prevCacheUnconfirmed) {
+        summary += ` Uncertain: the previous request reported no cache reads and ${provider} does not report cache writes.`;
+      }
     } else if (verdict === "partly_expired" && prevPolicy) {
       kind = "TTL_EXPIRED";
       ttlUncertain = true;
