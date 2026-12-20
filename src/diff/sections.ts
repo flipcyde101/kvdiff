@@ -371,6 +371,16 @@ function pinpoint(
   };
 }
 
+/**
+ * The Responses API takes `input: "hi"` as shorthand for one user message. The conversation
+ * fingerprint hashes it as `{ role: "user", content: "hi" }` (see extractConversationFingerprint),
+ * so a request that sends that item in an array continues the string's conversation; the same
+ * equivalence holds here (N26).
+ */
+function isShorthandFor(text: unknown, item: unknown, ignore: Set<string>): boolean {
+  return typeof text === "string" && item !== undefined && firstStructuralDiff({ role: "user", content: text }, item, ignore) === null;
+}
+
 function spanByteLength(buf: Buffer, path: PathSeg[]): number {
   const sp = locateValueSpan(buf, path);
   return sp ? Math.max(0, sp.end - sp.start) : 0;
@@ -463,6 +473,20 @@ export function findSectionBreak(
       return report("history", sec.path, sec.path.length);
     }
 
+    if (sec.path.length === 1 && sec.path[0] === "input") {
+      // Responses shorthand (N26). The array form continues the string: its first item is the
+      // string's message and the rest is appended.
+      if (Array.isArray(cv) && isShorthandFor(pv, cv[sec.startIndex], ignore)) {
+        stable += spanByteLength(currBuf, [...sec.path, sec.startIndex]);
+        continue;
+      }
+      // The string form of the one message the baseline sent as an array: nothing changed.
+      if (Array.isArray(pv) && pv.length === sec.startIndex + 1 && isShorthandFor(cv, pv[sec.startIndex], ignore)) {
+        stable += spanByteLength(currBuf, sec.path);
+        continue;
+      }
+    }
+
     if (Array.isArray(pv) && Array.isArray(cv)) {
       for (let i = sec.startIndex; i < pv.length; i++) {
         if (i >= cv.length) {
@@ -488,8 +512,10 @@ export function findSectionBreak(
   if (hist) {
     const pv = getAt(prevObj, hist.path);
     const cv = getAt(currObj, hist.path);
-    if (Array.isArray(pv) && Array.isArray(cv) && cv.length > pv.length) {
-      const path = [...hist.path, pv.length];
+    // A string the loop above accepted is the Responses shorthand for one item (N26).
+    const prevItems = Array.isArray(pv) ? pv.length : typeof pv === "string" ? hist.startIndex + 1 : null;
+    if (prevItems !== null && Array.isArray(cv) && cv.length > prevItems) {
+      const path = [...hist.path, prevItems];
       const span = locateValueSpan(currBuf, path);
       if (span) {
         result.path = path;
