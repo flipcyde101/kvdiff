@@ -922,11 +922,12 @@ export class KvStore {
   ): { turn: TurnRecord | null; unreliableCandidates: number | null } {
     const startedBefore = opts.startedAtMs !== undefined ? `AND ${STARTED} < ?` : "";
     const startParams: number[] = opts.startedAtMs !== undefined ? [opts.startedAtMs] : [];
-    const filters = `
+    const eligible = `
       AND provider = ? AND status_code >= 200 AND status_code < 300
-      AND break_kind != 'USAGE_UNAVAILABLE' ${startedBefore}
+      AND break_kind != 'USAGE_UNAVAILABLE'
       AND (generation_status IS NULL OR generation_status = 'complete')
     `;
+    const filters = `${eligible} ${startedBefore}`;
     const order = `ORDER BY ${STARTED} DESC, id DESC`;
     const byId = (id: number): TurnRecord | null => {
       const row = this.db
@@ -946,8 +947,12 @@ export class KvStore {
     };
 
     if (fp.previousResponseId) {
-      // The explicit parent is proof of ancestry.
-      return found(first("AND response_id = ?", fp.previousResponseId), "ancestor");
+      // The explicit parent is proof of ancestry, whatever the millisecond ordering says (a fast local
+      // parent and its continuation can share a start millisecond).
+      const row = this.db
+        .prepare(`SELECT id FROM turns WHERE session_id = ? AND response_id = ? ${eligible} ${order} LIMIT 1`)
+        .get(sessionId, fp.previousResponseId, provider) as { id: number } | undefined;
+      return found(row ? byId(Number(row.id)) : null, "ancestor");
     }
 
     const compaction = (): { turn: TurnRecord | null; unreliableCandidates: null } | null => {

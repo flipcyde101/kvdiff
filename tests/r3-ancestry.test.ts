@@ -113,3 +113,18 @@ describe("H4: a sole divergent candidate is an uncertain comparison", () => {
     expect(t2.diagnosis.baselineInferred).toBe(true);
   });
 });
+
+describe("R09: an explicit Responses parent wins over millisecond ordering", () => {
+  it("a continuation that started in the same millisecond as its parent is compared with it", () => {
+    const store = newStore();
+    const body = { model: "gpt-5.4", instructions: "You are Codex.", input: [{ role: "user", content: "hi" }] };
+    const parent = recordBody(store, "openai", body, { startedAt: 50_000, responseId: "resp_parent", endpoint: "/v1/responses" });
+    const child = recordBody(
+      store,
+      "openai",
+      { model: "gpt-5.4", instructions: "You are Codex.", previous_response_id: "resp_parent", input: [{ role: "user", content: "more" }] },
+      { startedAt: 50_000, endpoint: "/v1/responses" }
+    );
+    expect(child.diagnosis.prevTurnIndex).toBe(parent.turnIndex);
+  });
+});
