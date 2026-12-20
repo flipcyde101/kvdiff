@@ -252,6 +252,19 @@ function isSelfTargetUrl(url: string, listenerHosts: readonly string[], listener
   return targetPort === listenerPort && hostsCanShareListener(parsed.hostname, listenerHosts);
 }
 
+/**
+ * Upstream for error and log text: provider label plus scheme://host:port only. Userinfo, path,
+ * query string and fragment are dropped because they can carry credentials (e.g. `?api-key=`).
+ */
+export function describeUpstreamForLog(label: string, url: string): string {
+  try {
+    const origin = new URL(url).origin;
+    return `${label} upstream ${origin === "null" ? "(non-HTTP URL)" : origin}`;
+  } catch {
+    return `${label} upstream (invalid URL)`;
+  }
+}
+
 function assertNoSelfTargetUpstream(
   upstreams: ReadonlyArray<{ label: string; url: string | undefined }>,
   listenerHosts: readonly string[],
@@ -261,7 +274,7 @@ function assertNoSelfTargetUpstream(
   for (const { label, url } of upstreams) {
     if (url && isSelfTargetUrl(url, listenerHosts, listenerPort)) {
       throw new Error(
-        `Refusing self-target ${label} upstream "${url}": matches local kvdiff listener (${listenerHosts[0]}:${listenerPort})`
+        `Refusing self-target ${describeUpstreamForLog(label, url)}: matches local kvdiff listener (${listenerHosts[0]}:${listenerPort})`
       );
     }
   }

@@ -1,6 +1,6 @@
 import { homedir } from "node:os";
 import { realpathSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { KvStore } from "./store.js";
@@ -48,6 +48,18 @@ export interface ParsedArgs {
 }
 
 const DEFAULT_DB = join(homedir(), ".kvdiff", "kvdiff.db");
+
+/**
+ * Session label for a wrapped command: the executable's base name only (`claude`, `codex`), without
+ * its directory, Windows extension or any argument. Arguments can hold prompts or credentials
+ * (`claude -p "confidential ..."`), so they are never stored, broadcast or printed.
+ */
+export function sessionLabelForCommand(command: readonly string[]): string {
+  const exe = command[0]?.trim();
+  if (!exe) return "wrapped command";
+  const name = basename(exe.replace(/\\/g, "/")).replace(/\.(exe|cmd|bat|ps1|com)$/i, "");
+  return name || "wrapped command";
+}
 
 /** Directory for kvdiff's per-user files (`KVDIFF_HOME`, default `~/.kvdiff`). */
 export function kvdiffHome(env: NodeJS.ProcessEnv = process.env): string {
@@ -641,7 +653,9 @@ export async function main(
 
     // Wrap mode: kvdiff -- <cmd...>
     const sessionId = `run-${randomUUID().slice(0, 8)}`;
-    const cmdLabel = args.wrappedCommand.join(" ");
+    // Executable name only: argument values never reach SQLite, the API, SSE or the console.
+    const cmdLabel = sessionLabelForCommand(args.wrappedCommand);
+    const hiddenArgs = Math.max(0, args.wrappedCommand.length - 1);
 
     const proxy = await createProxyServer({
       store,
@@ -668,7 +682,7 @@ export async function main(
       });
 
       process.stderr.write(
-        `[kvdiff] Wrapping \`${cmdLabel}\` via ${proxy.url} (${describeRequestMutations(args)})\n` +
+        `[kvdiff] Wrapping \`${cmdLabel}\`${hiddenArgs > 0 ? ` (${hiddenArgs} argument${hiddenArgs === 1 ? "" : "s"} not shown)` : ""} via ${proxy.url} (${describeRequestMutations(args)})\n` +
           `[kvdiff] Live UI for this run: ${proxy.uiUrl}\n`
       );
 
