@@ -133,6 +133,21 @@ export interface CacheDiagnosis {
  */
 export type CostStatus = "priced" | "local" | "unpriced" | "unmeasured" | "legacy";
 
+/**
+ * How a recorded generation ended according to the provider's own events, judged apart from the
+ * HTTP transport (a stream can carry a provider error and still end cleanly over HTTP 200).
+ * - complete: the provider's terminal event arrived and no error event did (Anthropic message_stop;
+ *   OpenAI [DONE], a finish_reason, response.completed or response.incomplete; llama.cpp stop: true;
+ *   Gemini finishReason or promptFeedback.blockReason). A non-streaming 2xx body without an error
+ *   object is complete.
+ * - provider_error: the stream or body carried a provider error (Anthropic `error` event, OpenAI
+ *   `error` frame or response.failed, Gemini `error` chunk). Its usage can be partial.
+ * - unterminated: the stream ended without the provider's terminal event.
+ * Baseline selection must use complete turns only. Rows recorded before this field existed have no
+ * stored status and read as complete.
+ */
+export type GenerationStatus = "complete" | "provider_error" | "unterminated";
+
 export interface TurnRecord {
   id: number;
   sessionId: string;
@@ -151,6 +166,8 @@ export interface TurnRecord {
   /** Set by the store on every turn it returns; derived from model, provider and usage when recording. */
   costStatus?: CostStatus;
   diagnosis: CacheDiagnosis;
+  /** See GenerationStatus. Written on every new turn (default complete); never a baseline unless complete. */
+  generationStatus?: GenerationStatus;
   rawRequestBody: string;
   /**
    * When the request reached kvdiff (ms). Baselines are ordered by request start, so overlapping

@@ -19,9 +19,32 @@ function asRecord(v: unknown): Record<string, unknown> | null {
     : null;
 }
 
+/**
+ * How the provider ended a response, read from its own events and independent of the HTTP
+ * transport: a stream can carry a provider error and still end cleanly over HTTP 200.
+ */
+export interface StreamOutcome {
+  /** The provider's terminal event arrived (e.g. Anthropic message_stop, OpenAI [DONE]). */
+  terminal: boolean;
+  /** Error type or code from a provider error event or error body; null when none was seen. */
+  providerError: string | null;
+}
+
 export interface UsageAccumulator {
   push(obj: unknown): void;
   finish(): TokenUsage;
+  /** Signals the SSE `data: [DONE]` sentinel (OpenAI-compatible streams). */
+  markDone(): void;
+  outcome(): StreamOutcome;
+}
+
+/** First non-empty string among the candidates, for naming a provider error. */
+export function errorLabel(...candidates: unknown[]): string {
+  for (const c of candidates) {
+    if (typeof c === "string" && c.trim()) return c.trim();
+    if (typeof c === "number" && Number.isFinite(c)) return String(c);
+  }
+  return "error";
 }
 
 export function createAnthropicUsageAccumulator(): UsageAccumulator {
@@ -35,6 +58,8 @@ export function createAnthropicUsageAccumulator(): UsageAccumulator {
   let sawCacheRead = false;
   let sawCacheWrite = false;
   let sawOutput = false;
+  let terminal = false;
+  let providerError: string | null = null;
 
   const applyUsage = (u: AnthropicUsageShape | null | undefined): void => {
     if (!u) return;
@@ -74,6 +99,15 @@ export function createAnthropicUsageAccumulator(): UsageAccumulator {
     push(ev: unknown): void {
       const rec = asRecord(ev);
       if (!rec) return;
+      if (rec.type === "error") {
+        const err = asRecord(rec.error);
+        providerError ??= errorLabel(err?.type, err?.message);
+        return;
+      }
+      if (rec.type === "message_stop" || rec.type === "message") {
+        // message_stop ends a stream; a non-streaming body is one whole message.
+        terminal = true;
+      }
       if (rec.type === "message_start") {
         const msg = asRecord(rec.message);
         applyUsage(asRecord(msg?.usage) as AnthropicUsageShape | null);
@@ -82,6 +116,12 @@ export function createAnthropicUsageAccumulator(): UsageAccumulator {
       } else if (rec.usage) {
         applyUsage(asRecord(rec.usage) as AnthropicUsageShape | null);
       }
+    },
+    markDone(): void {
+      // Anthropic streams have no [DONE] sentinel; message_stop is the terminal event.
+    },
+    outcome(): StreamOutcome {
+      return { terminal: terminal && providerError === null, providerError };
     },
     finish(): TokenUsage {
       // The prompt is input + cache reads + cache writes; the cache is measured only when all three were reported.

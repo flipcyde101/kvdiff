@@ -1,5 +1,5 @@
 import type { TokenUsage } from "../types.js";
-import type { UsageAccumulator } from "./anthropic.js";
+import { errorLabel, type StreamOutcome, type UsageAccumulator } from "./anthropic.js";
 
 function asRecord(v: unknown): Record<string, unknown> | null {
   return v !== null && typeof v === "object" && !Array.isArray(v)
@@ -31,9 +31,26 @@ export function createGeminiUsageAccumulator(): UsageAccumulator {
   let sawThoughts = false;
   let sawPrompt = false;
   let sawCandidates = false;
+  let terminal = false;
+  let providerError: string | null = null;
+
+  const inspectOutcome = (obj: Record<string, unknown>): void => {
+    const err = asRecord(obj.error);
+    if (err) providerError ??= errorLabel(err.status, err.code, err.message);
+    // The last chunk carries a finishReason; a blocked prompt ends with promptFeedback.blockReason.
+    if (Array.isArray(obj.candidates)) {
+      for (const cand of obj.candidates) {
+        const fr = asRecord(cand)?.finishReason;
+        if (typeof fr === "string" && fr) terminal = true;
+      }
+    }
+    const blockReason = asRecord(obj.promptFeedback)?.blockReason;
+    if (typeof blockReason === "string" && blockReason) terminal = true;
+  };
 
   const inspectObject = (obj: Record<string, unknown> | null): void => {
     if (!obj) return;
+    inspectOutcome(obj);
     const meta = asRecord(obj.usageMetadata);
     if (!meta) return;
     if (isFiniteNum(meta.promptTokenCount)) {
@@ -59,6 +76,12 @@ export function createGeminiUsageAccumulator(): UsageAccumulator {
   return {
     push(ev: unknown): void {
       inspectObject(asRecord(ev));
+    },
+    markDone(): void {
+      // Gemini streams have no [DONE] sentinel; the finishReason chunk is terminal.
+    },
+    outcome(): StreamOutcome {
+      return { terminal: terminal && providerError === null, providerError };
     },
     finish(): TokenUsage {
       const inputTokens = Math.max(0, totalPrompt - cacheRead);

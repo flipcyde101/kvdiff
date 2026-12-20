@@ -3,12 +3,13 @@ import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import { gunzipSync, gzipSync } from "node:zlib";
-import type { BodyStatus, CacheDiagnosis, CostStatus, ProviderKind, SessionSummary, TokenUsage, TurnRecord, TurnSummary } from "./types.js";
+import type { BodyStatus, CacheDiagnosis, CostStatus, GenerationStatus, ProviderKind, SessionSummary, TokenUsage, TurnRecord, TurnSummary } from "./types.js";
 import { extractConversationFingerprint, type ConversationFingerprint } from "./diff/thread.js";
 import { costStatusFor, estimateCost, isCostAvailable } from "./pricing.js";
 import { cacheTtlPolicy } from "./diff/diagnose.js";
 
 const GZIP_MIN_BYTES = 256;
+const GENERATION_STATUSES: ReadonlySet<string> = new Set<GenerationStatus>(["complete", "provider_error", "unterminated"]);
 const MAX_DECOMPRESSED_BODY_BYTES = 32 * 1024 * 1024;
 
 interface RawTurnSummaryRow {
@@ -37,6 +38,8 @@ interface RawTurnSummaryRow {
   cache_ttl_max_ms?: number | null;
   /** 1 when a plain or compressed body is stored. */
   has_body?: number | null;
+  /** NULL for rows recorded before generation status existed (read as complete). */
+  generation_status?: string | null;
 }
 
 interface RawTurnRow extends RawTurnSummaryRow {
@@ -52,7 +55,7 @@ interface RawTurnRow extends RawTurnSummaryRow {
 const TURN_COLUMNS = `id, session_id, turn_index, timestamp_ms, provider, endpoint, model,
         status_code, latency_ms, healed, heal_changes_json, usage_json,
         cost_usd, cost_status, diagnosis_json, request_started_ms, response_id, body_status,
-        cache_ttl_min_ms, cache_ttl_max_ms,
+        cache_ttl_min_ms, cache_ttl_max_ms, generation_status,
         (length(raw_request_body) > 0 OR COALESCE(length(raw_request_body_gz), 0) > 0) AS has_body`;
 
 const HIT_RATE_TURN = "t.break_kind NOT IN ('FIRST_TURN', 'USAGE_UNAVAILABLE')";
@@ -255,6 +258,7 @@ export class KvStore {
         body_status TEXT,
         cache_ttl_min_ms INTEGER,
         cache_ttl_max_ms INTEGER,
+        generation_status TEXT,
         FOREIGN KEY (session_id) REFERENCES sessions(id)
       );
 
@@ -329,6 +333,10 @@ export class KvStore {
     }
     if (!existing.has("cache_ttl_max_ms")) {
       this.db.exec("ALTER TABLE turns ADD COLUMN cache_ttl_max_ms INTEGER;");
+    }
+    if (!existing.has("generation_status")) {
+      // NULL on older rows reads as complete (see GenerationStatus).
+      this.db.exec("ALTER TABLE turns ADD COLUMN generation_status TEXT;");
     }
     const version = Number((this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version);
     if (version < 1) {
@@ -441,6 +449,7 @@ export class KvStore {
       ttl1h: options?.ttl1h,
     });
     const costStatus = costStatusFor(turn.model, turn.provider, turn.usage);
+    const generationStatus: GenerationStatus = turn.generationStatus ?? "complete";
     const costKnown = isCostAvailable(costStatus);
     const costUsd = costKnown ? (turn.costUsd ?? costBreakdown.costUsd) : null;
     const persistBody = options?.storeBody !== false;
@@ -463,8 +472,8 @@ export class KvStore {
         explicit_key, first_user_hash, system_hash, message_count,
         cache_read_cost_usd, cache_write_cost_usd, uncached_input_cost_usd, cost_status,
         response_id, previous_response_id, request_started_ms, body_status,
-        cache_ttl_min_ms, cache_ttl_max_ms
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        cache_ttl_min_ms, cache_ttl_max_ms, generation_status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const res = stmt.run(
       turn.sessionId,
@@ -499,7 +508,8 @@ export class KvStore {
       turn.requestStartedMs ?? null,
       persistBody ? "stored" : "not_stored",
       cacheTtl?.minMs ?? null,
-      cacheTtl?.maxMs ?? null
+      cacheTtl?.maxMs ?? null,
+      generationStatus
     );
 
     const id = Number(res.lastInsertRowid);
@@ -526,6 +536,7 @@ export class KvStore {
       diagnosis,
       bodyStatus: persistBody ? "stored" : "not_stored",
       cacheTtl,
+      generationStatus,
     };
   }
 
@@ -594,6 +605,7 @@ export class KvStore {
       FROM turns
       WHERE session_id = ? AND provider = ? AND status_code >= 200 AND status_code < 300
         AND break_kind != 'USAGE_UNAVAILABLE' ${startedBefore}
+        AND (generation_status IS NULL OR generation_status = 'complete')
     `;
     const order = `ORDER BY ${started} DESC, id DESC LIMIT 1`;
     const first = (where: string, ...params: Array<string | number | null>): TurnRecord | null => {
@@ -1044,6 +1056,10 @@ function hydrateTurnSummary(row: RawTurnSummaryRow): TurnSummary {
     row.cache_ttl_max_ms !== null && row.cache_ttl_max_ms !== undefined
       ? { cacheTtl: { minMs: Number(row.cache_ttl_min_ms), maxMs: Number(row.cache_ttl_max_ms) } }
       : {}),
+    generationStatus:
+      row.generation_status && GENERATION_STATUSES.has(row.generation_status)
+        ? (row.generation_status as GenerationStatus)
+        : "complete",
   };
 }
 

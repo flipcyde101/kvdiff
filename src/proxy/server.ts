@@ -15,16 +15,15 @@ import { extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { hostname as osHostname, networkInterfaces } from "node:os";
 import type { KvStore } from "../store.js";
-import type { LocationUnavailableReason, ProviderKind, TokenUsage, TurnRecord } from "../types.js";
+import type { GenerationStatus, LocationUnavailableReason, ProviderKind, TokenUsage, TurnRecord } from "../types.js";
 import { detectProvider } from "../providers/detect.js";
-import { parseAnthropicUsage } from "../providers/anthropic.js";
-import { parseOpenAiUsage } from "../providers/openai.js";
-import { extractGeminiModel, parseGeminiUsage } from "../providers/gemini.js";
+import type { StreamOutcome } from "../providers/anthropic.js";
+import { extractGeminiModel } from "../providers/gemini.js";
 import { cacheTtlMs, cacheTtlPolicy, diagnoseCacheBreak } from "../diff/diagnose.js";
 import { extractConversationFingerprint } from "../diff/thread.js";
 import { acceptsPromptCacheKey, healRequestPayload } from "../heal/canonicalize.js";
 import { estimateCost } from "../pricing.js";
-import { StreamingUsageSseParser } from "./sse.js";
+import { createUsageAccumulator, StreamingUsageSseParser } from "./sse.js";
 import { extractResponseId } from "../providers/response-id.js";
 import {
   buildAccessCookie,
@@ -506,16 +505,22 @@ function describeDecodeFailure(r: Exclude<DecodeResult, { status: "identity" | "
   return `content-encoding ${r.encoding} is not supported`;
 }
 
+/**
+ * Streaming decoder for a compressed SSE response: `null` for an identity stream, `"unsupported"`
+ * when kvdiff cannot decode it (unknown or stacked encodings), so its bytes are never parsed.
+ */
 function createStreamingDecompressor(
   encodingHeader: string | string[] | undefined,
   maxOutputLength = DEFAULT_MAX_REQUEST_BYTES
-): Transform | null {
-  const enc = (Array.isArray(encodingHeader) ? encodingHeader[0] : encodingHeader ?? "").toLowerCase().trim();
-  if (!enc) return null;
-  if (enc.includes("gzip")) return createGunzip({ maxOutputLength });
-  if (enc.includes("br")) return createBrotliDecompress({ maxOutputLength });
-  if (enc.includes("deflate")) return createInflate({ maxOutputLength });
-  return null;
+): Transform | null | "unsupported" {
+  const encodings = parseContentEncodings(encodingHeader);
+  if (encodings.length === 0) return null;
+  if (encodings.length > 1) return "unsupported";
+  const enc = encodings[0];
+  if (enc === "gzip" || enc === "x-gzip") return createGunzip({ maxOutputLength });
+  if (enc === "br") return createBrotliDecompress({ maxOutputLength });
+  if (enc === "deflate") return createInflate({ maxOutputLength });
+  return "unsupported";
 }
 
 function readStreamToBuffer(
@@ -566,10 +571,16 @@ function extractModelFromRequest(
   return `${provider}-unknown`;
 }
 
-function parseProviderUsage(provider: ProviderKind, payload: unknown): TokenUsage {
-  if (provider === "anthropic") return parseAnthropicUsage(payload);
-  if (provider === "gemini") return parseGeminiUsage(payload);
-  return parseOpenAiUsage(payload);
+/** Usage and provider error of a non-streaming body (an array is a Gemini JSON stream). */
+function parseProviderBody(provider: ProviderKind, payload: unknown): { usage: TokenUsage; providerError: string | null } {
+  const acc = createUsageAccumulator(provider);
+  for (const item of Array.isArray(payload) ? payload : [payload]) acc.push(item);
+  return { usage: acc.finish(), providerError: acc.outcome().providerError };
+}
+
+function generationStatusOf(outcome: StreamOutcome): GenerationStatus {
+  if (outcome.providerError !== null) return "provider_error";
+  return outcome.terminal ? "complete" : "unterminated";
 }
 
 function resolveDefaultUiDir(): string {
@@ -920,16 +931,23 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
           const contentType = String(upstreamRes.headers["content-type"] ?? "").toLowerCase();
           const isSse = contentType.includes("text/event-stream");
           const sseParser = isSse ? new StreamingUsageSseParser(provider) : null;
-          const sseDecompressor = isSse
+          const sseDecoder = isSse
             ? createStreamingDecompressor(upstreamRes.headers["content-encoding"], maxRequestBytes)
             : null;
+          const sseDecompressor = sseDecoder === "unsupported" ? null : sseDecoder;
+          // Set when a compressed SSE response cannot be decoded; its bytes are never parsed.
+          let sseDecodeFailure: "encoding_unsupported" | "decode_corrupt" | "decoded_too_large" | null =
+            sseDecoder === "unsupported" ? "encoding_unsupported" : null;
           let sseDecompressDone: Promise<void> | null = null;
 
           if (sseParser && sseDecompressor) {
             sseDecompressDone = new Promise<void>((resolveDone) => {
               sseDecompressor.on("data", (decChunk: Buffer) => sseParser.push(decChunk));
               sseDecompressor.on("end", () => resolveDone());
-              sseDecompressor.on("error", () => resolveDone());
+              sseDecompressor.on("error", (err: NodeJS.ErrnoException) => {
+                sseDecodeFailure = err.code === "ERR_BUFFER_TOO_LARGE" ? "decoded_too_large" : "decode_corrupt";
+                resolveDone();
+              });
             });
           }
 
@@ -950,8 +968,8 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
             }
             if (sseParser) {
               if (sseDecompressor) {
-                sseDecompressor.write(chunk);
-              } else {
+                if (!sseDecodeFailure) sseDecompressor.write(chunk);
+              } else if (!sseDecodeFailure) {
                 sseParser.push(chunk);
               }
             } else if (respBytes < maxBufferedBytes) {
@@ -964,7 +982,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
             if (!res.writableEnded && !res.destroyed) res.end();
             try {
               if (sseDecompressor) {
-                sseDecompressor.end();
+                if (!sseDecompressor.destroyed) sseDecompressor.end();
                 await sseDecompressDone;
               }
 
@@ -983,9 +1001,23 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
 
               let usage: TokenUsage;
               let responseId: string | null = null;
+              let generationStatus: GenerationStatus;
+              let providerError: string | null;
               if (sseParser) {
-                usage = sseParser.finishUsage();
+                if (sseDecodeFailure) {
+                  // A stream kvdiff cannot read says nothing reliable about usage or completion.
+                  logSkippedInspection(
+                    `response to ${req.method} ${pathname}`,
+                    `response_${sseDecodeFailure}`,
+                    `content-encoding ${String(upstreamRes.headers["content-encoding"])}`
+                  );
+                  return;
+                }
+                const finished = sseParser.finish();
+                usage = finished.usage;
                 responseId = sseParser.responseId;
+                providerError = finished.outcome.providerError;
+                generationStatus = generationStatusOf(finished.outcome);
               } else {
                 const respDecoded = decodeBody(
                   Buffer.concat(respChunks),
@@ -1000,11 +1032,22 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
                     parsedPayload = null;
                   }
                 } else {
-                  // Usage stays unavailable; compressed bytes are never parsed as JSON.
+                  // Compressed bytes are never parsed as JSON; without a readable body there is no turn.
                   logSkippedInspection(`response to ${req.method} ${pathname}`, `response_${respDecoded.reason}`, describeDecodeFailure(respDecoded));
+                  return;
                 }
-                usage = parseProviderUsage(provider, parsedPayload);
+                const parsedBody = parseProviderBody(provider, parsedPayload);
+                usage = parsedBody.usage;
                 responseId = extractResponseId(parsedPayload);
+                providerError = parsedBody.providerError;
+                // A whole 2xx body is complete unless it is a provider error object.
+                generationStatus = providerError !== null ? "provider_error" : "complete";
+              }
+              if (generationStatus !== "complete") {
+                process.stderr.write(
+                  `[kvdiff] ${req.method} ${pathname}: generation ${generationStatus}` +
+                    `${providerError ? ` (${providerError})` : ""}; recorded, never used as a baseline\n`
+                );
               }
 
               const currObj = safeParseJsonObject(recordedReqBuf);
@@ -1064,6 +1107,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
                     usage,
                     costUsd,
                     diagnosis,
+                    generationStatus,
                     rawRequestBody: rawBodyStr,
                   };
                 },

@@ -1,5 +1,5 @@
 import type { TokenUsage } from "../types.js";
-import type { UsageAccumulator } from "./anthropic.js";
+import { errorLabel, type StreamOutcome, type UsageAccumulator } from "./anthropic.js";
 
 function asRecord(v: unknown): Record<string, unknown> | null {
   return v !== null && typeof v === "object" && !Array.isArray(v)
@@ -26,9 +26,41 @@ export function createOpenAiUsageAccumulator(): UsageAccumulator {
   let sawPrompt = false;
   let sawCacheRead = false;
   let sawOutput = false;
+  let terminal = false;
+  let providerError: string | null = null;
+
+  const inspectOutcome = (obj: Record<string, unknown>): void => {
+    const type = typeof obj.type === "string" ? obj.type : "";
+    // Chat Completions error frame ({"error":{...}}) or Responses API error event ({"type":"error"})
+    const err = asRecord(obj.error);
+    if (err && type !== "response.failed") {
+      providerError ??= errorLabel(err.type, err.code, err.status, err.message);
+    } else if (type === "error") {
+      providerError ??= errorLabel(obj.code, obj.type);
+    }
+    if (type === "response.failed") {
+      const respErr = asRecord(asRecord(obj.response)?.error) ?? err;
+      providerError ??= errorLabel(respErr?.code, respErr?.type, "response.failed");
+    }
+    // Responses API terminal events; response.incomplete (e.g. max_output_tokens) still ends cleanly.
+    if (type === "response.completed" || type === "response.incomplete") terminal = true;
+    // Chat Completions: a finish_reason on any choice ends the generation (usage may follow).
+    if (Array.isArray(obj.choices)) {
+      for (const choice of obj.choices) {
+        const fr = asRecord(choice)?.finish_reason;
+        if (typeof fr === "string" && fr) terminal = true;
+      }
+    }
+    // llama.cpp native /completion streams end with stop: true; non-streaming bodies are whole.
+    if (obj.stop === true) terminal = true;
+    if (obj.object === "chat.completion" || obj.object === "text_completion" || obj.object === "response") {
+      if (obj.object !== "response" || obj.status === "completed" || obj.status === "incomplete") terminal = true;
+    }
+  };
 
   const inspectObject = (obj: Record<string, unknown> | null): void => {
     if (!obj) return;
+    inspectOutcome(obj);
     const responseObj = asRecord(obj.response);
     const usage = asRecord(obj.usage) ?? asRecord(responseObj?.usage);
     const timings = asRecord(obj.timings);
@@ -78,6 +110,12 @@ export function createOpenAiUsageAccumulator(): UsageAccumulator {
   return {
     push(ev: unknown): void {
       inspectObject(asRecord(ev));
+    },
+    markDone(): void {
+      terminal = true;
+    },
+    outcome(): StreamOutcome {
+      return { terminal: terminal && providerError === null, providerError };
     },
     finish(): TokenUsage {
       // llama.cpp without a usage block: the prompt is known only when both halves were reported.
