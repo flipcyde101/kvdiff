@@ -8,8 +8,8 @@ import type { SessionSummary, TurnSummary } from "../src/types.js";
 /*
  * Round 4: report file publication.
  * B01: a forced replacement keeps the existing file's permission bits; a new file is 0600.
- * A10: without hard links, publication fails with an actionable error instead of copying into
- *      the destination (a reader could see a partial copy, and a crash would block a retry).
+ * A10: without hard links, a new report is created exclusively (never overwriting) and a failed
+ *      write removes only what this call created; --force renames over the target.
  * B06: the temporary name is short, so a destination near the name-length limit still works.
  * B07: only a temporary file this call created is ever removed; a name collision is retried.
  */
@@ -61,29 +61,97 @@ describe("B01: permissions of a replaced report", () => {
   });
 });
 
-describe("A10: no non-atomic publication fallback", () => {
-  it("a file system without hard links gives publish_unsupported and leaves nothing behind", () => {
+describe("A10: publication without hard links falls back safely", () => {
+  const noLinks = (code: string): ShareExportIo => ({
+    ...defaultShareExportIo,
+    link: () => {
+      throw Object.assign(new Error(`${code}: link not supported`), { code });
+    },
+  });
+
+  for (const code of ["EPERM", "ENOTSUP", "EXDEV"]) {
+    it(`${code} from link: a new report is created exclusively and no temp file is left`, () => {
+      const dir = tempDir();
+      const out = join(dir, "r.md");
+      const res = exportShareReport(report, opts(out, false, noLinks(code)));
+      expect(res.path).toBe(out);
+      expect(readFileSync(out, "utf8")).toContain("kvdiff cache report");
+      expect(readdirSync(dir)).toEqual(["r.md"]);
+      if (posix) expect(statSync(out).mode & 0o777).toBe(0o600);
+    });
+  }
+
+  it("the fallback never overwrites: an existing target is output_exists and stays as it was", () => {
     const dir = tempDir();
     const out = join(dir, "r.md");
-    const noLinks: ShareExportIo = {
-      ...defaultShareExportIo,
-      link: () => {
-        throw Object.assign(new Error("EPERM: operation not permitted, link"), { code: "EPERM" });
+    writeFileSync(out, "previous");
+    let err: unknown;
+    try {
+      exportShareReport(report, opts(out, false, noLinks("EPERM")));
+    } catch (e) {
+      err = e;
+    }
+    expect((err as { code?: string }).code).toBe("output_exists");
+    expect(readFileSync(out, "utf8")).toBe("previous");
+    expect(readdirSync(dir)).toEqual(["r.md"]);
+  });
+
+  it("a failed fallback write removes only the destination it created, so a retry works", () => {
+    const dir = tempDir();
+    const out = join(dir, "r.md");
+    let writes = 0;
+    const io: ShareExportIo = {
+      ...noLinks("ENOTSUP"),
+      // the temp file write succeeds; the destination write fails
+      write: (fd, data) => {
+        if (++writes === 2) throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
+        defaultShareExportIo.write(fd, data);
+      },
+    };
+    expect(() => exportShareReport(report, opts(out, false, io))).toThrow(/EIO/);
+    expect(readdirSync(dir)).toEqual([]);
+    exportShareReport(report, opts(out, false, noLinks("ENOTSUP")));
+    expect(readFileSync(out, "utf8")).toContain("kvdiff cache report");
+  });
+
+  it("publish_unsupported only when the exclusive create fails too, naming another --out", () => {
+    const dir = tempDir();
+    const out = join(dir, "r.md");
+    let creates = 0;
+    const io: ShareExportIo = {
+      ...noLinks("EPERM"),
+      createExclusive: (path, mode) => {
+        if (++creates === 2) throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+        return defaultShareExportIo.createExclusive(path, mode);
       },
     };
     let err: unknown;
     try {
-      exportShareReport(report, opts(out, false, noLinks));
+      exportShareReport(report, opts(out, false, io));
     } catch (e) {
       err = e;
     }
     expect((err as { code?: string }).code).toBe("publish_unsupported");
-    expect((err as Error).message).toMatch(/--force|another/);
-    expect(existsSync(out)).toBe(false);
+    expect((err as Error).message).toMatch(/another --out/);
     expect(readdirSync(dir)).toEqual([]);
-    // A clean retry path: the default publication works once links are available.
-    exportShareReport(report, opts(out, false));
+  });
+
+  it("--force renames over the target and retries a transient EPERM (Windows)", () => {
+    const dir = tempDir();
+    const out = join(dir, "r.md");
+    writeFileSync(out, "previous");
+    let calls = 0;
+    const io: ShareExportIo = {
+      ...defaultShareExportIo,
+      rename: (from, to) => {
+        if (++calls === 1) throw Object.assign(new Error("EPERM: operation not permitted, rename"), { code: "EPERM" });
+        defaultShareExportIo.rename(from, to);
+      },
+    };
+    exportShareReport(report, opts(out, true, io));
+    expect(calls).toBe(2);
     expect(readFileSync(out, "utf8")).toContain("kvdiff cache report");
+    expect(readdirSync(dir)).toEqual(["r.md"]);
   });
 });
 

@@ -7,8 +7,12 @@
  * - Permissions (B01): a forced replacement keeps the replaced file's permission bits; a new
  *   report is created 0600 (owner read/write only), since it can hold raw prompt excerpts. On
  *   Windows the file inherits the directory's ACLs and no mode is applied.
- * - No hard links (A10): publication fails with `publish_unsupported` and nothing is written;
- *   kvdiff never copies into the destination, which a reader could see half-written.
+ * - No hard links (A10: FAT32/exFAT, some SMB shares): a new report is written straight to the
+ *   target with an exclusive create (it never replaces a file; EEXIST is `output_exists`), synced,
+ *   and removed again if the write fails, so a retry starts clean. A reader can see that file
+ *   while it is being written. `publish_unsupported` only when even the exclusive create fails.
+ *   With --force the temp file is renamed over the target, retrying a transient EPERM/EACCES/EBUSY
+ *   (Windows antivirus and indexers hold files briefly).
  * - Temporary files (B06, B07): a short random name (`.kvdiff-<hex>.tmp`) in the target
  *   directory; a name collision is retried, and only a file this call created is ever removed.
  * Errors are ShareReportError with a stable code.
@@ -45,6 +49,8 @@ export interface ShareExportIo {
   write(fd: number, data: string): void;
   /** Hard-link `existing` to `path`; EEXIST when `path` exists. */
   link(existing: string, path: string): void;
+  /** Rename `from` over `to` (replacing it). */
+  rename(from: string, to: string): void;
   /** A fresh temporary basename (in the target directory). */
   tempName(): string;
 }
@@ -56,6 +62,7 @@ export const defaultShareExportIo: ShareExportIo = {
     for (let off = 0; off < buf.length; ) off += writeSync(fd, buf, off, buf.length - off);
   },
   link: (existing, path) => linkSync(existing, path),
+  rename: (from, to) => renameSync(from, to),
   tempName: () => `.kvdiff-${randomBytes(8).toString("hex")}.tmp`,
 };
 
@@ -63,6 +70,14 @@ export const defaultShareExportIo: ShareExportIo = {
 const NEW_REPORT_MODE = 0o600;
 const TEMP_NAME_ATTEMPTS = 5;
 const isWindows = process.platform === "win32";
+/** Rename attempts for a transient lock on the target (Windows), and the first wait between them. */
+const RENAME_ATTEMPTS = 6;
+const RENAME_RETRY_MS = 20;
+const TRANSIENT_RENAME = new Set(["EPERM", "EACCES", "EBUSY"]);
+
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
 
 export interface ShareExportOptions {
   format: ShareFormat;
@@ -153,27 +168,69 @@ function writeTemp(io: ShareExportIo, target: string, content: string, mode: num
   });
 }
 
+/** Rename over the target, retrying a transient lock (as Node's own tooling does on Windows). */
+function renameWithRetry(io: ShareExportIo, from: string, to: string): void {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      io.rename(from, to);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (attempt >= RENAME_ATTEMPTS || !code || !TRANSIENT_RENAME.has(code)) throw err;
+      sleepSync(RENAME_RETRY_MS * attempt);
+    }
+  }
+}
+
+/**
+ * A10 fallback without hard links: create `target` exclusively (never replacing a file), write,
+ * sync and close it. EEXIST is rethrown (output_exists); a failed create is publish_unsupported;
+ * a failed write removes only the file this call created.
+ */
+function writeTargetExclusive(io: ShareExportIo, target: string, content: string, linkCode: string | undefined): void {
+  let fd: number;
+  try {
+    fd = io.createExclusive(target, NEW_REPORT_MODE);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "EEXIST") throw err;
+    throw new ShareReportError(
+      "publish_unsupported",
+      `Could not create ${target}: this location supports neither hard links (${linkCode ?? "unknown"}) nor an exclusive create (${code ?? "unknown"}). ` +
+        `Nothing was written. Choose another --out location.`,
+      { path: target, errno: code ?? null }
+    );
+  }
+  try {
+    try {
+      if (!isWindows) fchmodSync(fd, NEW_REPORT_MODE);
+      io.write(fd, content);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  } catch (err) {
+    removeQuietly(target); // ours: created exclusively above
+    throw err;
+  }
+}
+
 /** Put the finished temporary file at `target`: replace it when forced, else only if absent. */
-function publish(io: ShareExportIo, tmp: string, target: string, force: boolean): void {
+function publish(io: ShareExportIo, tmp: string, target: string, force: boolean, content: string): void {
   if (force) {
-    renameSync(tmp, target);
+    renameWithRetry(io, tmp, target);
     return;
   }
   try {
     // A hard link fails with EEXIST when the target exists, so no check-then-write race can overwrite it.
     io.link(tmp, target);
   } catch (err) {
-    removeQuietly(tmp);
     const code = (err as NodeJS.ErrnoException).code;
     if (code === "EEXIST") throw err;
-    // A10: no atomic no-replace publication on this file system. Copying into the destination
-    // would expose a partial file and block a retry, so nothing is published.
-    throw new ShareReportError(
-      "publish_unsupported",
-      `Could not create ${target} without risking an overwrite: this file system does not support hard links (${code ?? "unknown"}). ` +
-        `Nothing was written. Choose an --out on another file system, or pass --force to move the report into place (that replaces any file at this path).`,
-      { path: target, errno: code ?? null }
-    );
+    // No hard links here (EPERM, ENOTSUP, EXDEV, ...): the exclusive-create fallback.
+    removeQuietly(tmp);
+    writeTargetExclusive(io, target, content, code);
+    return;
   }
   removeQuietly(tmp);
 }
@@ -209,7 +266,7 @@ export function exportShareReport(
   try {
     const tmp = writeTemp(io, target, content, reportMode(target, opts.force));
     try {
-      publish(io, tmp, target, opts.force);
+      publish(io, tmp, target, opts.force, content);
     } catch (err) {
       // Ours, and not published (a successful rename or link leaves nothing at tmp to remove).
       removeQuietly(tmp);

@@ -268,8 +268,9 @@ Share reports (report --format md|html):
   "excerpts":"raw" with --include-excerpts. A file is written to a temporary file first and then
   moved into place, so a failed write leaves any earlier report untouched. A new report file is
   created with mode 0600; --force keeps the permissions of the file it replaces. Without --force
-  the file is published with a hard link; on a file system without hard links nothing is written
-  (publish_unsupported).
+  the file is published with a hard link; where hard links are unavailable (FAT32, exFAT, some
+  network shares) it is created exclusively instead, never replacing a file, and removed again if
+  the write fails. publish_unsupported means even that failed: choose another --out location.
 
 Prune rules:
   kvdiff prune [--older-than <dur>]
