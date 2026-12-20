@@ -704,10 +704,13 @@ function extractModelFromRequest(
 
 /**
  * What a buffered (non-SSE) 2xx response body says about the generation:
- * - `readable`: a JSON object (one whole response) or array (a Gemini JSON stream). An object is
- *   complete unless it is a provider error object. An array keeps the stream's own outcome, as the
- *   SSE path does: complete only with its terminal chunk (finishReason / blockReason), else
- *   unterminated, or provider_error when a chunk carried an error.
+ * - `readable`: a JSON object (one whole response) or array (a Gemini JSON stream). An object's
+ *   status follows the provider's own completion evidence (see `bufferedObjectStatus`): a provider
+ *   error object is provider_error, a nonterminal acknowledgement (a Responses object that is
+ *   queued or in_progress, a message whose stop_reason is still null) or an object with no
+ *   generation field at all is unterminated, anything else complete. An array keeps the stream's
+ *   own outcome, as the SSE path does: complete only with its terminal chunk (finishReason /
+ *   blockReason), else unterminated, or provider_error when a chunk carried an error.
  * - `malformed`: not JSON, cut off (including past the inspection buffer), empty, or a JSON
  *   scalar. Nothing reliable about usage or completion can be read from it.
  */
@@ -729,8 +732,43 @@ export function parseProviderBody(provider: ProviderKind, bodyText: string): Pro
   for (const item of items) acc.push(item);
   const outcome = acc.outcome();
   const generationStatus: GenerationStatus =
-    outcome.providerError !== null ? "provider_error" : isStream ? generationStatusOf(outcome) : "complete";
+    outcome.providerError !== null
+      ? "provider_error"
+      : isStream
+        ? generationStatusOf(outcome)
+        : bufferedObjectStatus(payload as Record<string, unknown>);
   return { kind: "readable", payload, usage: acc.finish(), providerError: outcome.providerError, generationStatus };
+}
+
+/** Fields at least one of which every supported provider's generation response carries. */
+const GENERATION_FIELDS = [
+  "usage", "usageMetadata", "choices", "candidates", "promptFeedback", "output", "content",
+  "stop_reason", "stop", "timings", "tokens_evaluated", "object", "type", "status",
+];
+
+/**
+ * M3: completion evidence for one buffered response object, by provider shape.
+ * - Responses API object (`object: "response"` or a `status` beside `output`): completed and
+ *   incomplete are terminal (incomplete cut the OUTPUT short after the whole prompt was read and
+ *   final usage reported, as on the stream path); failed and cancelled are provider errors;
+ *   queued, in_progress or any other status is a nonterminal acknowledgement (background mode);
+ *   an object without a status field is complete.
+ * - Anthropic message (`type: "message"`) with an explicit `stop_reason: null`: not finished.
+ * - An object with none of the generation fields (`{"ok":true}` from a gateway): no evidence that
+ *   a generation happened, so it is never treated as one that completed.
+ * Everything else (including minimal compatible servers that send only `usage`) is complete.
+ */
+function bufferedObjectStatus(obj: Record<string, unknown>): GenerationStatus {
+  const status = typeof obj.status === "string" ? obj.status : null;
+  if (obj.object === "response" || (status !== null && Array.isArray(obj.output))) {
+    // No status field at all (minimal compatible servers): nothing says it is unfinished.
+    if (status === null || status === "completed" || status === "incomplete") return "complete";
+    if (status === "failed" || status === "cancelled") return "provider_error";
+    return "unterminated";
+  }
+  if (obj.type === "message" && "stop_reason" in obj && obj.stop_reason === null) return "unterminated";
+  if (!GENERATION_FIELDS.some((k) => k in obj)) return "unterminated";
+  return "complete";
 }
 
 function generationStatusOf(outcome: StreamOutcome): GenerationStatus {
