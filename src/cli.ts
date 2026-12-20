@@ -32,6 +32,7 @@ export interface ParsedArgs {
   olderThanMs?: number;
   bodiesOnly: boolean;
   keepRecentBodies: number;
+  dryRun: boolean;
   claudeDir?: string;
   codexDir?: string;
   auditPath?: string;
@@ -90,9 +91,10 @@ Options:
   --fail-on-break                 Wrap mode CI gate: exit 2 if any cache break occurs
   --min-hit-rate <pct>            Wrap mode CI gate: exit 2 if weighted hit rate < pct (0-100)
   --json                          Machine-readable JSON output (sessions, report, prune, audit-logs)
-  --older-than <dur>              For prune: delete sessions older than duration (e.g. 14d, 24h)
-  --bodies-only                   For prune: keep metadata/metrics, clear stored raw bodies
-  --keep <n>                      For prune --bodies-only: keep latest N bodies/session (default: 2)
+  --older-than <dur>              For prune: age limit, e.g. 14d, 24h (sessions: by latest turn; default 14d)
+  --bodies-only                   For prune: keep sessions/metadata/metrics, clear stored raw request bodies only
+  --keep <n>                      For prune: keep newest N stored bodies/session (default: 2); requires --bodies-only
+  --dry-run                       For prune: preview exactly what would be deleted or cleared; change nothing
   --claude-dir <dir>              For audit-logs: override Claude Code projects directory
   --codex-dir <dir>               For audit-logs: override Codex sessions directory
   --path <file|dir>               For audit-logs: scan a specific JSONL file or directory
@@ -103,7 +105,19 @@ Options:
   --upstream-gemini <url>         Override Google Gemini / Antigravity API base URL
   --upstream-local <url>          Route OpenAI-compatible traffic to local llama.cpp/vLLM
   -v, --version                   Show version
-  -h, --help                      Show this help`);
+  -h, --help                      Show this help
+
+Prune rules:
+  kvdiff prune [--older-than <dur>]
+      Deletes whole sessions whose latest turn (or creation time, if the session has no turns)
+      is older than <dur> (default 14d). A session with any recent turn is kept in full.
+  kvdiff prune --bodies-only [--keep <n>] [--older-than <dur>]
+      Clears stored request bodies; turns, usage and diagnoses stay. A body is cleared only when it
+      is outside the newest <n> stored bodies of its session (default 2; turns without a stored
+      body are not counted) AND, if --older-than is given, its turn is older than <dur>.
+  Rejected before the database is opened: --keep without --bodies-only, and --keep, --bodies-only,
+  --older-than or --dry-run with any command other than prune.
+  Add --dry-run to preview. Every run reports what changed; add --json for a structured result.`);
 }
 
 export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env): ParsedArgs {
@@ -124,6 +138,7 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env):
     failOnBreak: false,
     bodiesOnly: false,
     keepRecentBodies: 2,
+    dryRun: false,
     dbPath: DEFAULT_DB,
     wrappedCommand,
   };
@@ -135,6 +150,7 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env):
     return kvArgs[nextIdx];
   };
 
+  let keepProvided = false;
   for (let i = 0; i < kvArgs.length; i++) {
     const arg = kvArgs[i];
     if (arg === "-h" || arg === "--help") {
@@ -190,6 +206,9 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env):
         throw new Error(`Invalid --keep "${raw}": expected a non-negative integer`);
       }
       parsed.keepRecentBodies = keep;
+      keepProvided = true;
+    } else if (arg === "--dry-run") {
+      parsed.dryRun = true;
     } else if (arg === "--claude-dir") {
       parsed.claudeDir = requireValue("--claude-dir", ++i);
     } else if (arg === "--codex-dir") {
@@ -228,6 +247,8 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env):
     }
   }
 
+  validatePruneOptions(parsed, keepProvided);
+
   // Capture the child's current destinations before buildProxyEnv redirects it to
   // localhost. Explicit upstream flags retain priority; standalone serve/ui
   // keep their existing defaults.
@@ -244,6 +265,30 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env):
   }
 
   return parsed;
+}
+
+/** Reject prune option combinations that would otherwise be silently ignored or misread. */
+function validatePruneOptions(parsed: ParsedArgs, keepProvided: boolean): void {
+  if (parsed.mode !== "prune") {
+    const pruneOnly = [
+      parsed.bodiesOnly ? "--bodies-only" : null,
+      keepProvided ? "--keep" : null,
+      parsed.olderThanMs !== undefined ? "--older-than" : null,
+      parsed.dryRun ? "--dry-run" : null,
+    ].filter((f): f is string => f !== null);
+    if (pruneOnly.length > 0) {
+      throw new Error(
+        `${pruneOnly.join(", ")} ${pruneOnly.length > 1 ? "apply" : "applies"} only to "kvdiff prune". Run "kvdiff --help" for the prune rules.`
+      );
+    }
+    return;
+  }
+  if (keepProvided && !parsed.bodiesOnly) {
+    throw new Error(
+      `--keep only applies with --bodies-only (it limits how many stored request bodies each session keeps). ` +
+        `To delete whole sessions use "kvdiff prune --older-than <dur>"; to clear bodies use "kvdiff prune --bodies-only --keep <n>".`
+    );
+  }
 }
 
 export interface SessionReportPayload {
@@ -297,11 +342,100 @@ export function evaluateCiGates(
   return { passed: reasons.length === 0, reasons };
 }
 
+function runPrune(store: KvStore, args: ParsedArgs): void {
+  const now = Date.now();
+  const dryRun = args.dryRun;
+  const prefix = dryRun ? "[kvdiff] Dry run: would" : "[kvdiff]";
+  const tail = dryRun ? "Nothing was changed." : `Vacuumed ${args.dbPath}.`;
+
+  if (args.bodiesOnly) {
+    const cutoffMs = args.olderThanMs !== undefined ? now - args.olderThanMs : undefined;
+    const res = store.pruneBodies({ keepPerSession: args.keepRecentBodies, cutoffMs, dryRun });
+    if (!dryRun) store.vacuum();
+    if (args.json) {
+      console.log(
+        JSON.stringify(
+          {
+            schemaVersion: 1,
+            dbPath: args.dbPath,
+            target: "bodies",
+            dryRun,
+            criteria: {
+              keepPerSession: args.keepRecentBodies,
+              olderThanMs: args.olderThanMs ?? null,
+              cutoffMs: cutoffMs ?? null,
+            },
+            bodiesCleared: res.bodiesCleared,
+            sessions: res.sessions,
+          },
+          null,
+          2
+        )
+      );
+      return;
+    }
+    const age = cutoffMs !== undefined ? `, turns before ${new Date(cutoffMs).toISOString()}` : "";
+    console.log(
+      `${dryRun ? `${prefix} clear` : `${prefix} Cleared`} ${res.bodiesCleared} stored request bodies across ${res.sessions.length} sessions ` +
+        `(keeping the newest ${args.keepRecentBodies} stored per session${age}). ${tail}`
+    );
+    for (const s of res.sessions) {
+      console.log(`  - ${s.sessionId}: turns ${s.turnIndexes.join(", ")}`);
+    }
+    return;
+  }
+
+  const olderThanMs = args.olderThanMs ?? 14 * 86_400_000;
+  const cutoffMs = now - olderThanMs;
+  const res = store.pruneSessionsOlderThan(cutoffMs, { dryRun });
+  if (!dryRun) store.vacuum();
+  if (args.json) {
+    console.log(
+      JSON.stringify(
+        {
+          schemaVersion: 1,
+          dbPath: args.dbPath,
+          target: "sessions",
+          dryRun,
+          criteria: { olderThanMs, cutoffMs, ageBasis: "latest_turn_or_creation" },
+          sessionsDeleted: res.sessionsDeleted,
+          turnsDeleted: res.turnsDeleted,
+          sessions: res.sessions,
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+  console.log(
+    `${dryRun ? `${prefix} delete` : `${prefix} Pruned`} ${res.sessionsDeleted} sessions (${res.turnsDeleted} turns) ` +
+      `with no activity since ${new Date(cutoffMs).toISOString()}. ${tail}`
+  );
+  for (const s of res.sessions) {
+    console.log(`  - ${s.sessionId}: ${s.turnCount} turns, last activity ${new Date(s.lastActivityMs).toISOString()}`);
+  }
+}
+
 export async function main(
   argv: string[] = process.argv.slice(2),
   env: NodeJS.ProcessEnv = process.env
 ): Promise<void> {
-  const args = parseArgs(argv, env);
+  let args: ParsedArgs;
+  try {
+    args = parseArgs(argv, env);
+  } catch (err) {
+    const message = (err as Error).message;
+    const sepIdx = argv.indexOf("--");
+    const ownArgs = sepIdx >= 0 ? argv.slice(0, sepIdx) : argv;
+    if (ownArgs.includes("--json")) {
+      console.log(JSON.stringify({ schemaVersion: 1, error: "invalid_arguments", message }));
+    } else {
+      console.error(`[kvdiff] Invalid arguments: ${message}`);
+    }
+    process.exitCode = 1;
+    return;
+  }
   if (args.mode === "help") {
     printHelp();
     return;
@@ -402,26 +536,7 @@ export async function main(
     }
 
     if (args.mode === "prune") {
-      const result: Record<string, unknown> = { schemaVersion: 1, dbPath: args.dbPath };
-      if (args.bodiesOnly) {
-        const cleared = store.pruneBodiesKeepRecent(args.keepRecentBodies);
-        result.bodiesCleared = cleared.bodiesCleared;
-      } else {
-        const olderThanMs = args.olderThanMs ?? 14 * 86_400_000;
-        const pruned = store.pruneSessionsOlderThan(Date.now() - olderThanMs);
-        result.sessionsDeleted = pruned.sessionsDeleted;
-        result.turnsDeleted = pruned.turnsDeleted;
-      }
-      store.vacuum();
-      if (args.json) {
-        console.log(JSON.stringify(result, null, 2));
-      } else if (args.bodiesOnly) {
-        console.log(`[kvdiff] Cleared ${String(result.bodiesCleared)} stored request bodies and vacuumed ${args.dbPath}.`);
-      } else {
-        console.log(
-          `[kvdiff] Pruned ${String(result.sessionsDeleted)} sessions (${String(result.turnsDeleted)} turns) and vacuumed ${args.dbPath}.`
-        );
-      }
+      runPrune(store, args);
       return;
     }
 
