@@ -11,6 +11,8 @@ import { runWrappedCommand } from "./launcher/spawn.js";
 import { formatExitSummary, formatTurnLine } from "./launcher/hud.js";
 import { auditLocalLogs, formatLogAuditReport, LOG_AUDIT_SCHEMA_VERSION, LogAuditError } from "./audit/logs.js";
 import type { SessionSummary, TurnSummary } from "./types.js";
+import { exportShareReport } from "./report/export.js";
+import { SHARE_EXPORT_SCHEMA_VERSION, ShareReportError, type ShareFormat } from "./report/share.js";
 // Single source of truth: tsup inlines package.json's version into dist/cli.js at build time,
 // and vitest resolves the same file when tests import src/cli.ts.
 import packageJson from "../package.json" with { type: "json" };
@@ -45,6 +47,14 @@ export interface ParsedArgs {
   upstreamGemini?: string;
   upstreamLocal?: string;
   routePrefix?: string;
+  /** report: output format; "text" (default) is the console summary, md|html the redacted share report. */
+  reportFormat?: "text" | ShareFormat;
+  /** report --format md|html: file to write (HTML defaults to kvdiff-report-<session>.html). */
+  outPath?: string;
+  /** report --format md|html: overwrite an existing --out file. */
+  force?: boolean;
+  /** report --format md|html: add before/after diff excerpts (refused for privacy-mode turns). */
+  includeExcerpts?: boolean;
   wrappedCommand: string[];
 }
 
@@ -114,6 +124,8 @@ Usage:
   kvdiff ui [options]             Open waterfall UI for existing ~/.kvdiff/kvdiff.db
   kvdiff sessions [--json]        List recorded sessions from SQLite DB
   kvdiff report [id] [--json]     Print session cache report (defaults to latest session)
+  kvdiff report [id] --format md|html [--out <file>] [--force] [--include-excerpts]
+                                  Shareable one-page report, redacted (see "Share reports" below)
   kvdiff prune [options]          Prune old sessions or stored request bodies + VACUUM
   kvdiff audit-logs [options]     Audit local Claude Code & Codex JSONL logs offline
   kvdiff --demo [options]         Launch pre-baked 16-turn Claude+MCP & Antigravity/Gemini demo
@@ -130,6 +142,12 @@ Options:
   --min-hit-rate <pct>            Wrap mode CI gate: exit 2 if weighted hit rate < pct (0-100);
                                   exit 3 (insufficient data) if no turn after warm-up had measured usage
   --json                          Machine-readable JSON output (sessions, report, prune, audit-logs)
+  --format <fmt>                  For report: text (default), md, html, or json (same as --json)
+  --out <file>                    For report --format md|html: write to <file> (Markdown otherwise goes
+                                  to stdout; HTML defaults to ./kvdiff-report-<session>.html)
+  --force                         For report --format md|html: overwrite an existing --out file
+  --include-excerpts              For report --format md|html: add before/after prompt excerpts at
+                                  each break (refused for turns recorded with --no-store-body)
   --older-than <dur>              For prune: age limit, e.g. 14d, 24h (sessions: by latest turn; default 14d)
   --bodies-only                   For prune: keep sessions/metadata/metrics, clear stored raw request bodies only
   --keep <n>                      For prune: keep newest N stored bodies/session (default: 2); requires --bodies-only
@@ -155,6 +173,16 @@ Session API (UI data at /__kvdiff/api/*):
   Scripts: send "Authorization: Bearer <t>" with the token from ~/.kvdiff/ui-token
   ($KVDIFF_HOME/ui-token when set; removed on clean shutdown). Missing/wrong token: HTTP 401
   {"error":{"code":"unauthorized"}}. Proxy traffic to providers never needs the token.
+
+Share reports (report --format md|html):
+  Redacted by default: no prompt or response text, diff excerpts, request bodies, session command
+  or label, endpoints, hostnames, file paths, database path, keys or headers. JSON paths keep array
+  indexes and known schema keys; other keys show as […]. Shows provider, models, turns, time span
+  (date to the day), weighted hit rate, breaks (turn, kind, byte, path, tokens re-read, cost or
+  "price unknown"), heal notes, pricing date and kvdiff version, with a "Made with kvdiff" footer.
+  Never overwrites a file without --force. Errors exit 1 with a code (session_not_found,
+  output_exists, excerpts_unavailable, write_failed); under --json as {"error":{"code":...}}, and
+  success prints {"schemaVersion":1,"format","sessionId","path","bytes","redacted":true,...}.
 
 Prune rules:
   kvdiff prune [--older-than <dur>]
@@ -208,6 +236,7 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env):
   };
 
   let keepProvided = false;
+  let formatProvided = false;
   for (let i = 0; i < kvArgs.length; i++) {
     const arg = kvArgs[i];
     if (arg === "-h" || arg === "--help") {
@@ -301,12 +330,25 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env):
       parsed.upstreamLocal = requireValue("--upstream-local", ++i);
     } else if (arg === "--route-prefix") {
       parsed.routePrefix = requireValue("--route-prefix", ++i);
+    } else if (arg === "--format") {
+      const raw = requireValue("--format", ++i);
+      if (raw === "json") parsed.json = true;
+      else if (raw === "text" || raw === "md" || raw === "html") parsed.reportFormat = raw;
+      else throw new Error(`Invalid --format "${raw}": expected text, md, html or json`);
+      formatProvided = true;
+    } else if (arg === "--out") {
+      parsed.outPath = requireValue("--out", ++i);
+    } else if (arg === "--force") {
+      parsed.force = true;
+    } else if (arg === "--include-excerpts") {
+      parsed.includeExcerpts = true;
     } else if (arg.startsWith("-")) {
       throw new Error(`Unknown option: ${arg}. Run "kvdiff --help" for usage.`);
     }
   }
 
   validatePruneOptions(parsed, keepProvided);
+  validateReportOptions(parsed, formatProvided);
 
   // Capture the child's current destinations before buildProxyEnv redirects it to
   // localhost. Explicit upstream flags retain priority; standalone serve/ui
@@ -347,6 +389,26 @@ function validatePruneOptions(parsed: ParsedArgs, keepProvided: boolean): void {
       `--keep only applies with --bodies-only (it limits how many stored request bodies each session keeps). ` +
         `To delete whole sessions use "kvdiff prune --older-than <dur>"; to clear bodies use "kvdiff prune --bodies-only --keep <n>".`
     );
+  }
+}
+
+/** Reject report-only options elsewhere, and share-report options without --format md|html. */
+function validateReportOptions(parsed: ParsedArgs, formatProvided: boolean): void {
+  const shareOnly = [
+    parsed.outPath !== undefined ? "--out" : null,
+    parsed.force ? "--force" : null,
+    parsed.includeExcerpts ? "--include-excerpts" : null,
+  ].filter((f): f is string => f !== null);
+  if (parsed.mode !== "report") {
+    const reportOnly = [formatProvided ? "--format" : null, ...shareOnly].filter((f): f is string => f !== null);
+    if (reportOnly.length > 0) {
+      throw new Error(`${reportOnly.join(", ")} ${reportOnly.length > 1 ? "apply" : "applies"} only to "kvdiff report".`);
+    }
+    return;
+  }
+  const share = parsed.reportFormat === "md" || parsed.reportFormat === "html";
+  if (!share && shareOnly.length > 0) {
+    throw new Error(`${shareOnly.join(", ")} ${shareOnly.length > 1 ? "require" : "requires"} --format md|html.`);
   }
 }
 
@@ -573,6 +635,47 @@ function runPrune(store: KvStore, args: ParsedArgs): void {
   }
 }
 
+/** `report --format md|html`: write the redacted share report, or a coded error (JSON under --json). */
+function runShareReport(report: SessionReportPayload | null, args: ParsedArgs, format: ShareFormat): void {
+  const fail = (err: ShareReportError): void => {
+    if (args.json) console.log(JSON.stringify({ schemaVersion: SHARE_EXPORT_SCHEMA_VERSION, error: err.toJSON() }, null, 2));
+    else console.error(`[kvdiff] ${err.code}: ${err.message}`);
+    process.exitCode = 1;
+  };
+  if (!report) {
+    fail(
+      new ShareReportError("session_not_found", `Session not found${args.sessionId ? `: ${args.sessionId}` : " (no sessions recorded)"}.`, {
+        sessionId: args.sessionId ?? null,
+      })
+    );
+    return;
+  }
+  let res;
+  try {
+    res = exportShareReport(report, {
+      format,
+      outPath: args.outPath,
+      force: args.force === true,
+      includeExcerpts: args.includeExcerpts === true,
+      version: KVDIFF_VERSION,
+    });
+  } catch (err) {
+    if (err instanceof ShareReportError) {
+      fail(err);
+      return;
+    }
+    throw err;
+  }
+  const { content, ...receipt } = res;
+  if (args.json) {
+    console.log(JSON.stringify(res.path === null ? { ...receipt, content } : receipt, null, 2));
+  } else if (res.path === null) {
+    console.log(content.replace(/\n$/, ""));
+  } else {
+    console.log(`[kvdiff] Wrote ${format === "html" ? "HTML" : "Markdown"} report (redacted): ${res.path}`);
+  }
+}
+
 export async function main(
   argv: string[] = process.argv.slice(2),
   env: NodeJS.ProcessEnv = process.env,
@@ -682,6 +785,10 @@ export async function main(
 
     if (args.mode === "report") {
       const report = buildSessionReport(store, args.sessionId);
+      if (args.reportFormat === "md" || args.reportFormat === "html") {
+        runShareReport(report, args, args.reportFormat);
+        return;
+      }
       if (!report) {
         if (args.json) {
           console.log(JSON.stringify({ error: "session_not_found", sessionId: args.sessionId ?? null }));
