@@ -121,6 +121,23 @@ Then point your client base URL:
 - `OPENAI_BASE_URL=http://127.0.0.1:4318/v1`
 - `GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:4318`
 
+### Share a report
+
+Paste a session into a GitHub issue or post it as a page. Share reports are redacted by default.
+
+```bash
+# GitHub-flavoured Markdown on stdout (latest session, or pass a session id)
+npx @drod915/kvdiff report --format md > kvdiff-report.md
+
+# One self-contained HTML page (no scripts, fonts or remote requests), print-friendly
+npx @drod915/kvdiff report run-1a2b3c4d --format html --out cache-report.html
+```
+
+- **Included:** provider, models, turn count, time span (the date to the day only), weighted cache hit rate, spend and dollars lost (or `price unknown`, never a fake $0), and for each break the turn, plain-language kind, byte offset, JSON path, tokens re-read and cost. Also heal notes, the pricing table date, the kvdiff version and a "Made with kvdiff" footer.
+- **Left out:** prompt and response text, diff excerpts, request bodies, the session label and command, endpoints, hostnames, file paths (including the database path), API keys and headers. JSON paths keep array indexes and known schema keys; any other key becomes `[…]` (`$.metadata["my key"]` → `$.metadata[…]`). A diagnosis kind the renderer does not know prints its raw name and a scrubbed summary.
+- **Options:** `--out <file>` writes a file (HTML without `--out` goes to `./kvdiff-report-<session>.html`). An existing file is never overwritten without `--force`. `--include-excerpts` adds the before/after excerpt at each break. It is refused (`excerpts_unavailable`) for turns recorded with `--no-store-body`, which have no excerpts.
+- **For scripts:** add `--json` to get a receipt `{"schemaVersion":1,"format","sessionId","path","bytes","redacted":true,"excerptsIncluded"}` (Markdown without `--out` adds `content`). Failures exit 1 with `{"error":{"code":...}}`, where the code is `session_not_found`, `output_exists`, `excerpts_unavailable` or `write_failed`. `report --json` (schema v2) is unchanged; `--format json` is the same as `--json`.
+
 ---
 
 ## Local llama.cpp / vLLM

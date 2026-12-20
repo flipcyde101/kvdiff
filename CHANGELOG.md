@@ -4,6 +4,10 @@ All notable changes to kvdiff are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- `kvdiff report [id] --format md|html [--out <file>] [--force] [--include-excerpts]` writes a one-page share report for a GitHub issue or a post. Markdown goes to stdout unless `--out` is given. HTML is one self-contained file with no scripts, fonts or remote requests (enforced by a Content-Security-Policy meta tag), in the CydeWork Labs look, with a light print stylesheet. It is written to `--out` or `./kvdiff-report-<session>.html`. Reports are redacted by default: no prompt or response text, diff excerpts, request bodies, session label or command, endpoints, hostnames, file paths or keys. JSON paths keep indexes and known schema keys only, and other keys show as `[…]`. Each report carries the pricing date, the kvdiff version and a "Made with kvdiff" backlink. Files are never overwritten without `--force`. `--include-excerpts` adds the before/after excerpts and is refused for privacy-mode turns. Errors exit 1 with a code (`session_not_found`, `output_exists`, `excerpts_unavailable`, `write_failed`), shown as `{"error":{"code":...}}` under `--json`, which otherwise prints a receipt (`schemaVersion: 1`). `--format json` is an alias for `--json`; the text report and `report --json` schema v2 are unchanged.
+
 ### Security
 
 - The session API (`/__kvdiff/api/sessions`, `.../turns`, `/__kvdiff/api/events`) now requires a per-launch access token. `serve`, `ui` and `--demo` print `http://127.0.0.1:<port>/?token=<t>`; opening it sets an `HttpOnly; SameSite=Strict` cookie and redirects to `/`. Scripts send `Authorization: Bearer <t>` using `~/.kvdiff/ui-token` (`$KVDIFF_HOME/ui-token`), which is user-only and removed on clean shutdown. Missing or wrong tokens get HTTP 401 `{"error":{"code":"unauthorized"}}`. Before, any local process could read session metadata and diagnostic excerpts.
