@@ -40,8 +40,14 @@ const EXCERPTS_PRUNED = `json_set(diagnosis_json,
 /**
  * A diagnosis an older build wrote with excerpts but no baseline reference (missing or JSON null):
  * the body its earlier excerpt was cut from is unknown, so any other turn of the session may be it.
+ * The JSON marker is what readers see; the indexed excerpt_unverified column is what the store
+ * queries (D06).
  */
-const EXCERPT_UNVERIFIED = `json_extract(diagnosis_json, '$.excerptProvenance') = 'unverified'`;
+const EXCERPT_UNVERIFIED_JSON = `json_extract(diagnosis_json, '$.excerptProvenance') = 'unverified'`;
+/** A row's body is not stored (privacy mode, pruned, or never had one). Matches idx_turns_no_body. */
+const NO_BODY = (t: string) => `(length(${t}.raw_request_body) = 0 AND COALESCE(length(${t}.raw_request_body_gz), 0) = 0)`;
+/** The diagnosis recorded no baseline turn (missing or JSON null). */
+const NO_BASELINE = `COALESCE(json_type(turns.diagnosis_json, '$.prevTurnIndex'), 'null') = 'null'`;
 
 /** Rows per transaction in open-time migrations, so memory stays bounded on large databases. */
 const MIGRATION_BATCH = 256;
@@ -49,8 +55,11 @@ const MIGRATION_BATCH = 256;
 const ANCESTRY_CANDIDATES = 64;
 /** Pages read before the search is reported as truncated (no reliable comparison). */
 const ANCESTRY_MAX_PAGES = 32;
-/** Schema version this build writes (PRAGMA user_version). 4: per-row cost version (cost_version). */
-const SCHEMA_VERSION = 4;
+/**
+ * Schema version this build writes (PRAGMA user_version). 4: per-row cost version (cost_version).
+ * 5: indexed excerpt provenance (excerpt_unverified), backfilled once over every row (H5).
+ */
+const SCHEMA_VERSION = 5;
 /**
  * Cost and measurement semantics a row was written with (cost_version), versioned apart from the
  * fingerprint: the current dated rate table, failed generations unmeasured, losses only with token
@@ -529,11 +538,18 @@ export class KvStore {
       // Cost and measurement semantics (COST_VERSION). NULL: written by an older build, re-evaluated once.
       this.db.exec("ALTER TABLE turns ADD COLUMN cost_version INTEGER;");
     }
+    if (!existing.has("excerpt_unverified")) {
+      // 1: the diagnosis keeps excerpts whose source turn was never recorded (see EXCERPT_UNVERIFIED_JSON).
+      this.db.exec("ALTER TABLE turns ADD COLUMN excerpt_unverified INTEGER;");
+    }
     // Partial indexes keep the every-open passes below to the rows they still have to fix.
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_turns_fp_pending ON turns (id) WHERE fp_version IS NULL;
       DROP INDEX IF EXISTS idx_turns_cost_pending;
       CREATE INDEX IF NOT EXISTS idx_turns_cost_version_pending ON turns (id) WHERE cost_version IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_turns_excerpt_unverified ON turns (session_id) WHERE excerpt_unverified = 1;
+      CREATE INDEX IF NOT EXISTS idx_turns_no_body ON turns (session_id)
+        WHERE length(raw_request_body) = 0 AND COALESCE(length(raw_request_body_gz), 0) = 0;
     `);
     const version = Number((this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version);
     if (version < 1) {
@@ -543,6 +559,10 @@ export class KvStore {
       this.db.exec("UPDATE turns SET explicit_key = NULL WHERE healed = 1 AND explicit_key = 'kvdiff-' || session_id;");
     }
     this.quarantineUnreadableRows();
+    // Once per database (H5): rows any earlier build settled (fp_version set, no provenance marker,
+    // e.g. by the previous 0.2 build) get their excerpt provenance too, and lose excerpts whose
+    // possible source body is already gone.
+    if (version < 5) this.backfillExcerptProvenance();
     this.scrubOlderRowsExcerpts();
     // Every open, not once: an older build can keep writing rows with its own algorithm into a
     // migrated database, and those rows must be comparable with the ones this build writes.
@@ -1498,14 +1518,14 @@ export class KvStore {
   /**
    * Clear the excerpts cut from the bodies of `ids`: those turns' own excerpts, the excerpts of
    * turns diagnosed against one of them, and unverified excerpts (no recorded baseline, see
-   * EXCERPT_UNVERIFIED) of other turns in the same session (turn order
+   * EXCERPT_UNVERIFIED_JSON, excerpt_unverified) of other turns in the same session (turn order
    * need not follow request order, so any of them may be the source). Returns the turns changed.
    */
   private clearExcerptsFrom(ids: number[]): Array<{ session_id: string; turn_index: number }> {
     return this.db
       .prepare(`
         WITH cleared(id) AS (SELECT value FROM json_each(?))
-        UPDATE turns SET diagnosis_json = ${EXCERPTS_PRUNED}
+        UPDATE turns SET diagnosis_json = ${EXCERPTS_PRUNED}, excerpt_unverified = NULL
         WHERE ${HAS_EXCERPT}
           AND (
             id IN (SELECT id FROM cleared)
@@ -1515,7 +1535,7 @@ export class KvStore {
                 AND b.turn_index = json_extract(turns.diagnosis_json, '$.prevTurnIndex')
             )
             OR (
-              ${EXCERPT_UNVERIFIED}
+              (turns.excerpt_unverified = 1 OR ${EXCERPT_UNVERIFIED_JSON})
               AND EXISTS (
                 SELECT 1 FROM turns b JOIN cleared c ON c.id = b.id
                 WHERE b.session_id = turns.session_id AND b.id != turns.id
@@ -1547,40 +1567,63 @@ export class KvStore {
     `);
   }
 
+  /** Excerpts cut from a body that is no longer stored: the turn's own, its baseline's, or (no baseline recorded) any in the session. */
+  private static readonly SOURCE_BODY_GONE = `(
+    ${NO_BODY("turns")}
+    OR EXISTS (
+      SELECT 1 FROM turns b
+      WHERE b.session_id = turns.session_id
+        AND b.turn_index = json_extract(turns.diagnosis_json, '$.prevTurnIndex')
+        AND ${NO_BODY("b")}
+    )
+    OR (
+      ${NO_BASELINE}
+      AND EXISTS (SELECT 1 FROM turns b INDEXED BY idx_turns_no_body WHERE b.session_id = turns.session_id AND ${NO_BODY("b")})
+    )
+  )`;
+
   /**
-   * Scrub excerpts older builds kept after their source body was gone, in rows written by an older
-   * build (fp_version NULL: every row on the first open after an upgrade, and rows an older build
-   * wrote into a migrated database since): the turn's own body, its baseline's body, or, for
-   * diagnoses that never recorded their baseline (missing or JSON null), any body-less turn in the
-   * same session (the source cannot be ruled out). Runs before the fingerprint pass marks those rows.
-   * Such diagnoses that keep their excerpts are marked unverified, so a later prune of any earlier
-   * body of the session clears them, and so does a later open after a body went missing (H5).
+   * One pass over every row, once per database (user_version < 5): excerpts whose source body is
+   * already gone are cleared, and the remaining diagnoses without a recorded baseline are marked
+   * unverified (JSON marker and indexed column), whichever build settled them (H5).
+   */
+  private backfillExcerptProvenance(): void {
+    this.db.exec(`
+      UPDATE turns SET diagnosis_json = ${EXCERPTS_PRUNED}, excerpt_unverified = NULL
+      WHERE ${HAS_EXCERPT} AND ${KvStore.SOURCE_BODY_GONE};
+      UPDATE turns SET diagnosis_json = json_set(diagnosis_json, '$.excerptProvenance', 'unverified'), excerpt_unverified = 1
+      WHERE ${HAS_EXCERPT} AND (${NO_BASELINE} OR ${EXCERPT_UNVERIFIED_JSON});
+    `);
+  }
+
+  /**
+   * Every open, on indexes only (D06):
+   * - rows an older build wrote since (fp_version NULL) lose excerpts whose source body is gone, and
+   *   the rest of those without a recorded baseline are marked unverified;
+   * - unverified excerpts in a session where any body is no longer stored (an older build pruned it)
+   *   are cleared; unverified rows without excerpts are unmarked, so the index stays small.
+   * Runs before the fingerprint pass marks the older rows.
    */
   private scrubOlderRowsExcerpts(): void {
-    const NO_BODY = (t: string) => `(length(${t}.raw_request_body) = 0 AND COALESCE(length(${t}.raw_request_body_gz), 0) = 0)`;
-    const NO_BASELINE = `COALESCE(json_type(turns.diagnosis_json, '$.prevTurnIndex'), 'null') = 'null'`;
     this.db.exec(`
-      UPDATE turns SET diagnosis_json = ${EXCERPTS_PRUNED}
-      WHERE (turns.fp_version IS NULL OR ${EXCERPT_UNVERIFIED}) AND ${HAS_EXCERPT}
-        AND (
-          ${NO_BODY("turns")}
-          OR EXISTS (
-            SELECT 1 FROM turns b
-            WHERE b.session_id = turns.session_id
-              AND b.turn_index = json_extract(turns.diagnosis_json, '$.prevTurnIndex')
-              AND ${NO_BODY("b")}
-          )
-          OR (
-            ${NO_BASELINE}
-            AND EXISTS (
-              SELECT 1 FROM turns b
-              WHERE b.session_id = turns.session_id AND ${NO_BODY("b")}
-            )
-          )
-        );
-      UPDATE turns SET diagnosis_json = json_set(diagnosis_json, '$.excerptProvenance', 'unverified')
+      UPDATE turns SET diagnosis_json = ${EXCERPTS_PRUNED}, excerpt_unverified = NULL
+      WHERE turns.fp_version IS NULL AND ${HAS_EXCERPT} AND ${KvStore.SOURCE_BODY_GONE};
+      UPDATE turns SET diagnosis_json = json_set(diagnosis_json, '$.excerptProvenance', 'unverified'), excerpt_unverified = 1
       WHERE turns.fp_version IS NULL AND ${HAS_EXCERPT} AND ${NO_BASELINE};
+      ${KvStore.UNVERIFIED_SCRUB};
+      UPDATE turns SET excerpt_unverified = NULL WHERE excerpt_unverified = 1 AND NOT ${HAS_EXCERPT};
     `);
+  }
+
+  private static readonly UNVERIFIED_SCRUB = `
+      UPDATE turns SET diagnosis_json = ${EXCERPTS_PRUNED}, excerpt_unverified = NULL
+      WHERE excerpt_unverified = 1
+        AND EXISTS (SELECT 1 FROM turns b INDEXED BY idx_turns_no_body WHERE b.session_id = turns.session_id AND ${NO_BODY("b")})`;
+
+  /** The query plan of the every-open unverified-excerpt scrub, for checking it stays on indexes. */
+  explainExcerptScrub(): string {
+    const rows = this.db.prepare(`EXPLAIN QUERY PLAN ${KvStore.UNVERIFIED_SCRUB}`).all() as Array<{ detail: string }>;
+    return rows.map((r) => r.detail).join("\n");
   }
 
   /** Back-compat wrapper: keep the newest `keepPerSession` stored bodies per session, no age filter. */
