@@ -56,7 +56,10 @@ export function createAnthropicUsageAccumulator(): UsageAccumulator {
   let outputTokens = 0;
   let sawInput = false;
   let sawCacheRead = false;
-  let sawCacheWrite = false;
+  // The write count is complete with the aggregate, or with both TTL buckets; one bucket alone is not.
+  let sawWriteAggregate = false;
+  let saw5m = false;
+  let saw1h = false;
   let sawOutput = false;
   let terminal = false;
   let providerError: string | null = null;
@@ -73,19 +76,19 @@ export function createAnthropicUsageAccumulator(): UsageAccumulator {
     }
     if (typeof u.cache_creation_input_tokens === "number") {
       cacheWriteTokens = u.cache_creation_input_tokens;
-      sawCacheWrite = true;
+      sawWriteAggregate = true;
     }
     const cc = asRecord(u.cache_creation) as AnthropicCacheCreationShape | null;
     if (cc) {
       if (typeof cc.ephemeral_5m_input_tokens === "number") {
         cacheWrite5mTokens = cc.ephemeral_5m_input_tokens;
-        sawCacheWrite = true;
+        saw5m = true;
       }
       if (typeof cc.ephemeral_1h_input_tokens === "number") {
         cacheWrite1hTokens = cc.ephemeral_1h_input_tokens;
-        sawCacheWrite = true;
+        saw1h = true;
       }
-      if (cacheWriteTokens === 0 && (cacheWrite5mTokens !== undefined || cacheWrite1hTokens !== undefined)) {
+      if (!sawWriteAggregate && (saw5m || saw1h)) {
         cacheWriteTokens = (cacheWrite5mTokens ?? 0) + (cacheWrite1hTokens ?? 0);
       }
     }
@@ -125,6 +128,7 @@ export function createAnthropicUsageAccumulator(): UsageAccumulator {
     },
     finish(): TokenUsage {
       // The prompt is input + cache reads + cache writes; the cache is measured only when all three were reported.
+      const sawCacheWrite = sawWriteAggregate || (saw5m && saw1h);
       const reported = { prompt: sawInput, cacheRead: sawCacheRead, cacheWrite: sawCacheWrite, output: sawOutput };
       const result: TokenUsage = {
         inputTokens,

@@ -23,6 +23,13 @@ export function createOpenAiUsageAccumulator(): UsageAccumulator {
   let promptMs: number | undefined;
   let promptEvalTokens: number | undefined;
   let cacheN: number | undefined;
+  /** llama.cpp timings.predicted_n: cumulative over a stream, so the last value counts. */
+  let timingPredicted: number | undefined;
+  let cacheWrite = 0;
+  let sawCacheWrite = false;
+  /** Choice indexes seen and finished: a multi-choice generation ends when every choice has finished. */
+  const choicesSeen = new Set<number>();
+  const choicesFinished = new Set<number>();
   let sawPrompt = false;
   let sawCacheRead = false;
   let sawOutput = false;
@@ -44,16 +51,21 @@ export function createOpenAiUsageAccumulator(): UsageAccumulator {
     }
     // Responses API terminal events; response.incomplete (e.g. max_output_tokens) still ends cleanly.
     if (type === "response.completed" || type === "response.incomplete") terminal = true;
-    // Chat Completions: a finish_reason on any choice ends the generation (usage may follow).
+    // Chat Completions and legacy completions: each choice ends with a finish_reason (usage may
+    // follow). Streamed legacy completions use object "text_completion" on every chunk, so the
+    // object type alone says nothing; a multi-choice (n > 1) generation ends with its last choice.
     if (Array.isArray(obj.choices)) {
       for (const choice of obj.choices) {
-        const fr = asRecord(choice)?.finish_reason;
-        if (typeof fr === "string" && fr) terminal = true;
+        const rec = asRecord(choice);
+        if (!rec) continue;
+        const index = typeof rec.index === "number" && Number.isFinite(rec.index) ? rec.index : 0;
+        choicesSeen.add(index);
+        if (typeof rec.finish_reason === "string" && rec.finish_reason) choicesFinished.add(index);
       }
     }
     // llama.cpp native /completion streams end with stop: true; non-streaming bodies are whole.
     if (obj.stop === true) terminal = true;
-    if (obj.object === "chat.completion" || obj.object === "text_completion" || obj.object === "response") {
+    if (obj.object === "chat.completion" || obj.object === "response") {
       if (obj.object !== "response" || obj.status === "completed" || obj.status === "incomplete") terminal = true;
     }
   };
@@ -83,6 +95,14 @@ export function createOpenAiUsageAccumulator(): UsageAccumulator {
         sawCacheRead = true;
         if (promptDetails.cached_tokens > 0) cacheRead = promptDetails.cached_tokens;
       }
+      // An explicit cache-write count (part of the prompt tokens), where the usage carries one.
+      const writeCount = isFiniteNum(promptDetails?.cache_write_tokens)
+        ? promptDetails?.cache_write_tokens
+        : usage.cache_write_input_tokens;
+      if (isFiniteNum(writeCount)) {
+        sawCacheWrite = true;
+        cacheWrite = Math.max(0, writeCount);
+      }
 
       const outDetails = asRecord(usage.completion_tokens_details) ?? asRecord(usage.output_tokens_details);
       if (outDetails && isFiniteNum(outDetails.reasoning_tokens)) {
@@ -100,10 +120,7 @@ export function createOpenAiUsageAccumulator(): UsageAccumulator {
         cacheN = timings.cache_n;
         cacheRead = Math.max(cacheRead, timings.cache_n);
       }
-      if (isFiniteNum(timings.predicted_n) && !sawOutput) {
-        sawOutput = true;
-        outputTokens = Math.max(outputTokens, timings.predicted_n);
-      }
+      if (isFiniteNum(timings.predicted_n)) timingPredicted = timings.predicted_n;
     }
   };
 
@@ -115,26 +132,35 @@ export function createOpenAiUsageAccumulator(): UsageAccumulator {
       terminal = true;
     },
     outcome(): StreamOutcome {
-      return { terminal: terminal && providerError === null, providerError };
+      const choicesDone = choicesSeen.size > 0 && [...choicesSeen].every((i) => choicesFinished.has(i));
+      return { terminal: (terminal || choicesDone) && providerError === null, providerError };
     },
     finish(): TokenUsage {
+      // llama.cpp without a usage block: output is the last cumulative predicted_n.
+      if (!sawOutput && timingPredicted !== undefined) {
+        sawOutput = true;
+        outputTokens = timingPredicted;
+      }
       // llama.cpp without a usage block: the prompt is known only when both halves were reported.
       if (!sawPrompt && cacheN !== undefined && promptEvalTokens !== undefined) {
         sawPrompt = true;
         totalPrompt = cacheN + promptEvalTokens;
       }
-      const inputTokens = Math.max(0, totalPrompt - cacheRead);
-      // OpenAI-style usage has no separate cache-write counter; writes are implied, never a gap.
+      const writes = Math.min(cacheWrite, Math.max(0, totalPrompt - cacheRead));
+      const inputTokens = Math.max(0, totalPrompt - cacheRead - writes);
+      // Without a write count, writes are inside the prompt tokens (implied, never a gap); a model
+      // with a write premium is then priced with CACHE_WRITE_UNREPORTED (see estimateCost).
       const reported = { prompt: sawPrompt, cacheRead: sawCacheRead, cacheWrite: true, output: sawOutput };
       const result: TokenUsage = {
         inputTokens,
         cacheReadTokens: cacheRead,
-        cacheWriteTokens: 0,
+        cacheWriteTokens: writes,
         outputTokens,
         totalPromptTokens: totalPrompt,
         usageAvailable: reported.prompt && reported.cacheRead,
         reported,
       };
+      if (!sawCacheWrite) result.cacheWriteImplied = true;
       if (reasoningTokens !== undefined) result.reasoningTokens = reasoningTokens;
       if (promptMs !== undefined) result.promptMs = promptMs;
       if (promptEvalTokens !== undefined) result.promptEvalTokens = promptEvalTokens;

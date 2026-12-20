@@ -28,6 +28,7 @@ export function createGeminiUsageAccumulator(): UsageAccumulator {
   let thoughtsTokens = 0;
   let totalTokens: number | undefined;
   let toolUsePromptTokens = 0;
+  let sawToolUse = false;
   let sawThoughts = false;
   let sawPrompt = false;
   let sawCandidates = false;
@@ -68,6 +69,7 @@ export function createGeminiUsageAccumulator(): UsageAccumulator {
       thoughtsTokens = Math.max(thoughtsTokens, meta.thoughtsTokenCount);
     }
     if (isFiniteNum(meta.toolUsePromptTokenCount)) {
+      sawToolUse = true;
       toolUsePromptTokens = Math.max(toolUsePromptTokens, meta.toolUsePromptTokenCount);
     }
     if (isFiniteNum(meta.totalTokenCount)) totalTokens = Math.max(totalTokens ?? 0, meta.totalTokenCount);
@@ -86,13 +88,19 @@ export function createGeminiUsageAccumulator(): UsageAccumulator {
     finish(): TokenUsage {
       const inputTokens = Math.max(0, totalPrompt - cacheRead);
       // Gemini bills thoughtsTokenCount at the output token rate outside candidatesTokenCount.
-      let outputTokens = candidatesTokens + thoughtsTokens;
-      let sawOutput = sawCandidates || sawThoughts;
-      if (!sawOutput && sawPrompt && totalTokens !== undefined) {
-        // No candidates listed (e.g. an empty or blocked answer): output is what the total leaves over.
+      // totalTokenCount = prompt + tool-use prompt + candidates + thoughts.
+      let outputTokens = 0;
+      let sawOutput = false;
+      if (sawCandidates) {
         sawOutput = true;
-        outputTokens = Math.max(0, totalTokens - totalPrompt - toolUsePromptTokens);
+        outputTokens = candidatesTokens + thoughtsTokens;
+      } else if (sawPrompt && totalTokens !== undefined) {
+        // No candidates count (an empty or blocked answer, or thoughts only): output, thoughts
+        // included, is what the total leaves over.
+        sawOutput = true;
+        outputTokens = Math.max(thoughtsTokens, totalTokens - totalPrompt - toolUsePromptTokens);
       }
+      // Thoughts alone with no total: the candidates part is unknown, so output stays unreported.
       // Gemini omits cachedContentTokenCount when nothing came from cache, so a reported prompt
       // also reports the cache read; there is no separate cache-write counter.
       const reported = { prompt: sawPrompt, cacheRead: sawPrompt, cacheWrite: true, output: sawOutput };
@@ -106,6 +114,10 @@ export function createGeminiUsageAccumulator(): UsageAccumulator {
         reported,
       };
       if (sawThoughts) result.reasoningTokens = thoughtsTokens;
+      // Tool-use prompt tokens are billed as input but are not part of the cached request prefix.
+      if (sawToolUse) result.toolUsePromptTokens = toolUsePromptTokens;
+      // Gemini reports no cache-write counter; writes are billed inside the prompt tokens.
+      result.cacheWriteImplied = true;
       return result;
     },
   };
