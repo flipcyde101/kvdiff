@@ -3,6 +3,7 @@ import http from "node:http";
 import { KvStore } from "../src/store.js";
 import { createProxyServer } from "../src/proxy/server.js";
 import type { TurnRecord } from "../src/types.js";
+import { SESSION_A, claudeCodeMetadata } from "./helpers/claude-code.js";
 
 /**
  * 6A01 / 6A07 (round 6): --heal-timestamps never takes a clock from a provisional compaction
@@ -55,8 +56,9 @@ async function setup() {
         await fetch(`${proxy.url}/v1/messages`, {
           method: "POST",
           headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" },
-          // One client conversation key: without it no compaction comparison exists at all (H4).
-          body: JSON.stringify({ prompt_cache_key: "conv-1", model: "claude-sonnet-4-5", system: sys(clock), tools: bigTools, messages: history(n) }),
+          // One Claude Code session (its hashed metadata.user_id is the conversation key): without one
+          // no compaction comparison exists at all (H4).
+          body: JSON.stringify({ metadata: claudeCodeMetadata(SESSION_A), model: "claude-sonnet-4-5", system: sys(clock), tools: bigTools, messages: history(n) }),
         })
       ).text();
       const want = seen.length;

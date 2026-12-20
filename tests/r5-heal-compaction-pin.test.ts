@@ -3,6 +3,7 @@ import http from "node:http";
 import { KvStore } from "../src/store.js";
 import { createProxyServer } from "../src/proxy/server.js";
 import type { TurnRecord } from "../src/types.js";
+import { SESSION_A, claudeCodeMetadata } from "./helpers/claude-code.js";
 
 /**
  * Round 6 (6A01): --heal-timestamps never pins a compaction. The long turn it compacts is only a
@@ -72,9 +73,10 @@ async function setup() {
 describe("--heal-timestamps forwards a compaction as sent", () => {
   it("a Claude Code continuation keeps its own clock", async () => {
     const { seen, recorded, post } = await setup();
-    // Only the client's conversation key links a rewritten history to its conversation (H4).
-    await post({ prompt_cache_key: "conv-1", model: "claude-sonnet-4-5", system: sys("09:00:00"), tools: bigTools, messages: history(20) });
-    await post({ prompt_cache_key: "conv-1", model: "claude-sonnet-4-5", system: sys("09:40:00"), tools: bigTools, messages: [{ role: "user", content: CC_SUMMARY }] });
+    // One Claude Code session (its hashed metadata.user_id is the conversation key, H4). The clock
+    // change makes another system prompt, so no comparison exists to pin against, keyed or not.
+    await post({ metadata: claudeCodeMetadata(SESSION_A), model: "claude-sonnet-4-5", system: sys("09:00:00"), tools: bigTools, messages: history(20) });
+    await post({ metadata: claudeCodeMetadata(SESSION_A), model: "claude-sonnet-4-5", system: sys("09:40:00"), tools: bigTools, messages: [{ role: "user", content: CC_SUMMARY }] });
     expect(seen).toHaveLength(2);
     expect(seen[1].system[0].text).toContain("Current time: 09:40:00");
     expect(recorded[1].healed).toBe(false);
