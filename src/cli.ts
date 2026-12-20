@@ -681,6 +681,7 @@ function runPrune(store: KvStore, args: ParsedArgs): void {
             bodiesCleared: res.bodiesCleared,
             excerptsCleared: res.excerptsCleared,
             sessions: res.sessions,
+            excerptTurns: res.excerptTurns,
           },
           null,
           2
@@ -700,6 +701,9 @@ function runPrune(store: KvStore, args: ParsedArgs): void {
       `  Diagnosis excerpts ${dryRun ? "to clear" : "cleared"}: ${res.excerptsCleared} turn(s), counting turns that keep their ` +
         `own body but used a cleared body as their baseline (offsets, paths and summaries stay).`
     );
+    for (const s of res.excerptTurns) {
+      console.log(`  - ${s.sessionId}: excerpts of turns ${s.turnIndexes.join(", ")}`);
+    }
     return;
   }
 

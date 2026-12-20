@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { KvStore } from "../src/store.js";
 import type { CacheBreakKind, TurnRecord } from "../src/types.js";
@@ -127,5 +128,25 @@ describe("H5: historical excerpts whose body is gone are never returned", () => 
     expect(reopened.getSessionTurns("a").map((t) => t.diagnosis.prevSnippet)).toEqual(["", "", ""]);
     // A session that kept every body keeps its excerpts.
     expect(reopened.getSessionTurns("keep").map((t) => t.diagnosis.prevSnippet)).toEqual(["", "secret before 2", "secret before 3"]);
+  });
+});
+
+describe("prune --bodies-only --dry-run lists the excerpt-only turns it would clear (N6 with N15)", () => {
+  it("prints them per session and returns them in JSON", () => {
+    const dbPath = tmpDb();
+    const store = new KvStore(dbPath);
+    for (let i = 1; i <= 3; i++) store.recordTurn(turn("a", i));
+    store.close();
+    const cli = resolve(process.cwd(), "dist", "cli.js");
+    const args = ["prune", "--bodies-only", "--keep", "1", "--dry-run", "--db", dbPath];
+    const text = execFileSync(process.execPath, [cli, ...args], { encoding: "utf8" });
+    expect(text).toContain("- a: bodies of turns 1, 2");
+    expect(text).toContain("- a: excerpts of turns 2, 3");
+    const json = JSON.parse(execFileSync(process.execPath, [cli, ...args, "--json"], { encoding: "utf8" })) as {
+      excerptsCleared: number;
+      excerptTurns: Array<{ sessionId: string; turnIndexes: number[] }>;
+    };
+    expect(json.excerptsCleared).toBe(2);
+    expect(json.excerptTurns).toEqual([{ sessionId: "a", turnIndexes: [2, 3] }]);
   });
 });
