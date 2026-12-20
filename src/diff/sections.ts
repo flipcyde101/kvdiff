@@ -310,13 +310,19 @@ export function locateValueSpan(buf: Buffer, path: PathSeg[]): Span | null {
       while (i < buf.length && buf[i] !== 0x5d) {
         const valStart = i;
         const valEnd = skipValue(buf, valStart);
+        // Every pass must consume a value, and values are separated by commas: a malformed array
+        // has no element spans (N27).
+        if (valEnd <= valStart) return null;
         if (idx === seg) {
           found = { memberStart: valStart, start: valStart, end: valEnd };
           break;
         }
         idx++;
         i = skipWs(buf, valEnd);
-        if (buf[i] === 0x2c) i = skipWs(buf, i + 1);
+        if (i < buf.length && buf[i] !== 0x5d) {
+          if (buf[i] !== 0x2c) return null;
+          i = skipWs(buf, i + 1);
+        }
       }
       if (!found) return null;
       span = found;
