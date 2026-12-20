@@ -251,7 +251,10 @@ export interface SessionSummary {
   unpricedWasteTurnCount: number;
   totalWastedTokens: number;
   totalWastedMs: number;
+  /** Misses with something to fix; context compactions (COMPACTED) are counted in compactionCount instead. */
   breakCount: number;
+  /** Turns diagnosed COMPACTED: the agent compacted its context, an expected one-time re-cache each. */
+  compactionCount: number;
   /** Cost components over the turns with a known cost; null when there are none. */
   cacheReadCostUsd: number | null;
   cacheWriteCostUsd: number | null;

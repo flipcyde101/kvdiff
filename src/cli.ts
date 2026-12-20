@@ -30,6 +30,8 @@ export interface ParsedArgs {
   noStoreBody: boolean;
   json: boolean;
   failOnBreak: boolean;
+  /** Wrap-mode gate: exit 2 if the agent compacted its context (COMPACTED turns); off by default. */
+  failOnCompaction?: boolean;
   minHitRate?: number;
   sessionId?: string;
   olderThanMs?: number;
@@ -138,7 +140,9 @@ Options:
   --heal-timestamps               Opt-in: pin labeled clock fields (Current time: ...) in system prompts
   --no-store-body                 Privacy mode: no request text in SQLite, the API or reports
                                   (bodies and diff excerpts stay in memory; offsets/paths kept)
-  --fail-on-break                 Wrap mode CI gate: exit 2 if any cache break occurs
+  --fail-on-break                 Wrap mode CI gate: exit 2 if any cache break occurs (a context
+                                  compaction, COMPACTED, is expected and does not count)
+  --fail-on-compaction            Wrap mode CI gate: exit 2 if the agent compacted its context
   --min-hit-rate <pct>            Wrap mode CI gate: exit 2 if weighted hit rate < pct (0-100);
                                   exit 3 (insufficient data) if no turn after warm-up had measured usage
   --json                          Machine-readable JSON output (sessions, report, prune, audit-logs)
@@ -198,7 +202,8 @@ Prune rules:
 
 CI gate exit codes (wrap mode, when the wrapped command exits 0):
   0  every requested gate passed
-  2  a gate failed: a cache break under --fail-on-break, or a measured hit rate below --min-hit-rate
+  2  a gate failed: a cache break under --fail-on-break, a compaction under --fail-on-compaction,
+     or a measured hit rate below --min-hit-rate
   3  insufficient data: --min-hit-rate had no turn to judge (only warm-ups, or no usage reported)
      or a turn was still being recorded 10 s after the command exited
   The hit rate is token-weighted over every turn except warm-ups (FIRST_TURN) and turns without
@@ -274,6 +279,8 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env):
       parsed.json = true;
     } else if (arg === "--fail-on-break") {
       parsed.failOnBreak = true;
+    } else if (arg === "--fail-on-compaction") {
+      parsed.failOnCompaction = true;
     } else if (arg === "--min-hit-rate") {
       const raw = requireValue("--min-hit-rate", ++i);
       const pct = Number(raw);
@@ -535,13 +542,16 @@ export interface CiGateResult {
 
 export function evaluateCiGates(
   summary: SessionSummary | null,
-  opts: { failOnBreak: boolean; minHitRate?: number }
+  opts: { failOnBreak: boolean; failOnCompaction?: boolean; minHitRate?: number }
 ): CiGateResult {
   const failures: string[] = [];
   const insufficient: string[] = [];
 
   if (opts.failOnBreak && summary && summary.breakCount > 0) {
     failures.push(`cache breaks detected (${summary.breakCount} > 0)`);
+  }
+  if (opts.failOnCompaction && summary && summary.compactionCount > 0) {
+    failures.push(`context compactions detected (${summary.compactionCount} > 0)`);
   }
   if (opts.minHitRate !== undefined) {
     const rate = summary?.weightedCacheHitRate ?? null;
@@ -951,9 +961,10 @@ export async function main(
         throw commandErr;
       }
 
-      if (exitCode === 0 && (args.failOnBreak || args.minHitRate !== undefined)) {
+      if (exitCode === 0 && (args.failOnBreak || args.failOnCompaction || args.minHitRate !== undefined)) {
         const gate = evaluateCiGates(store.getSessionSummary(sessionId), {
           failOnBreak: args.failOnBreak,
+          failOnCompaction: args.failOnCompaction,
           minHitRate: args.minHitRate,
         });
         if (gate.status === "failed") {

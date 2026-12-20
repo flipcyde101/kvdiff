@@ -8,8 +8,20 @@ function fmtSec(ms: number): string {
   return ms >= 10_000 ? `${(ms / 1000).toFixed(0)} s` : `${(ms / 1000).toFixed(1)} s`;
 }
 
+/** A miss with something to fix. A context compaction is expected, so it is reported apart from breaks. */
 function isBreak(d: CacheDiagnosis): boolean {
-  return d.kind !== "NONE" && d.kind !== "FIRST_TURN" && d.kind !== "USAGE_UNAVAILABLE";
+  return d.kind !== "NONE" && d.kind !== "FIRST_TURN" && d.kind !== "USAGE_UNAVAILABLE" && d.kind !== "COMPACTED";
+}
+
+/** "COMPACTED: 20 → 2 messages, 18,000 tok still cached, one-time re-cache 6,500 tok ($0.0222)" */
+function formatCompaction(d: CacheDiagnosis): string {
+  const c = d.compaction;
+  if (!c) return "COMPACTED (expected one-time re-cache)";
+  const cost = c.recacheUsd === null ? "price unknown" : `$${c.recacheUsd.toFixed(4)}`;
+  return (
+    `COMPACTED: ${fmtInt(c.messagesBefore)} → ${fmtInt(c.messagesAfter)} messages, ${fmtInt(c.keptPrefixTokens)} tok still cached, ` +
+    `one-time re-cache ${fmtInt(c.rewrittenTokens)} tok (${cost}), expected`
+  );
 }
 
 /** "re-read 1,583 tok (51 s)" for turns that re-read cached tokens, or "" when nothing was lost. */
@@ -34,6 +46,10 @@ export function formatTurnLine(turn: TurnSummary): string {
     d.cacheHitRate === null ? "Hit n/a (usage incomplete)" : `Hit ${Math.round(d.cacheHitRate * 100)}%`,
     turn.costUsd === null ? "price unknown" : `$${turn.costUsd.toFixed(4)}${turn.costStatus === "local" ? " (local)" : ""}`,
   ];
+  if (d.kind === "COMPACTED") {
+    // Expected: say what the compaction cost once instead of flagging it as waste.
+    return `${parts.join(" | ")} | ${formatCompaction(d)}`;
+  }
   if (d.wastedUsd !== null && d.wastedUsd > 0) parts.push(`wasted -$${d.wastedUsd.toFixed(4)}`);
   const reread = formatReread(d);
   if (reread) parts.push(reread);
@@ -86,6 +102,15 @@ export function formatExitSummary(turns: TurnSummary[], uiUrl: string): string {
   if (totalRereadTokens > 0) {
     lines.push(
       `[kvdiff] Re-read after cache breaks: ${fmtInt(totalRereadTokens)} tokens${totalRereadMs > 0 ? ` (${fmtSec(totalRereadMs)} of prompt processing)` : ""}`
+    );
+  }
+
+  const compactions = turns.filter((t) => t.diagnosis.kind === "COMPACTED");
+  if (compactions.length > 0) {
+    const tokens = compactions.reduce((acc, t) => acc + (t.diagnosis.compaction?.rewrittenTokens ?? t.diagnosis.wastedTokens ?? 0), 0);
+    lines.push(
+      `[kvdiff] Compactions: ${compactions.length} (expected one-time re-cache of ${fmtInt(tokens)} tokens; ` +
+        `only repeated misses after a compaction need fixing)`
     );
   }
 

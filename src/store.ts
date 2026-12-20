@@ -59,6 +59,11 @@ const TURN_COLUMNS = `id, session_id, turn_index, timestamp_ms, provider, endpoi
         (length(raw_request_body) > 0 OR COALESCE(length(raw_request_body_gz), 0) > 0) AS has_body`;
 
 const HIT_RATE_TURN = "t.break_kind NOT IN ('FIRST_TURN', 'USAGE_UNAVAILABLE')";
+/**
+ * Break turns: misses with something to fix. A context compaction (COMPACTED) rewrites history on
+ * purpose, so it is counted separately (compaction_count) and never as a break; it stays a hit-rate turn.
+ */
+const BREAK_TURN = "t.break_kind NOT IN ('NONE', 'FIRST_TURN', 'USAGE_UNAVAILABLE', 'COMPACTED')";
 
 /** A turn's cost status; rows from before cost status existed are legacy. NULL for the empty LEFT JOIN row. */
 const COST_STATUS = "(CASE WHEN t.id IS NULL THEN NULL ELSE COALESCE(t.cost_status, 'legacy') END)";
@@ -82,6 +87,7 @@ const TURN_AGGREGATE_COLUMNS = `
           SUM(CASE WHEN ${COST_STATUS} = 'unpriced' THEN 1 ELSE 0 END) AS unpriced_rate_turn_count,
           SUM(CASE WHEN ${COST_STATUS} = 'unmeasured' THEN 1 ELSE 0 END) AS unmeasured_turn_count,
           SUM(CASE WHEN ${COST_STATUS} = 'legacy' THEN 1 ELSE 0 END) AS legacy_turn_count,
+          SUM(CASE WHEN t.break_kind = 'COMPACTED' THEN 1 ELSE 0 END) AS compaction_count,
           SUM(CASE WHEN ${COST_KNOWN} THEN t.cost_usd END) AS known_cost_usd,
           SUM(CASE WHEN ${COST_KNOWN} THEN t.cache_read_cost_usd END) AS cache_read_cost_usd,
           SUM(CASE WHEN ${COST_KNOWN} THEN t.cache_write_cost_usd END) AS cache_write_cost_usd,
@@ -113,6 +119,7 @@ interface RawSessionAggRow {
   total_wasted_tokens: number | null;
   total_wasted_ms: number | null;
   break_count: number | null;
+  compaction_count: number | null;
   cache_read_cost_usd: number | null;
   cache_write_cost_usd: number | null;
   uncached_input_cost_usd: number | null;
@@ -198,7 +205,8 @@ function foldTurn(agg: LiveAggregate, t: FoldedTurn): void {
   }
   r.total_wasted_tokens = Number(r.total_wasted_tokens ?? 0) + t.wastedTokens;
   r.total_wasted_ms = Number(r.total_wasted_ms ?? 0) + t.wastedMs;
-  if (t.kind !== "NONE" && hitRate) r.break_count = Number(r.break_count ?? 0) + 1;
+  if (t.kind !== "NONE" && t.kind !== "COMPACTED" && hitRate) r.break_count = Number(r.break_count ?? 0) + 1;
+  if (t.kind === "COMPACTED") r.compaction_count = Number(r.compaction_count ?? 0) + 1;
 }
 
 export class KvStore {
@@ -424,6 +432,7 @@ export class KvStore {
       totalWastedTokens: 0,
       totalWastedMs: 0,
       breakCount: 0,
+      compactionCount: 0,
       cacheReadCostUsd: null,
       cacheWriteCostUsd: null,
       uncachedInputCostUsd: null,
@@ -681,7 +690,7 @@ export class KvStore {
           ${TURN_AGGREGATE_COLUMNS},
           SUM(COALESCE(json_extract(t.diagnosis_json, '$.wastedTokens'), 0)) AS total_wasted_tokens,
           SUM(COALESCE(json_extract(t.diagnosis_json, '$.wastedMs'), 0)) AS total_wasted_ms,
-          SUM(CASE WHEN t.break_kind NOT IN ('NONE', 'FIRST_TURN', 'USAGE_UNAVAILABLE') THEN 1 ELSE 0 END) AS break_count,
+          SUM(CASE WHEN ${BREAK_TURN} THEN 1 ELSE 0 END) AS break_count,
           SUM(CASE WHEN ${HIT_RATE_TURN} THEN t.cache_hit_rate ELSE 0 END) AS hit_rate_sum,
           COALESCE(MAX(t.id), 0) AS last_id
         FROM sessions s
@@ -723,7 +732,7 @@ export class KvStore {
           ${TURN_AGGREGATE_COLUMNS},
           SUM(COALESCE(json_extract(t.diagnosis_json, '$.wastedTokens'), 0)) AS total_wasted_tokens,
           SUM(COALESCE(json_extract(t.diagnosis_json, '$.wastedMs'), 0)) AS total_wasted_ms,
-          SUM(CASE WHEN t.break_kind NOT IN ('NONE', 'FIRST_TURN', 'USAGE_UNAVAILABLE') THEN 1 ELSE 0 END) AS break_count
+          SUM(CASE WHEN ${BREAK_TURN} THEN 1 ELSE 0 END) AS break_count
         FROM sessions s
         LEFT JOIN turns t ON t.session_id = s.id
         GROUP BY s.id
@@ -1011,6 +1020,7 @@ function hydrateSessionSummary(r: RawSessionAggRow): SessionSummary {
     totalWastedTokens: Number(r.total_wasted_tokens ?? 0),
     totalWastedMs: Number(r.total_wasted_ms ?? 0),
     breakCount: Number(r.break_count ?? 0),
+    compactionCount: Number(r.compaction_count ?? 0),
     cacheReadCostUsd: pricedTurnCount > 0 ? nullableNumber(r.cache_read_cost_usd) : null,
     cacheWriteCostUsd: pricedTurnCount > 0 ? nullableNumber(r.cache_write_cost_usd) : null,
     uncachedInputCostUsd: pricedTurnCount > 0 ? nullableNumber(r.uncached_input_cost_usd) : null,
