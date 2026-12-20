@@ -248,9 +248,9 @@ export function generationLabel(t: TurnSummary): { text: string; detail: string 
       };
     case "unterminated":
       return {
-        text: "Stream cut off",
+        text: "Generation unfinished",
         detail:
-          "The stream ended before the provider's final event. Its usage counters can be partial, so the hit rate and cost below are not a complete measurement, and kvdiff never compares later turns against it.",
+          "No completion evidence arrived: the stream may have been cut off, or the provider only acknowledged queued or in-progress work. Its usage counters can be partial, so the hit rate and cost below are not a complete measurement, and kvdiff never compares later turns against it.",
       };
     default:
       return null;

@@ -225,9 +225,9 @@ describe("A04: generation status and pricing qualifiers reach the share", () => 
       turn(2, { kind: "TOOL_REORDER", wastedUsd: 0.04, wastedTokens: 4_000, cacheHitRate: 0.2 }),
       turn(3, { kind: "HISTORY_MUTATED", wastedUsd: 0.5, wastedTokens: 50_000, cacheHitRate: 0.1 }, { generationStatus: "unterminated", costUsd: null, costStatus: "unmeasured" }),
     ]);
-    expect(m.incompleteTurns).toEqual([{ turn: 3, status: "Stream cut off" }]);
+    expect(m.incompleteTurns).toEqual([{ turn: 3, status: "Generation unfinished" }]);
     const b = m.breaks.find((x) => x.turn === 3)!;
-    expect(b.qualifiers.join(" ")).toMatch(/Stream cut off/);
+    expect(b.qualifiers.join(" ")).toMatch(/Generation unfinished/);
     expect(b.qualifiers.join(" ")).toMatch(/not counted/);
     expect(b.costText.startsWith("~")).toBe(true);
     // The kind totals follow the session totals, which leave incomplete generations out.
@@ -235,7 +235,7 @@ describe("A04: generation status and pricing qualifiers reach the share", () => 
     const bar = m.bars.find((x) => x.turn === 3)!;
     expect(bar.state).toBe("partial");
     for (const text of [renderMarkdown(m), renderHtml(m)]) {
-      expect(text).toMatch(/Stream cut off/);
+      expect(text).toMatch(/Generation unfinished/);
       expect(text).toMatch(/left out of the hit rate, breaks and losses/);
     }
   });

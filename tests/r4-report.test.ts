@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { buildShareModel, renderHtml, renderMarkdown } from "../src/report/share.js";
-import { splitHealNotes } from "../src/report/measure-labels.js";
+import { generationStatusText, splitHealNotes } from "../src/report/measure-labels.js";
+import { generationLabel } from "../ui/src/labels.js";
 import type { CacheDiagnosis, SessionSummary, TurnSummary } from "../src/types.js";
 
 function session(over: Partial<SessionSummary> = {}): SessionSummary {
@@ -94,6 +95,15 @@ describe("H8: a skipped heal is reported as skipped, never as applied", () => {
     const text = all(m);
     expect(text).not.toContain("messages[0]");
     expect(text).not.toMatch(/Healed requests|\*\*Healed \(--heal\)/);
+  });
+});
+
+describe("B04: an unfinished generation is not called a cut-off stream", () => {
+  it("uses a cause-neutral label in the share and the UI", () => {
+    expect(generationStatusText("unterminated")).toBe("Generation unfinished");
+    const t = turn(2, { kind: "NONE" }, { generationStatus: "unterminated" });
+    expect(generationLabel(t)?.text).toBe("Generation unfinished");
+    expect(generationLabel(t)?.detail).not.toMatch(/stream ended/i);
   });
 });
 

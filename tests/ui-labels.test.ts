@@ -246,7 +246,7 @@ describe("N5: incomplete generations", () => {
 
   it("names the status in plain words; complete or missing has no tag", () => {
     expect(generationLabel(failed("provider_error"))?.text).toBe("Provider error");
-    expect(generationLabel(failed("unterminated"))?.text).toBe("Stream cut off");
+    expect(generationLabel(failed("unterminated"))?.text).toBe("Generation unfinished");
     expect(generationLabel(failed("complete"))).toBeNull();
     expect(generationLabel(failed(undefined))).toBeNull();
     expect(isIncompleteTurn(failed("unterminated"))).toBe(true);

@@ -92,7 +92,7 @@ describe("A12: healing is tagged apart from the diagnosis", () => {
     expect(turnTags(turn({ healed: true }, { kind: "NONE" }))).toEqual([{ text: "Healed", tone: "healed" }]);
     expect(turnTags(turn({}, { kind: "NONE" }))).toEqual([]);
     expect(turnTags(turn({ generationStatus: "unterminated" }, { kind: "TOOL_REORDER" }))).toEqual([
-      { text: "Stream cut off", tone: "incomplete" },
+      { text: "Generation unfinished", tone: "incomplete" },
       { text: "Tool order changed", tone: "hot" },
     ]);
   });

@@ -42,10 +42,15 @@ export function costUncertainNote(reasons: readonly CostUncertaintyReason[] | un
   return `approximate: ${list.map((r) => COST_UNCERTAIN_LABEL[r] ?? r).join(" · ")}`;
 }
 
-/** Short name of an incomplete generation; null for a complete one (and rows without a status). */
+/**
+ * Short name of an incomplete generation; null for a complete one (and rows without a status).
+ * B04: "unterminated" means no completion evidence arrived: a stream cut off, but also a delivered
+ * background acknowledgement (queued, in_progress) or a body with no terminal state. The cause is
+ * not recorded, so the name is cause-neutral.
+ */
 export function generationStatusText(status: GenerationStatus | undefined): string | null {
   if (status === "provider_error") return "Provider error";
-  if (status === "unterminated") return "Stream cut off";
+  if (status === "unterminated") return "Generation unfinished";
   return null;
 }
 
