@@ -18,6 +18,12 @@ import { CC_SUMMARY_OPENING, SESSION_A, claudeCodeMetadata } from "./helpers/cla
  * Token counts are what the Messages API reports for such a request: about 4 bytes of this JSON per
  * token. The point of the fixture is that tokens, not bytes, are what the provider counts: the kept
  * part's byte length is about four times its token count.
+ *
+ * Seventh review (Astra T01, R04; Neon N09): the counts say how many tokens were read, not where the
+ * read ended, so nothing here can show that the ~20k-token kept part was served in full. Such a turn
+ * is a possible compaction with nothing counted and an unmeasured loss: never a confirmed COMPACTED
+ * (a breakpoint and a lifetime prove no service), never a counted miss (missing proof is not a
+ * measured shortfall). Only a proven shortfall is counted.
  */
 
 const cleanups: Array<() => void> = [];
@@ -172,6 +178,15 @@ function runConversation(v: Variant = {}) {
   return { store, turns: [...turns, summarize], summarize, compacted, afterUsage };
 }
 
+/** A possible compaction whose kept part's service is unknown: nothing counted, the loss unmeasured. */
+function unmeasured(d: CacheDiagnosis): void {
+  expect(d.kind).toBe("NONE");
+  expect(d.compaction).toMatchObject({ confidence: "possible", expected: false, evidenceGaps: [], prefixService: "unknown", recacheUsd: null });
+  expect(d.wastedTokens).toBe(0);
+  expect(d.wastedUsd).toBeNull();
+  expect(d.summary).toMatch(/^Possible context compaction/);
+}
+
 describe("a realistic Claude Code compaction", () => {
   it("the fixture is realistic: the kept part is ~20k tokens and ~4x as many bytes", () => {
     const shape = detectCompaction("anthropic", request([...history(41), SUMMARIZE]), request([SUMMARY, NEXT]))!;
@@ -181,66 +196,112 @@ describe("a realistic Claude Code compaction", () => {
     expect(shape.keptPrefixBytes).toBeGreaterThan(3.5 * KEPT_TOKENS);
   });
 
-  it("is a confirmed COMPACTED, its re-cache reported apart from losses", () => {
+  it("is a possible compaction with nothing counted: the counts cannot show the kept part was served", () => {
     const { store, turns, summarize, compacted, afterUsage } = runConversation();
     for (const t of turns.slice(1)) expect(t.diagnosis.wastedTokens).toBe(0);
     const d = compacted.diagnosis;
-    expect(d.kind).toBe("COMPACTED");
+    unmeasured(d);
+    // Still compared with the conversation it continues, not turned into a warm-up.
     expect(d.prevTurnIndex).toBe(summarize.turnIndex);
     expect(d.compaction).toMatchObject({
-      confidence: "confirmed",
-      expected: true,
       messagesBefore: 42,
       messagesAfter: 2,
       keptMessages: 0,
       keptPrefixTokens: KEPT_TOKENS,
       uncachedTokens: afterUsage.inputTokens + afterUsage.cacheWriteTokens,
-      rewrittenTokens: afterUsage.inputTokens + afterUsage.cacheWriteTokens,
+      cacheWriteTokens: afterUsage.cacheWriteTokens,
     });
-    expect(d.compaction!.evidenceGaps ?? []).toEqual([]);
     const s = store.getSessionSummary("s")!;
-    expect(s.compactionCount).toBe(1);
+    expect(s.compactionCount).toBe(0);
     expect(s.breakCount).toBe(0);
     expect(s.totalWastedTokens).toBe(0);
-    expect(s.compactionRecacheTokens).toBe(afterUsage.inputTokens + afterUsage.cacheWriteTokens);
+    expect(s.compactionRecacheTokens).toBe(0);
+    // The loss on the kept part, if there was one, is unmeasured: the known losses stay $0 and the
+    // session total is not a known figure.
+    expect(s.knownWastedUsd).toBe(0);
+    expect(s.totalWastedUsd).toBeNull();
+    expect(s.unpricedWasteTurnCount).toBe(0);
+    // Its real cache reads still count in the hit rate.
+    expect(compacted.diagnosis.cacheHitRate).toBeCloseTo(KEPT_TOKENS / afterUsage.totalPromptTokens, 10);
+  });
+
+  it("later compactions stay compared with the turn they compact (one chain through unmeasured ones)", () => {
+    const { store, compacted } = runConversation();
+    const text = (t: string): Msg => ({ role: "user", content: [{ type: "text", text: t }] });
+    const servedKept = (messages: Msg[]): TokenUsage => {
+      const total = promptTokens(messages);
+      return { inputTokens: 3, cacheReadTokens: KEPT_TOKENS, cacheWriteTokens: total - KEPT_TOKENS - 3, outputTokens: 300, totalPromptTokens: total };
+    };
+    const grown = [SUMMARY, NEXT, ...history(6).slice(1)];
+    const g = record(store, request(grown), followUp(promptTokens([SUMMARY, NEXT]), promptTokens(grown)));
+    expect(g.diagnosis.prevTurnIndex).toBe(compacted.turnIndex);
+    // A second compaction: the summary, three restored files and the next prompt.
+    const second: Msg[] = [
+      text(`${CC_SUMMARY_OPENING} the regression test now passes. ${prose(7, 120)}`),
+      text(`Restored file src/webhooks/stripe.ts: ${prose(11, 8)}`),
+      text(`Restored file src/webhooks/lock.ts: ${prose(12, 8)}`),
+      text(`Restored file tests/webhooks.test.ts: ${prose(13, 8)}`),
+      text("Now make the lock timeout configurable."),
+    ];
+    const c2 = record(store, request(second), servedKept(second));
+    unmeasured(c2.diagnosis);
+    expect(c2.diagnosis.prevTurnIndex).toBe(g.turnIndex);
+    // A third straight after it: its predecessor is no ancestor of anything, only the unmeasured
+    // compaction of the turn before it, and that links the chain.
+    const third: Msg[] = [text(`${CC_SUMMARY_OPENING} the timeout is configurable now. ${prose(9, 120)}`)];
+    const c3 = record(store, request(third), servedKept(third));
+    unmeasured(c3.diagnosis);
+    expect(c3.diagnosis.prevTurnIndex).toBe(c2.turnIndex);
+    expect(store.getSessionSummary("s")!.breakCount).toBe(0);
   });
 });
 
-describe("the breakpoint proof holds only where Anthropic's cache semantics make it one", () => {
+describe("absence of proof is neither a measured shortfall nor a confirmation (T01, R04)", () => {
   const MIN = 60_000;
   const unmarkedEnd = [system[0], { type: system[1].type, text: system[1].text }];
   const ttl1h = system.map((b) => ({ ...b, cache_control: { type: "ephemeral", ttl: "1h" } }));
-  const notServed = (d: CacheDiagnosis) => {
+
+  it("past the 5-minute lifetime of the baseline's breakpoint: the same counts, the same result, no counted loss", () => {
+    const soon = runConversation();
+    const late = runConversation({ afterMs: 5 * MIN + 1_000 });
+    unmeasured(late.compacted.diagnosis);
+    expect(late.compacted.diagnosis.compaction).toEqual(soon.compacted.diagnosis.compaction);
+    expect(late.store.getSessionSummary("s")!.totalWastedTokens).toBe(0);
+    expect(late.store.getSessionSummary("s")!.breakCount).toBe(0);
+  });
+
+  it("a 1-hour breakpoint on the kept end proves nothing either", () => {
+    unmeasured(runConversation({ afterMs: 40 * MIN, summarizeSystem: ttl1h, afterSystem: ttl1h }).compacted.diagnosis);
+  });
+
+  it("no breakpoint on the kept part's last block in this request: the same result", () => {
+    unmeasured(runConversation({ afterSystem: unmarkedEnd }).compacted.diagnosis);
+  });
+
+  it("no breakpoint there in the baseline: the same result", () => {
+    unmeasured(runConversation({ summarizeSystem: unmarkedEnd }).compacted.diagnosis);
+  });
+
+  it("reads 3,000 tokens short of the kept part: no confirmed exemption (R04)", () => {
+    const { store, compacted } = runConversation({ afterRead: KEPT_TOKENS - 3_000 });
+    expect(compacted.diagnosis.kind).not.toBe("COMPACTED");
+    expect(compacted.diagnosis.compaction?.expected).toBe(false);
+    unmeasured(compacted.diagnosis);
+    expect(store.getSessionSummary("s")!.compactionCount).toBe(0);
+  });
+
+  it("more uncached than the new items can hold: part of the kept part was not served, a counted miss", () => {
+    const { store, summarize, compacted, afterUsage } = runConversation({ afterRead: Math.round(KEPT_TOKENS / 8) });
+    const d = compacted.diagnosis;
     expect(d.kind).not.toBe("COMPACTED");
-    expect(d.compaction).toMatchObject({ confidence: "possible", expected: false });
+    expect(d.kind).not.toBe("NONE");
+    expect(d.compaction).toMatchObject({ confidence: "possible", expected: false, prefixService: "short" });
     expect(d.compaction?.evidenceGaps).toEqual(["prefix_not_served"]);
-  };
-
-  it("past the 5-minute lifetime of the baseline's breakpoint: no proof, an ordinary counted miss", () => {
-    const { compacted, afterUsage } = runConversation({ afterMs: 5 * MIN + 1_000 });
-    notServed(compacted.diagnosis);
-    expect(compacted.diagnosis.wastedTokens).toBe(afterUsage.inputTokens + afterUsage.cacheWriteTokens);
-  });
-
-  it("a 1-hour breakpoint on the kept end extends the proof to an hour", () => {
-    const { compacted } = runConversation({ afterMs: 40 * MIN, summarizeSystem: ttl1h, afterSystem: ttl1h });
-    expect(compacted.diagnosis.kind).toBe("COMPACTED");
-  });
-
-  it("no breakpoint on the kept part's last block in this request: no proof", () => {
-    notServed(runConversation({ afterSystem: unmarkedEnd }).compacted.diagnosis);
-  });
-
-  it("no breakpoint there in the baseline: no proof", () => {
-    notServed(runConversation({ summarizeSystem: unmarkedEnd }).compacted.diagnosis);
-  });
-
-  it("more uncached than the new items can hold: part of the kept part was not served", () => {
-    const { compacted, afterUsage } = runConversation({ afterRead: Math.round(KEPT_TOKENS / 8) });
-    notServed(compacted.diagnosis);
-    expect(compacted.diagnosis.wastedTokens).toBe(afterUsage.inputTokens + afterUsage.cacheWriteTokens);
+    expect(d.prevTurnIndex).toBe(summarize.turnIndex);
+    expect(d.wastedTokens).toBe(afterUsage.inputTokens + afterUsage.cacheWriteTokens);
     expect(afterUsage.inputTokens + afterUsage.cacheWriteTokens).toBeGreaterThan(
       detectCompaction("anthropic", request([...history(41), SUMMARIZE]), request([SUMMARY, NEXT]))!.newItemBytes
     );
+    expect(store.getSessionSummary("s")!.breakCount).toBe(1);
   });
 });

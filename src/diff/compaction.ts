@@ -26,8 +26,8 @@ import type { CompactionEvidenceGap, ProviderKind } from "../types.js";
  *   an agent's setup message) is not one, and neither are generic headings ("Summary of the
  *   conversation"): those stay advisory (no_summary_marker);
  * - at most MAX_NEW_ITEMS new items follow it (too_many_new_items).
- * The caller adds the evidence only it has: the baseline is the proven predecessor and the kept
- * prefix was served from cache (see diagnoseCacheBreak).
+ * The caller adds the evidence only it has: the baseline is the proven predecessor and the provider's
+ * token counts show the kept prefix was served from cache (see diagnoseCacheBreak).
  */
 
 export interface CompactionShape {
@@ -49,16 +49,17 @@ export interface CompactionShape {
   /**
    * Canonical bytes of this request's items from the first rewritten one on (the summary and what
    * follows it). A token spans at least one byte, so they hold at most this many tokens: when more
-   * than that was uncached, part of the kept prefix was not served.
+   * than that was uncached, part of the kept prefix was not served. Not a bound when
+   * opaqueNewContent is set.
    */
   newItemBytes: number;
+  /** Items after the first rewritten one (the summary): the next request, restored file reads. */
+  followingItems: number;
   /**
-   * Anthropic only: the cache_control breakpoints both requests put on the last block of the kept
-   * part (the last kept message's last part, else the last system block, else the last tool when
-   * there is no system prompt). Null when either request has none there, or the system prompt is a
-   * plain string (which cannot carry one, so a breakpoint on a tool would not cover it).
+   * The new items point at content that is not in the request (a file or image by id or URL, a
+   * Responses item reference) or carry it encrypted, so their bytes say nothing about their tokens.
    */
-  keptEndBreakpoint: { prev: Record<string, unknown>; curr: Record<string, unknown> } | null;
+  opaqueNewContent: boolean;
 }
 
 const SURVIVOR_LIMIT = 0.5;
@@ -162,27 +163,23 @@ function contextKey(provider: ProviderKind, obj: Record<string, unknown>, ignore
   return canonical(parts, ignore);
 }
 
-/** The ephemeral cache_control breakpoint on an Anthropic block, or null. */
-function breakpointOf(block: unknown): Record<string, unknown> | null {
-  if (!isRecord(block) || !isRecord(block.cache_control)) return null;
-  const cc = block.cache_control;
-  return cc.type === undefined || cc.type === "ephemeral" ? cc : null;
-}
+/** Keys whose value names content held elsewhere (a file, an image, a stored item) or encrypted. */
+const OPAQUE_KEYS: ReadonlySet<string> = new Set([
+  "file_id", "fileId", "file_uri", "fileUri", "file_url", "image_url", "url", "uri", "encrypted_content",
+]);
 
-/** The breakpoint on the last block of an Anthropic request's first `kept` items, tools and system prompt. */
-function anthropicKeptEndBreakpoint(obj: Record<string, unknown>, items: unknown[], kept: number): Record<string, unknown> | null {
-  if (kept > 0) {
-    const last = items[kept - 1];
-    const content = isRecord(last) ? last.content : undefined;
-    return Array.isArray(content) && content.length > 0 ? breakpointOf(content[content.length - 1]) : null;
+/** The value references content outside the request, or carries it encrypted (see opaqueNewContent). */
+function hasOpaqueContent(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(hasOpaqueContent);
+  if (!isRecord(value)) return false;
+  if (value.type === "item_reference") return true;
+  for (const k of Object.keys(value)) {
+    const v = value[k];
+    // An inline data: URL is in the request, so its bytes still bound its tokens.
+    if (OPAQUE_KEYS.has(k) && typeof v === "string" && v.length > 0 && !/^data:/i.test(v)) return true;
+    if (hasOpaqueContent(v)) return true;
   }
-  const system = obj.system;
-  if (Array.isArray(system) && system.length > 0) return breakpointOf(system[system.length - 1]);
-  // A nonempty string system prompt (or any other non-list value) renders after the tools unmarked.
-  const noSystem = system === undefined || system === null || system === "" || (Array.isArray(system) && system.length === 0);
-  if (!noSystem) return null;
-  const tools = obj.tools;
-  return Array.isArray(tools) && tools.length > 0 ? breakpointOf(tools[tools.length - 1]) : null;
+  return false;
 }
 
 export function detectCompaction(
@@ -232,12 +229,6 @@ export function detectCompaction(
   if (currTail.length - 1 > MAX_NEW_ITEMS) gaps.push("too_many_new_items");
 
   const bytes = (k: string): number => Buffer.byteLength(k, "utf8");
-  let keptEndBreakpoint: CompactionShape["keptEndBreakpoint"] = null;
-  if (provider === "anthropic") {
-    const prevMark = anthropicKeptEndBreakpoint(prevObj, prev, b);
-    const currMark = anthropicKeptEndBreakpoint(currObj, curr, b);
-    if (prevMark && currMark) keptEndBreakpoint = { prev: prevMark, curr: currMark };
-  }
   return {
     messagesBefore: prev.length,
     messagesAfter: curr.length,
@@ -246,6 +237,7 @@ export function detectCompaction(
     gaps,
     keptPrefixBytes: bytes(currContext) + currKeys.slice(0, b).reduce((acc, k) => acc + bytes(k), 0),
     newItemBytes: currTail.reduce((acc, k) => acc + bytes(k), 0),
-    keptEndBreakpoint,
+    followingItems: currTail.length - 1,
+    opaqueNewContent: hasOpaqueContent(curr.slice(b)),
   };
 }

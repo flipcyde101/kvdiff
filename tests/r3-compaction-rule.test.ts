@@ -154,7 +154,7 @@ describe("R04: the uncached prompt is not all compaction cost", () => {
     expect(d.wastedUsd).toBeGreaterThan(0);
   });
 
-  it("a confirmed compaction counts every uncached token as its re-cache: no estimated split (R04, round 6)", () => {
+  it("a confirmed compaction reports every uncached token, as an upper bound when a request follows the summary: no estimated split (R04)", () => {
     const d = diagnose("anthropic", model, p, curr, {
       inputTokens: 160, cacheReadTokens: 78_000, cacheWriteTokens: 4_640, outputTokens: 50, totalPromptTokens: 82_800,
     });
@@ -164,7 +164,9 @@ describe("R04: the uncached prompt is not all compaction cost", () => {
     expect(c.expected).toBe(true);
     expect(c.uncachedTokens).toBe(4_800);
     expect(c.rewrittenTokens).toBe(4_800);
-    expect(c.attribution).toBeUndefined();
+    // Round 7: the request after the summary is in the same count, so the figures bound the
+    // compaction's own share from above; nothing splits them.
+    expect(c.attribution).toBe("upper_bound");
     expect(c.newContentTokens).toBeUndefined();
     expect(d.wastedTokens).toBe(4_800);
     // Counterfactual premium over reading every uncached token from cache.

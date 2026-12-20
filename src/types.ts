@@ -154,9 +154,10 @@ export type LocationUnavailableReason =
  * - too_many_new_items: more new items follow the replacement than a compaction produces.
  * - context_changed: the tools or system prompt differ (the caller's section break says history).
  * - baseline_not_proven: the baseline is not the proven predecessor of this request in its conversation.
- * - prefix_not_served: the unchanged prefix in front of the rewrite was not fully served from cache
- *   (reads short of what the baseline could have cached of it, by more than a fixed tolerance), so
- *   part of the miss may have another cause (an expired or evicted prefix).
+ * - prefix_not_served: the unchanged prefix in front of the rewrite was demonstrably not fully served
+ *   from cache (nothing was read, or more stayed uncached than the new items can hold), so part of
+ *   the miss has another cause (an expired or evicted prefix). Service that is merely unproven is
+ *   not a gap: see CompactionFacts.prefixService.
  */
 export type CompactionEvidenceGap =
   | "no_summary_marker"
@@ -168,12 +169,14 @@ export type CompactionEvidenceGap =
   | "prefix_not_served";
 
 /**
- * What a context compaction replaced and what it cost to cache again (uncachedTokens, newContentTokens,
+ * What a context compaction replaced and what it cost to process again (uncachedTokens, newContentTokens,
  * attribution and confidence are absent on rows recorded before kvdiff 0.2.0). On a COMPACTED turn the
  * evidence is confirmed (`confidence: "confirmed"`, `expected: true`) and the turn is kept out of
  * breaks and losses. Another kind can carry `confidence: "possible"` facts as a note: the history
- * is shaped like a compaction but the evidence is incomplete (see evidenceGaps), so the turn keeps
- * ordinary miss accounting.
+ * is shaped like a compaction but the evidence is incomplete (see evidenceGaps and prefixService).
+ * With evidence gaps the turn keeps ordinary miss accounting. With none and prefixService "unknown"
+ * (kind NONE, wastedUsd null) nothing is counted and the loss is unmeasured: the structure is an
+ * agent's own compaction, but the provider's counts cannot show the kept part was served.
  */
 export interface CompactionFacts {
   /** Conversation items (messages, Responses input items, Gemini contents) before, system messages excluded. */
@@ -185,21 +188,44 @@ export interface CompactionFacts {
   replacedMessages: number;
   /** Prompt tokens still read from cache this turn (tools, system prompt and any kept messages). */
   keptPrefixTokens: number;
-  /** Observed: prompt tokens not read from cache this turn (written to cache or uncached). */
+  /** Observed: prompt tokens not read from cache this turn (written to cache or plain input). */
   uncachedTokens?: number;
   /**
-   * The compaction's re-cache: since round 6 all of uncachedTokens (a compaction is confirmed only
-   * when the kept prefix was fully served, so nothing else was missed). Earlier 0.2 development rows
-   * hold a byte-share estimate here, with newContentTokens and attribution "estimated".
+   * Observed: of uncachedTokens, those the provider reported as written to the cache. Absent when
+   * the provider has no cache-write count (OpenAI, Gemini) or did not report it.
+   */
+  cacheWriteTokens?: number;
+  /**
+   * What the provider's token counts show about the part in front of the rewrite (tools, system
+   * prompt, kept items); absent on rows recorded before this field existed.
+   * - served: the cache reads reach an upper bound of that part's tokens (confirmed compactions only).
+   * - short: demonstrably not fully served (see the prefix_not_served gap).
+   * - unknown: neither can be shown from the counts. Never a reason to count a loss, and never a
+   *   confirmation.
+   */
+  prefixService?: "served" | "short" | "unknown";
+  /**
+   * The tokens processed without a cache read on a confirmed compaction: all of uncachedTokens (the
+   * kept prefix was fully served, so nothing else was missed). The compaction's own re-cache when
+   * the summary is the only new item; with attribution "upper_bound" it also holds the request that
+   * follows the summary. Earlier 0.2 development rows hold a byte-share estimate here, with
+   * newContentTokens and attribution "estimated".
    */
   rewrittenTokens: number;
   /** Development rows only: the rest of uncachedTokens under the old byte-share split. */
   newContentTokens?: number;
-  /** Development rows only: rewrittenTokens was a byte-share estimate. */
-  attribution?: "estimated";
   /**
-   * Counterfactual: dollars the summary's re-cache cost over reading the same tokens from cache;
-   * null when the price is unknown or the compaction is only possible.
+   * How far rewrittenTokens and recacheUsd are the compaction's own:
+   * - absent: exactly (the summary is the only new item).
+   * - "upper_bound": new items follow the summary (the next request, restored files). The provider
+   *   reports one count for all of them, so the figures bound the compaction's share from above.
+   * - "estimated": development rows only, a byte-share estimate.
+   */
+  attribution?: "estimated" | "upper_bound";
+  /**
+   * Counterfactual: dollars processing rewrittenTokens cost over reading the same tokens from
+   * cache (an upper bound of the compaction's share with attribution "upper_bound"); null when the
+   * price is unknown or the compaction is only possible.
    */
   recacheUsd: number | null;
   /** "confirmed" on COMPACTED turns; "possible" when the evidence is incomplete (see evidenceGaps). */
@@ -415,8 +441,14 @@ export interface SessionSummary {
    * (knownWastedUsd / totalWastedUsd). Null when a compaction's price is unknown; 0 with none.
    */
   compactionRecacheUsd: number | null;
-  /** Prompt tokens cached again after compactions; kept out of totalWastedTokens. */
+  /** Prompt tokens processed again after compactions (not read from cache); kept out of totalWastedTokens. */
   compactionRecacheTokens: number;
+  /**
+   * How many of the compactions report an upper bound of their own re-cache (a request follows the
+   * summary; see CompactionFacts.attribution). Above 0, compactionRecacheUsd and
+   * compactionRecacheTokens are upper bounds too. Absent on summaries built before this field existed.
+   */
+  compactionRecacheUpperBoundCount?: number;
   /** Cost components over the turns with a known cost; null when there are none. */
   cacheReadCostUsd: number | null;
   cacheWriteCostUsd: number | null;

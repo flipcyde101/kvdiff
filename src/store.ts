@@ -179,6 +179,11 @@ const WASTE_KNOWN = `(CASE WHEN json_extract(t.diagnosis_json, '$.wastedUsd') IS
  */
 const LOSS_TURN = "t.break_kind != 'COMPACTED'";
 const COMPACTION_TURN = `(t.break_kind = 'COMPACTED' AND ${GENERATION_COMPLETE})`;
+/**
+ * The compaction's re-cache figures bound its own share from above (a request follows the summary;
+ * see CompactionFacts.attribution). Never SQL NULL. Must match foldTurn().
+ */
+const RECACHE_UPPER_BOUND = "COALESCE(json_extract(t.diagnosis_json, '$.compaction.attribution'), '') = 'upper_bound'";
 
 /** Per-session aggregates over the joined `turns t`, shared by getSessionSummary and listSessions. */
 const TURN_AGGREGATE_COLUMNS = `
@@ -204,7 +209,8 @@ const TURN_AGGREGATE_COLUMNS = `
           SUM(CASE WHEN ${LOSS_TURN} AND ${GENERATION_COMPLETE} THEN COALESCE(json_extract(t.diagnosis_json, '$.wastedMs'), 0) ELSE 0 END) AS total_wasted_ms,
           SUM(CASE WHEN ${COMPACTION_TURN} AND ${WASTE_KNOWN} THEN t.wasted_usd END) AS compaction_recache_usd,
           SUM(CASE WHEN ${COMPACTION_TURN} AND NOT ${WASTE_KNOWN} THEN 1 ELSE 0 END) AS compaction_recache_unknown_count,
-          SUM(CASE WHEN ${COMPACTION_TURN} THEN ${WASTED_TOKENS} ELSE 0 END) AS compaction_recache_tokens`;
+          SUM(CASE WHEN ${COMPACTION_TURN} THEN ${WASTED_TOKENS} ELSE 0 END) AS compaction_recache_tokens,
+          SUM(CASE WHEN ${COMPACTION_TURN} AND ${RECACHE_UPPER_BOUND} THEN 1 ELSE 0 END) AS compaction_recache_bound_count`;
 
 interface RawSessionAggRow {
   id: string;
@@ -233,6 +239,7 @@ interface RawSessionAggRow {
   compaction_recache_usd: number | null;
   compaction_recache_unknown_count: number | null;
   compaction_recache_tokens: number | null;
+  compaction_recache_bound_count: number | null;
   cache_read_cost_usd: number | null;
   cache_write_cost_usd: number | null;
   uncached_input_cost_usd: number | null;
@@ -298,6 +305,8 @@ interface FoldedTurn {
   /** The diagnosis's wastedTokens; null when it recorded none (not evidence of a zero loss). */
   wastedTokens: number | null;
   wastedMs: number;
+  /** A compaction whose re-cache figures are an upper bound (see RECACHE_UPPER_BOUND). */
+  recacheUpperBound: boolean;
 }
 
 const addNullable = (a: number | null, b: number): number => (a ?? 0) + b;
@@ -334,6 +343,7 @@ function foldTurn(agg: LiveAggregate, t: FoldedTurn): void {
     if (t.complete) {
       r.compaction_count = Number(r.compaction_count ?? 0) + 1;
       r.compaction_recache_tokens = Number(r.compaction_recache_tokens ?? 0) + wastedTokens;
+      if (t.recacheUpperBound) r.compaction_recache_bound_count = Number(r.compaction_recache_bound_count ?? 0) + 1;
       if (wasteKnown) r.compaction_recache_usd = addNullable(r.compaction_recache_usd, t.wastedUsd ?? 0);
       else r.compaction_recache_unknown_count = Number(r.compaction_recache_unknown_count ?? 0) + 1;
     }
@@ -943,6 +953,7 @@ export class KvStore {
       compactionCount: 0,
       compactionRecacheUsd: 0,
       compactionRecacheTokens: 0,
+      compactionRecacheUpperBoundCount: 0,
       cacheReadCostUsd: null,
       cacheWriteCostUsd: null,
       uncachedInputCostUsd: null,
@@ -1073,6 +1084,7 @@ export class KvStore {
       wastedUsd: diagnosis.wastedUsd ?? null,
       wastedTokens: typeof diagnosis.wastedTokens === "number" ? diagnosis.wastedTokens : null,
       wastedMs: diagnosis.wastedMs ?? 0,
+      recacheUpperBound: diagnosis.compaction?.attribution === "upper_bound",
     });
 
     return {
@@ -1334,7 +1346,8 @@ export class KvStore {
     const rows = this.db
       .prepare(`
         SELECT id, turn_index, message_count, history_hashes, break_kind,
-          CASE WHEN json_valid(diagnosis_json) THEN json_extract(diagnosis_json, '$.prevTurnIndex') END AS prev_turn_index
+          CASE WHEN json_valid(diagnosis_json) THEN json_extract(diagnosis_json, '$.prevTurnIndex') END AS prev_turn_index,
+          CASE WHEN json_valid(diagnosis_json) THEN json_extract(diagnosis_json, '$.compaction') END AS compaction_json
         FROM turns
         WHERE session_id = ? AND system_hash = ? AND explicit_key IS ? ${filters}
         ORDER BY ${STARTED} DESC, id DESC LIMIT 2
@@ -1346,6 +1359,7 @@ export class KvStore {
       history_hashes: string | null;
       break_kind: string;
       prev_turn_index: number | null;
+      compaction_json: string | null;
     }>;
     const p = rows[0];
     if (!p || Number(p.message_count) <= fp.messageCount) return null;
@@ -1355,8 +1369,9 @@ export class KvStore {
     const oneChain =
       q === undefined ||
       (q.history_hashes !== null && p.history_hashes !== null && p.history_hashes.startsWith(q.history_hashes)) ||
-      // A confirmed compaction of q is a link too (a second compaction in one conversation).
-      (p.break_kind === "COMPACTED" && p.prev_turn_index !== null && Number(p.prev_turn_index) === Number(q.turn_index));
+      // A compaction of q that kept q as its comparison is a link too (a second compaction in one
+      // conversation), confirmed or not (see keepsCompactionComparison).
+      (p.prev_turn_index !== null && Number(p.prev_turn_index) === Number(q.turn_index) && compactionLink(p.break_kind, p.compaction_json));
     return { id: Number(p.id), relation: oneChain ? "predecessor" : "unproven" };
   }
 
@@ -1869,6 +1884,7 @@ function hydrateSessionSummary(r: RawSessionAggRow): SessionSummary {
     compactionRecacheUsd:
       Number(r.compaction_recache_unknown_count ?? 0) > 0 ? null : Number(r.compaction_recache_usd ?? 0),
     compactionRecacheTokens: Number(r.compaction_recache_tokens ?? 0),
+    compactionRecacheUpperBoundCount: Number(r.compaction_recache_bound_count ?? 0),
     cacheReadCostUsd: pricedTurnCount > 0 ? nullableNumber(r.cache_read_cost_usd) : null,
     cacheWriteCostUsd: pricedTurnCount > 0 ? nullableNumber(r.cache_write_cost_usd) : null,
     uncachedInputCostUsd: pricedTurnCount > 0 ? nullableNumber(r.uncached_input_cost_usd) : null,
@@ -1890,17 +1906,31 @@ function wastedUsdKnown(d: CacheDiagnosis, status: CostStatus): boolean {
  * A provisional compaction comparison is kept when its diagnosis shows the request continues that
  * conversation: a confirmed compaction, or one whose only missing evidence is the prefix service
  * (an agent's own continuation structure, tools and system unchanged, a proven chain). Such a
- * request keeps the comparison even when the exemption is withheld, so the prefix loss stays a
- * counted miss instead of becoming a zero-loss warm-up (F01). Anything else (no continuation
- * marker, changed context) is not evidence of the same conversation (D01).
+ * request keeps the comparison even when the exemption is withheld: a proven prefix loss stays a
+ * counted miss instead of becoming a zero-loss warm-up (F01), and an unresolved service stays an
+ * unmeasured possible compaction of that turn (T01). Anything else (no continuation marker, changed
+ * context) is not evidence of the same conversation (D01).
  */
 export function keepsCompactionComparison(d: CacheDiagnosis): boolean {
   if (d.kind === "COMPACTED") return true;
   const c = d.compaction;
   if (!c || c.confidence !== "possible") return false;
-  // Exactly that one gap: an absent or empty list proves nothing (S03).
+  // An absent list proves nothing (S03): the structural evidence must be recorded as complete.
   const gaps = c.evidenceGaps;
-  return gaps !== undefined && gaps.length === 1 && gaps[0] === "prefix_not_served";
+  if (gaps === undefined) return false;
+  if (gaps.length === 1 && gaps[0] === "prefix_not_served") return true;
+  return gaps.length === 0 && c.prefixService === "unknown";
+}
+
+/** A stored turn's diagnosis is one keepsCompactionComparison() accepts (its kind and `$.compaction`). */
+function compactionLink(kind: string, compactionJson: string | null): boolean {
+  if (kind === "COMPACTED") return true;
+  if (!compactionJson) return false;
+  try {
+    return keepsCompactionComparison({ kind, compaction: JSON.parse(compactionJson) } as CacheDiagnosis);
+  } catch {
+    return false;
+  }
 }
 
 /**

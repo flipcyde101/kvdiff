@@ -16,6 +16,8 @@ import { detectCompaction, type CompactionShape } from "./compaction.js";
 import { costStatusFor, estimateCost, isCostAvailable } from "../pricing.js";
 import { cacheMeasured, COUNTER_LABEL, effectivePromptTokens, missingCounters } from "../usage.js";
 
+type PrefixService = NonNullable<CompactionFacts["prefixService"]>;
+
 const MINUTE_MS = 60_000;
 const OPENAI_MIN_CACHE_TOKENS = 1_024;
 const GEMINI_FLASH_MIN_CACHE_TOKENS = 1_024;
@@ -321,34 +323,32 @@ function usageUnavailableSummary(usage: TokenUsage): string {
 }
 
 /**
- * Anthropic's proof that a compaction's kept part (tools, system prompt, kept messages) was served
- * from cache in full, in tokens rather than bytes. Anthropic reads a cached prefix only up to a
- * cache_control breakpoint (or a block boundary shortly before one) that a request cached, and
- * always the longest one cached. When both the baseline and this request put a breakpoint on the
- * last block of the kept part, the baseline cached (or refreshed) the prefix ending exactly there,
- * and this request started within that breakpoint's lifetime of the baseline's start, that entry
- * is still cached: any read reaches at least the end of the kept part. Required as well:
- * - both request starts are recorded (no estimated cache age) and the baseline reported cache use;
- * - the uncached tokens fit in this request's items after the kept part (a token spans at least one
- *   byte, so more than their bytes uncached means part of the kept part was not served).
- * Anything else gives no proof, and the byte bound alone decides.
+ * What the provider's token counts show about a compaction's kept part (tools, system prompt, kept
+ * messages), in tokens. Providers report how many prompt tokens were read from cache, not where the
+ * read ended, so only two things can be shown:
+ * - served: the reads reach an upper bound of the kept part's tokens, less the provider's fixed
+ *   floor. The bound is the smaller of the baseline's prompt (which held the kept part) and the
+ *   kept part's canonical bytes (a token spans at least one byte). A cache read is a prefix, so one
+ *   that long covers the kept part.
+ * - short: nothing was read, or more stayed uncached than the new items can hold (their bytes
+ *   bound their tokens, unless they point at content outside the request), so part of the kept
+ *   part was processed again.
+ * Everything else is unknown: a breakpoint on the kept part, the time since the baseline or a
+ * plausible bytes-per-token ratio prove neither (T01, R04). Real text runs about four bytes a token,
+ * so a kept part that was served in full is usually unknown, not served (N08).
  */
-function servedAtAnthropicBreakpoint(
+function keptPrefixService(
+  provider: ProviderKind,
   shape: CompactionShape,
-  prevTurn: TurnRecord,
-  currStartMs: number | undefined,
+  baselinePromptTokens: number,
+  cacheReadTokens: number,
   uncachedTokens: number
-): boolean {
-  const mark = shape.keptEndBreakpoint;
-  if (prevTurn.provider !== "anthropic" || mark === null) return false;
-  const prevStartMs = prevTurn.requestStartedMs;
-  if (typeof prevStartMs !== "number" || typeof currStartMs !== "number") return false;
-  const lifetimeMs = isAnthropic1hCacheControl(mark.prev) ? 60 * MINUTE_MS : 5 * MINUTE_MS;
-  const ageMs = currStartMs - prevStartMs;
-  if (!(ageMs >= 0 && ageMs <= lifetimeMs)) return false;
-  const prevUsage = prevTurn.usage;
-  if (prevUsage.cacheReadTokens + prevUsage.cacheWriteTokens <= 0) return false;
-  return uncachedTokens <= shape.newItemBytes + LOSS_FLOOR_TOKENS.anthropic;
+): PrefixService {
+  const floor = LOSS_FLOOR_TOKENS[provider];
+  if (cacheReadTokens > 0 && cacheReadTokens + floor >= Math.min(baselinePromptTokens, shape.keptPrefixBytes)) return "served";
+  if (cacheReadTokens === 0) return "short";
+  if (!shape.opaqueNewContent && uncachedTokens > shape.newItemBytes + floor) return "short";
+  return "unknown";
 }
 
 /** Provider-specific advice for keeping the prefix in front of the history cached across compaction. */
@@ -371,21 +371,62 @@ function compactionAdvice(provider: ProviderKind): string {
   return "Keep the system prompt and tools byte-stable so they stay cached across compaction.";
 }
 
-/** The COMPACTED summary: what was replaced, what still hit, what was re-cached and what it cost. */
-function compactionSummary(provider: ProviderKind, facts: CompactionFacts, wastedMs: number | null): string {
+/** "16 earlier messages were replaced by a summary[ after 2 kept messages]". */
+function replacedText(facts: CompactionFacts): string {
   const n = facts.replacedMessages;
-  const replaced =
-    `${fmtInt(n)} earlier ${n === 1 ? "message was" : "messages were"} replaced by a summary` +
-    (facts.keptMessages > 0 ? ` after ${fmtInt(facts.keptMessages)} kept ${facts.keptMessages === 1 ? "message" : "messages"}` : "");
-  const kept = `Tools and system prompt were unchanged and fully served from cache (${fmtInt(facts.keptPrefixTokens)} prompt tokens).`;
-  const cost =
-    facts.recacheUsd === null ? "price unknown" : `$${facts.recacheUsd.toFixed(4)} over cache reads, a counterfactual estimate`;
-  const time = wastedMs !== null ? `, ${formatSeconds(wastedMs)}` : "";
   return (
-    `Context compacted (${fmtInt(facts.messagesBefore)} → ${fmtInt(facts.messagesAfter)} messages): ${replaced}. ${kept} ` +
-    `The other ${fmtInt(facts.uncachedTokens ?? facts.rewrittenTokens)} prompt tokens, the summary and what follows it, were cached ` +
-    `once more: a one-time re-cache (${cost}${time}). ` +
+    `${fmtInt(n)} earlier ${n === 1 ? "message was" : "messages were"} replaced by a summary` +
+    (facts.keptMessages > 0 ? ` after ${fmtInt(facts.keptMessages)} kept ${facts.keptMessages === 1 ? "message" : "messages"}` : "")
+  );
+}
+
+/**
+ * "The other 4,800 prompt tokens, the summary and what follows it, were processed without a cache
+ * read (4,640 written to the cache, 160 as ordinary input)": what was measured, nothing more (T04).
+ */
+function uncachedText(facts: CompactionFacts, followingItems: number): string {
+  const uncached = facts.uncachedTokens ?? facts.rewrittenTokens;
+  const what = followingItems > 0 ? "the summary and what follows it" : "the summary";
+  const writes = facts.cacheWriteTokens;
+  const split =
+    typeof writes === "number"
+      ? ` (${fmtInt(writes)} written to the cache, ${fmtInt(Math.max(0, uncached - writes))} as ordinary input)`
+      : "";
+  return `The other ${fmtInt(uncached)} prompt tokens, ${what}, were processed without a cache read${split}`;
+}
+
+/** The COMPACTED summary: what was replaced, what still hit, what was processed again and what it cost. */
+function compactionSummary(provider: ProviderKind, facts: CompactionFacts, followingItems: number, wastedMs: number | null): string {
+  const kept = `Tools and system prompt were unchanged and fully served from cache (${fmtInt(facts.keptPrefixTokens)} prompt tokens).`;
+  const bound = facts.attribution === "upper_bound";
+  const time = wastedMs !== null ? `, ${formatSeconds(wastedMs)}` : "";
+  const cost =
+    facts.recacheUsd === null
+      ? `a one-time cost (price unknown${time})`
+      : `a one-time cost of ${bound ? "at most " : ""}$${facts.recacheUsd.toFixed(4)} over cache reads${time}, a counterfactual estimate`;
+  // The provider reports one count for everything after the kept part, so the request that follows
+  // the summary cannot be taken out of it (R04).
+  const share = bound ? " The request that follows the summary is part of that count, so the compaction's own share is smaller." : "";
+  return (
+    `Context compacted (${fmtInt(facts.messagesBefore)} → ${fmtInt(facts.messagesAfter)} messages): ${replacedText(facts)}. ${kept} ` +
+    `${uncachedText(facts, followingItems)}: ${cost}.${share} ` +
     `One miss per compaction is expected; only repeated misses on the turns after it are a problem. ${compactionAdvice(provider)}`
+  );
+}
+
+const SERVICE_UNKNOWN_TEXT =
+  "the provider's token counts cannot show whether the cache reads cover all of the unchanged tools and system prompt";
+
+/**
+ * A request structured as an agent's own compaction of its proven predecessor whose kept part cannot
+ * be shown served or short (see keptPrefixService): not confirmed, and nothing counted (T01).
+ */
+function unmeasuredCompactionSummary(facts: CompactionFacts, followingItems: number): string {
+  return (
+    `Possible context compaction (${fmtInt(facts.messagesBefore)} → ${fmtInt(facts.messagesAfter)} messages): ${replacedText(facts)}, ` +
+    `with tools and system prompt unchanged. ${fmtInt(facts.keptPrefixTokens)} prompt tokens were read from cache, but ${SERVICE_UNKNOWN_TEXT}, ` +
+    "so the turn is not confirmed as a compaction and no loss is counted: a loss on the unchanged part, if there was one, is unmeasured. " +
+    `${uncachedText(facts, followingItems)}.`
   );
 }
 
@@ -396,7 +437,7 @@ const GAP_TEXT: Record<CompactionEvidenceGap, string> = {
   too_many_new_items: "too many new messages follow the replacement",
   context_changed: "the tools or system prompt changed too",
   baseline_not_proven: "the baseline is not the proven predecessor of this request",
-  prefix_not_served: "the unchanged tools and system prompt were not fully served from cache, so part of the miss may have another cause",
+  prefix_not_served: "the unchanged tools and system prompt were not fully served from cache, so part of the miss has another cause",
 };
 
 const INFERRED_TEXT =
@@ -408,7 +449,10 @@ const INFERRED_TEXT =
  * after the accounting is decided (D07): a miss is counted as an ordinary one, a hit records no loss.
  */
 function possibleCompactionNote(facts: CompactionFacts, counted: boolean): string {
-  const gaps = (facts.evidenceGaps ?? []).map((g) => GAP_TEXT[g]).join("; ");
+  const gaps = [
+    ...(facts.evidenceGaps ?? []).map((g) => GAP_TEXT[g]),
+    ...(facts.prefixService === "unknown" ? [SERVICE_UNKNOWN_TEXT] : []),
+  ].join("; ");
   return (
     ` Possibly a context compaction (${fmtInt(facts.messagesBefore)} → ${fmtInt(facts.messagesAfter)} messages), ` +
     `but the evidence is incomplete (${gaps}), so ` +
@@ -569,21 +613,16 @@ export function diagnoseCacheBreak(params: {
     // Continuity: only the store's selection can prove the baseline is this request's predecessor.
     if (prevTurn.baselineRelation !== "predecessor") gaps.push("baseline_not_proven");
     // The prefix in front of the rewrite (tools, system prompt) was cached before. The exemption needs
-    // it fully served now (R04): the reads reach what the baseline could have cached of it, the
-    // smaller of the baseline's prompt and the kept part's bound (a token spans at least one byte),
-    // less the provider's fixed floor. That bound counts bytes, and real text runs about four bytes
-    // per token, so on Anthropic the breakpoint proof (servedAtAnthropicBreakpoint) also shows it.
-    // Nothing estimates how a shortfall splits; any shortfall keeps ordinary accounting.
-    const keptCachedBound = Math.min(expectedCacheable, compactionShape.keptPrefixBytes);
-    // Served in full, every uncached token is the rewritten history's one-time re-cache.
+    // proof, in tokens, that it was served in full now; a proven shortfall keeps ordinary accounting;
+    // anything between is unknown, neither a confirmation nor a loss (see keptPrefixService).
     const uncachedTokens = Math.max(0, totalPrompt - currUsage.cacheReadTokens);
-    const servedWithinBound = currUsage.cacheReadTokens + LOSS_FLOOR_TOKENS[provider] >= keptCachedBound;
-    if (
-      currUsage.cacheReadTokens === 0 ||
-      !(servedWithinBound || servedAtAnthropicBreakpoint(compactionShape, prevTurn, params.currRequestStartMs, uncachedTokens))
-    ) {
-      gaps.push("prefix_not_served");
-    }
+    const service = keptPrefixService(provider, compactionShape, expectedCacheable, currUsage.cacheReadTokens, uncachedTokens);
+    if (service === "short") gaps.push("prefix_not_served");
+    // A separate write count exists only where the provider reports one (Anthropic).
+    const writesReported =
+      currUsage.cacheWriteImplied !== true &&
+      currUsage.reported?.cacheWrite !== false &&
+      (provider === "anthropic" || currUsage.cacheWriteTokens > 0);
     const shapeFacts = {
       messagesBefore: compactionShape.messagesBefore,
       messagesAfter: compactionShape.messagesAfter,
@@ -591,10 +630,27 @@ export function diagnoseCacheBreak(params: {
       replacedMessages: compactionShape.replacedMessages,
       keptPrefixTokens: currUsage.cacheReadTokens,
       uncachedTokens,
+      ...(writesReported ? { cacheWriteTokens: Math.min(uncachedTokens, currUsage.cacheWriteTokens) } : {}),
+      prefixService: service,
       rewrittenTokens: uncachedTokens,
     };
-    if (gaps.length > 0) {
+    if (gaps.length > 0 || service !== "served") {
       possibleCompaction = { ...shapeFacts, recacheUsd: null, confidence: "possible", evidenceGaps: gaps, expected: false };
+      // An agent's own compaction of its proven predecessor whose kept part's service is unknown:
+      // missing proof is not a measured shortfall, so nothing is counted and the loss is unmeasured
+      // (T01). Within the ordinary margin it is a plain hit with a measured zero, handled below.
+      if (gaps.length === 0 && !isHealthyHit) {
+        return {
+          ...base,
+          kind: "NONE",
+          summary: unmeasuredCompactionSummary(possibleCompaction, compactionShape.followingItems) + INFERRED_TEXT,
+          wastedUsd: null,
+          wastedTokens: 0,
+          wastedMs: null,
+          compaction: possibleCompaction,
+          baselineInferred: true,
+        };
+      }
     } else {
       // Counterfactual premium: what processing the uncached tokens cost over reading them from cache.
       const premium = estimateCost(currModel, currUsage, totalPrompt, {
@@ -613,11 +669,19 @@ export function diagnoseCacheBreak(params: {
       ) {
         compactionMs = Math.round(currUsage.promptMs * Math.min(1, uncachedTokens / currUsage.promptEvalTokens));
       }
-      const facts: CompactionFacts = { ...shapeFacts, recacheUsd, confidence: "confirmed", expected: true };
+      // Items after the summary (the next request, restored files) are in the same uncached count:
+      // the figures then bound the compaction's own share from above (R04).
+      const facts: CompactionFacts = {
+        ...shapeFacts,
+        ...(compactionShape.followingItems > 0 ? { attribution: "upper_bound" as const } : {}),
+        recacheUsd,
+        confidence: "confirmed",
+        expected: true,
+      };
       return {
         ...base,
         kind: "COMPACTED",
-        summary: compactionSummary(provider, facts, compactionMs),
+        summary: compactionSummary(provider, facts, compactionShape.followingItems, compactionMs),
         wastedUsd: recacheUsd,
         wastedTokens: uncachedTokens,
         wastedMs: compactionMs,
