@@ -38,10 +38,15 @@ export function formatReread(d: CacheDiagnosis): string {
   return `re-read ${fmtInt(tokens)} tok${time}`;
 }
 
-/** "at $.messages[2] (byte 120)", or why the location is unavailable. */
+/**
+ * "at $.messages[2] (byte 120)", or why the location is unavailable. N29: "" when the break has
+ * no location at all (an expired cache, an evicted slot, a model change: nothing diverged at a
+ * byte), never the placeholders "$" and "byte 0"; half a location prints the half that exists.
+ */
 function formatLocation(d: CacheDiagnosis): string {
   if (d.locationUnavailable) return `location unavailable (${d.locationUnavailable})`;
-  return `at ${d.jsonPath ?? "$"} (byte ${d.byteOffset ?? 0})`;
+  if (d.jsonPath === null) return d.byteOffset === null ? "" : `at byte ${d.byteOffset}`;
+  return d.byteOffset === null ? `at ${d.jsonPath}` : `at ${d.jsonPath} (byte ${d.byteOffset})`;
 }
 
 /** The turn's price rests on an assumption (contradictory or missing counters; see costUncertainReasons). */
@@ -167,8 +172,9 @@ export function formatExitSummary(turns: TurnSummary[], uiUrl: string): string {
 
   if (worst) {
     const reread = formatReread(worst.diagnosis);
+    const location = formatLocation(worst.diagnosis);
     lines.push(
-      `[kvdiff] Worst break: Turn #${worst.turnIndex} (${worst.diagnosis.kind}) ${formatLocation(worst.diagnosis)} -> ${worst.diagnosis.wastedUsd === null ? "price unknown" : `-$${worst.diagnosis.wastedUsd.toFixed(2)}`}${reread ? `, ${reread}` : ""}`
+      `[kvdiff] Worst break: Turn #${worst.turnIndex} (${worst.diagnosis.kind})${location ? ` ${location}` : ""} -> ${worst.diagnosis.wastedUsd === null ? "price unknown" : `-$${worst.diagnosis.wastedUsd.toFixed(2)}`}${reread ? `, ${reread}` : ""}`
     );
   }
   lines.push(`[kvdiff] Inspect waterfall: ${uiUrl}`);
