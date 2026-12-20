@@ -541,8 +541,10 @@ export function diagnoseCacheBreak(params: {
     // Continuity: only the store's selection can prove the baseline is this request's predecessor.
     if (prevTurn.baselineRelation !== "predecessor") gaps.push("baseline_not_proven");
     // The prefix in front of the rewrite (tools, system, kept items) was cached before; when it is
-    // not served now, that loss is not the compaction's. Its size is estimated from its byte share.
-    const keptPrefixEstimate = currBody.length > 0 ? (totalPrompt * located.stablePrefixBytes) / currBody.length : 0;
+    // not served now, that loss is not the compaction's. Its size is estimated from its share of the
+    // request's canonical cacheable content, so bytes outside the prompt cannot shrink it (R04).
+    const keptPrefixEstimate =
+      compactionShape.contentBytes > 0 ? (totalPrompt * compactionShape.keptPrefixBytes) / compactionShape.contentBytes : 0;
     // Any material shortfall against that estimate is a loss the compaction does not explain (R04):
     // the exemption is withheld and the turn keeps ordinary accounting. The estimate is a byte share,
     // so the healthy-hit margin applies on top of the provider floor.

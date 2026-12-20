@@ -47,6 +47,14 @@ export interface CompactionShape {
   /** Bytes of the replacement item (the first new one) and of every new item from it on. */
   summaryBytes: number;
   rewrittenBytes: number;
+  /**
+   * Canonical bytes of the current request's cacheable content (tools, system prompt, every item)
+   * and of the part in front of the rewrite (tools, system prompt, kept items). Their ratio
+   * estimates the kept prefix's share of the prompt; raw request bytes (whitespace, options outside
+   * the prompt) never enter it (R04).
+   */
+  contentBytes: number;
+  keptPrefixBytes: number;
 }
 
 const SURVIVOR_LIMIT = 0.5;
@@ -219,13 +227,15 @@ export function detectCompaction(
   if (replaced < 2) return null;
 
   const gaps: CompactionEvidenceGap[] = [];
-  if (contextKey(provider, prevObj, ignore) !== contextKey(provider, currObj, ignore)) gaps.push("context_changed");
+  const currContext = contextKey(provider, currObj, ignore);
+  if (contextKey(provider, prevObj, ignore) !== currContext) gaps.push("context_changed");
   if (prev.length < MIN_PREV_ITEMS) gaps.push("small_history");
   if (replaced < Math.max(MIN_REPLACED, Math.ceil(prev.length / 2))) gaps.push("few_replaced");
   if (!isSummaryItem(curr[b]) || !keptContextOnly(curr.slice(0, b))) gaps.push("no_summary_marker");
   if (currTail.length - 1 > MAX_NEW_ITEMS) gaps.push("too_many_new_items");
 
   const bytes = (k: string): number => Buffer.byteLength(k, "utf8");
+  const keptPrefixBytes = bytes(currContext) + currKeys.slice(0, b).reduce((acc, k) => acc + bytes(k), 0);
   return {
     messagesBefore: prev.length,
     messagesAfter: curr.length,
@@ -234,5 +244,7 @@ export function detectCompaction(
     gaps,
     summaryBytes: bytes(currTail[0]),
     rewrittenBytes: currTail.reduce((acc, k) => acc + bytes(k), 0),
+    keptPrefixBytes,
+    contentBytes: keptPrefixBytes + currTail.reduce((acc, k) => acc + bytes(k), 0),
   };
 }
