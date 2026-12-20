@@ -24,7 +24,7 @@ import {
   type ConversationFingerprint,
 } from "./diff/thread.js";
 import { costStatusFor, estimateCost, isCostAvailable } from "./pricing.js";
-import { effectivePromptTokens } from "./usage.js";
+import { cacheMeasured, effectivePromptTokens } from "./usage.js";
 import { cacheTtlMs, cacheTtlPolicy } from "./diff/diagnose.js";
 
 const GZIP_MIN_BYTES = 256;
@@ -355,6 +355,7 @@ const UNREADABLE_DIAGNOSIS = {
 /** A row the open-time cost pass re-evaluates (no bodies). */
 interface RepriceRow {
   id: number;
+  session_id: string;
   provider: string;
   model: string;
   usage_json: string;
@@ -672,7 +673,7 @@ export class KvStore {
    */
   private repriceOlderRows(): void {
     const select = this.db.prepare(`
-      SELECT id, provider, model, usage_json, diagnosis_json, timestamp_ms, request_started_ms, generation_status,
+      SELECT id, session_id, provider, model, usage_json, diagnosis_json, timestamp_ms, request_started_ms, generation_status,
         cost_status, cache_ttl_max_ms
       FROM turns WHERE cost_version IS NULL AND id > ? ORDER BY id LIMIT ${MIGRATION_BATCH}
     `);
@@ -739,19 +740,30 @@ export class KvStore {
     // A compaction recorded under the earlier rule (no confidence) is an ordinary miss now.
     const downgrade = diagnosis.kind === "COMPACTED" && diagnosis.compaction?.confidence === undefined;
     const kind = downgrade ? "HISTORY_MUTATED" : (diagnosis.kind ?? "UNKNOWN");
-    const lost = diagnosis.wastedTokens;
+    // Only a measurement backs a loss figure, a zero included (N02): an unmeasured turn's $0 is unknown.
+    const measuredUsage = usage !== null && complete && cacheMeasured(usage) && kind !== "USAGE_UNAVAILABLE";
+    // The earlier compaction rule counted every uncached token as re-cache; as an ordinary miss only
+    // the baseline's prompt could have been lost, so the loss is rebuilt from it, or unknown (D02).
+    const baseline = downgrade ? this.legacyBaselinePrompt(r.session_id, diagnosis.prevTurnIndex) : null;
+    let lost: number | null | undefined = diagnosis.wastedTokens;
+    if (downgrade) {
+      lost =
+        measuredUsage && baseline !== null
+          ? Math.max(0, Math.min(baseline.promptTokens, effectivePromptTokens({ ...usage!, effectivePromptTokens: undefined })) - usage!.cacheReadTokens)
+          : null;
+    }
     let wastedUsd: number | null;
     let explicitZero = false;
-    if (typeof lost === "number" && Number.isFinite(lost)) {
+    if (!measuredUsage) {
+      wastedUsd = null;
+    } else if (typeof lost === "number" && Number.isFinite(lost)) {
       if (lost > 0) {
-        wastedUsd =
-          known && usage && est
-            ? estimateCost(model, usage, usage.cacheReadTokens + lost, { provider, ttl1h, atMs }).wastedUsd
-            : null;
+        const expected = downgrade && baseline ? baseline.promptTokens : usage!.cacheReadTokens + lost;
+        wastedUsd = known && est ? estimateCost(model, usage!, expected, { provider, ttl1h, atMs }).wastedUsd : null;
       } else {
-        wastedUsd = diagnosis.wastedUsd === null || diagnosis.wastedUsd === undefined ? null : 0;
+        wastedUsd = downgrade || (diagnosis.wastedUsd !== null && diagnosis.wastedUsd !== undefined) ? 0 : null;
       }
-    } else if (NO_LOSS_KINDS.has(kind) && diagnosis.wastedUsd === 0) {
+    } else if (!downgrade && NO_LOSS_KINDS.has(kind) && diagnosis.wastedUsd === 0) {
       wastedUsd = 0;
       explicitZero = true;
     } else {
@@ -773,6 +785,7 @@ export class KvStore {
     const sets: string[] = ["'$.wastedUsd', ?"];
     const params: Array<string | number | null> = [wastedUsd];
     if (explicitZero) sets.push("'$.wastedTokens', 0");
+    let diagnosisExpr = "diagnosis_json";
     if (downgrade) {
       sets.push(
         "'$.kind', 'HISTORY_MUTATED'",
@@ -782,11 +795,22 @@ export class KvStore {
         `'$.compaction.evidenceGaps', json('["baseline_not_proven"]')`,
         "'$.compaction.recacheUsd', json('null')"
       );
+      // The old explanation (its advice and dollar figures) is replaced, not appended to.
+      const prevIndex = diagnosis.prevTurnIndex;
       params.push(
         "Recorded by an earlier kvdiff build as a context compaction under a rule that also matched ordinary edits, " +
-          "so it is counted as an ordinary miss. " +
-          (typeof diagnosis.summary === "string" ? diagnosis.summary : "")
+          "so it is counted as an ordinary history change. " +
+          (lost !== null && lost !== undefined && baseline !== null
+            ? `Re-read ${Math.round(lost).toLocaleString("en-US")} of ${Math.round(baseline.promptTokens).toLocaleString("en-US")} ` +
+              `previously cached tokens, rebuilt from baseline turn #${prevIndex}'s prompt.`
+            : "Its loss is unknown: the baseline turn's prompt size is not available, so it cannot be rebuilt.")
       );
+      if (typeof lost === "number") {
+        sets.push("'$.wastedTokens', ?");
+        params.push(lost);
+      }
+      // No timing is rebuilt for the ordinary miss; an unknown loss has no token count either.
+      diagnosisExpr = typeof lost === "number" ? "json_remove(diagnosis_json, '$.wastedMs')" : "json_remove(diagnosis_json, '$.wastedMs', '$.wastedTokens')";
     }
     this.db
       .prepare(`
@@ -794,7 +818,7 @@ export class KvStore {
           uncached_input_cost_usd = ?, wasted_usd = ?, cost_uncertain = ?, cost_version = ${COST_VERSION},
           break_kind = CASE WHEN ? = 1 THEN 'HISTORY_MUTATED' ELSE break_kind END,
           usage_json = COALESCE(?, usage_json),
-          diagnosis_json = json_set(diagnosis_json, ${sets.join(", ")})
+          diagnosis_json = json_set(${diagnosisExpr}, ${sets.join(", ")})
         WHERE id = ? AND cost_version IS NULL
       `)
       .run(
@@ -810,6 +834,26 @@ export class KvStore {
         ...params,
         r.id
       );
+  }
+
+  /**
+   * The billed prompt of the baseline an older diagnosis recorded (prevTurnIndex), when that turn is
+   * an eligible comparison: a successful, complete generation with measured usage. Null otherwise.
+   */
+  private legacyBaselinePrompt(sessionId: string, prevTurnIndex: unknown): { promptTokens: number } | null {
+    if (typeof prevTurnIndex !== "number" || !Number.isInteger(prevTurnIndex)) return null;
+    const row = this.db
+      .prepare(`
+        SELECT usage_json FROM turns
+        WHERE session_id = ? AND turn_index = ? AND status_code >= 200 AND status_code < 300
+          AND COALESCE(generation_status, 'complete') = 'complete' AND break_kind != 'USAGE_UNAVAILABLE'
+        ORDER BY id LIMIT 1
+      `)
+      .get(sessionId, prevTurnIndex) as { usage_json: string } | undefined;
+    const u = row ? parseLegacyUsage(row.usage_json) : null;
+    if (!u || !cacheMeasured(u)) return null;
+    const promptTokens = effectivePromptTokens({ ...u, effectivePromptTokens: undefined });
+    return promptTokens > 0 ? { promptTokens } : null;
   }
 
   createSession(meta: { id?: string; label: string; command?: string; healed: boolean; createdAtMs?: number }): SessionSummary {
