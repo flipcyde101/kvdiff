@@ -13,6 +13,11 @@ function isBreak(d: CacheDiagnosis): boolean {
   return d.kind !== "NONE" && d.kind !== "FIRST_TURN" && d.kind !== "USAGE_UNAVAILABLE" && d.kind !== "COMPACTED";
 }
 
+/** Only a generation the provider completed is a measurement (same rule as the session summary). */
+function isComplete(turn: TurnSummary): boolean {
+  return (turn.generationStatus ?? "complete") === "complete";
+}
+
 /** "COMPACTED: 20 → 2 messages, 18,000 tok still cached, one-time re-cache 6,500 tok ($0.0222)" */
 function formatCompaction(d: CacheDiagnosis): string {
   const c = d.compaction;
@@ -46,11 +51,17 @@ export function formatTurnLine(turn: TurnSummary): string {
     d.cacheHitRate === null ? "Hit n/a (usage incomplete)" : `Hit ${Math.round(d.cacheHitRate * 100)}%`,
     turn.costUsd === null ? "price unknown" : `$${turn.costUsd.toFixed(4)}${turn.costStatus === "local" ? " (local)" : ""}`,
   ];
+  if (!isComplete(turn)) {
+    // Preliminary counters: shown, but never a measured hit, loss or break.
+    parts.push(`generation ${turn.generationStatus} (not measured)`);
+    return parts.join(" | ");
+  }
   if (d.kind === "COMPACTED") {
     // Expected: say what the compaction cost once instead of flagging it as waste.
     return `${parts.join(" | ")} | ${formatCompaction(d)}`;
   }
   if (d.wastedUsd !== null && d.wastedUsd > 0) parts.push(`wasted -$${d.wastedUsd.toFixed(4)}`);
+  else if (d.wastedUsd === null && (d.wastedTokens ?? 0) > 0) parts.push("wasted price unknown");
   const reread = formatReread(d);
   if (reread) parts.push(reread);
   let line = parts.join(" | ");
@@ -69,12 +80,15 @@ export function formatExitSummary(turns: TurnSummary[], uiUrl: string): string {
     ].join("\n");
   }
 
-  // Same rule as the session summary: warm-ups and unmeasured turns are not part of the hit rate.
-  const hitRateTurns = turns.filter((t) => t.diagnosis.kind !== "FIRST_TURN" && t.diagnosis.kind !== "USAGE_UNAVAILABLE");
+  // Same rule as the session summary: warm-ups, unmeasured turns, incomplete generations and
+  // zero-token prompts are not part of the hit rate; a zero denominator is n/a, never 0%.
+  const measured = turns.filter(isComplete);
+  const hitRateTurns = measured.filter(
+    (t) => t.diagnosis.kind !== "FIRST_TURN" && t.diagnosis.kind !== "USAGE_UNAVAILABLE" && t.usage.totalPromptTokens > 0
+  );
   const hitPrompt = hitRateTurns.reduce((acc, t) => acc + t.usage.totalPromptTokens, 0);
   const hitRead = hitRateTurns.reduce((acc, t) => acc + t.usage.cacheReadTokens, 0);
-  const hitText =
-    hitRateTurns.length === 0 ? "n/a" : `${Math.round((hitPrompt > 0 ? hitRead / hitPrompt : 0) * 100)}%`;
+  const hitText = hitPrompt > 0 ? `${Math.round((hitRead / hitPrompt) * 100)}%` : "n/a";
   const pricedTurns = turns.filter((t) => t.costUsd !== null);
   const unpricedTurns = count - pricedTurns.length;
   const knownCost = pricedTurns.reduce((acc, t) => acc + (t.costUsd ?? 0), 0);
@@ -82,12 +96,19 @@ export function formatExitSummary(turns: TurnSummary[], uiUrl: string): string {
     pricedTurns.length === 0
       ? `price unknown (${unpricedTurns} ${unpricedTurns === 1 ? "turn" : "turns"})`
       : `$${knownCost.toFixed(4)}${unpricedTurns > 0 ? ` known + ${unpricedTurns} unpriced ${unpricedTurns === 1 ? "turn" : "turns"}` : ""}`;
-  const knownWasted = turns.reduce((acc, t) => acc + (t.diagnosis.wastedUsd ?? 0), 0);
-  const unpricedMisses = turns.filter((t) => t.diagnosis.wastedUsd === null && (t.diagnosis.wastedTokens ?? 0) > 0).length;
-  const wastedText = `$${knownWasted.toFixed(2)}${unpricedMisses > 0 ? ` known + ${unpricedMisses} unpriced ${unpricedMisses === 1 ? "miss" : "misses"}` : ""}`;
-  const totalRereadTokens = turns.reduce((acc, t) => acc + (t.diagnosis.wastedTokens ?? 0), 0);
-  const totalRereadMs = turns.reduce((acc, t) => acc + (t.diagnosis.wastedMs ?? 0), 0);
-  const breaks = turns.filter((t) => isBreak(t.diagnosis));
+  // A dollar loss is known only where the store kept a figure; an unmeasured or unpriced turn is
+  // never a stand-in $0.
+  const wasteKnownTurns = turns.filter((t) => t.diagnosis.wastedUsd !== null);
+  const wasteUnknownTurns = turns.length - wasteKnownTurns.length;
+  const knownWasted = wasteKnownTurns.reduce((acc, t) => acc + (t.diagnosis.wastedUsd ?? 0), 0);
+  const unpricedMisses = measured.filter((t) => t.diagnosis.wastedUsd === null && (t.diagnosis.wastedTokens ?? 0) > 0).length;
+  const wastedText =
+    wasteKnownTurns.length === 0
+      ? `unknown (${wasteUnknownTurns} ${wasteUnknownTurns === 1 ? "turn" : "turns"} unmeasured or unpriced)`
+      : `$${knownWasted.toFixed(2)}${unpricedMisses > 0 ? ` known + ${unpricedMisses} unpriced ${unpricedMisses === 1 ? "miss" : "misses"}` : ""}`;
+  const totalRereadTokens = measured.reduce((acc, t) => acc + (t.diagnosis.wastedTokens ?? 0), 0);
+  const totalRereadMs = measured.reduce((acc, t) => acc + (t.diagnosis.wastedMs ?? 0), 0);
+  const breaks = measured.filter((t) => isBreak(t.diagnosis));
   const worst = [...breaks].sort(
     (a, b) =>
       (b.diagnosis.wastedUsd ?? 0) - (a.diagnosis.wastedUsd ?? 0) ||
@@ -105,7 +126,7 @@ export function formatExitSummary(turns: TurnSummary[], uiUrl: string): string {
     );
   }
 
-  const compactions = turns.filter((t) => t.diagnosis.kind === "COMPACTED");
+  const compactions = measured.filter((t) => t.diagnosis.kind === "COMPACTED");
   if (compactions.length > 0) {
     const tokens = compactions.reduce((acc, t) => acc + (t.diagnosis.compaction?.rewrittenTokens ?? t.diagnosis.wastedTokens ?? 0), 0);
     lines.push(

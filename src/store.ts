@@ -58,12 +58,19 @@ const TURN_COLUMNS = `id, session_id, turn_index, timestamp_ms, provider, endpoi
         cache_ttl_min_ms, cache_ttl_max_ms, generation_status,
         (length(raw_request_body) > 0 OR COALESCE(length(raw_request_body_gz), 0) > 0) AS has_body`;
 
-const HIT_RATE_TURN = "t.break_kind NOT IN ('FIRST_TURN', 'USAGE_UNAVAILABLE')";
+/**
+ * Only a generation the provider completed is a measurement: a provider_error or unterminated
+ * stream carries preliminary counters (rows without a status are complete). Must match foldTurn().
+ */
+const GENERATION_COMPLETE = "COALESCE(t.generation_status, 'complete') = 'complete'";
+/** A hit rate needs a prompt: a zero-token denominator is no rate at all. */
+const PROMPT_MEASURED = "COALESCE(json_extract(t.usage_json, '$.totalPromptTokens'), 0) > 0";
+const HIT_RATE_TURN = `(t.break_kind NOT IN ('FIRST_TURN', 'USAGE_UNAVAILABLE') AND ${GENERATION_COMPLETE} AND ${PROMPT_MEASURED})`;
 /**
  * Break turns: misses with something to fix. A context compaction (COMPACTED) rewrites history on
  * purpose, so it is counted separately (compaction_count) and never as a break; it stays a hit-rate turn.
  */
-const BREAK_TURN = "t.break_kind NOT IN ('NONE', 'FIRST_TURN', 'USAGE_UNAVAILABLE', 'COMPACTED')";
+const BREAK_TURN = `(t.break_kind NOT IN ('NONE', 'FIRST_TURN', 'USAGE_UNAVAILABLE', 'COMPACTED') AND ${GENERATION_COMPLETE})`;
 
 /** A turn's cost status; rows from before cost status existed are legacy. NULL for the empty LEFT JOIN row. */
 const COST_STATUS = "(CASE WHEN t.id IS NULL THEN NULL ELSE COALESCE(t.cost_status, 'legacy') END)";
@@ -93,14 +100,16 @@ const TURN_AGGREGATE_COLUMNS = `
           SUM(CASE WHEN ${COST_STATUS} = 'unpriced' THEN 1 ELSE 0 END) AS unpriced_rate_turn_count,
           SUM(CASE WHEN ${COST_STATUS} = 'unmeasured' THEN 1 ELSE 0 END) AS unmeasured_turn_count,
           SUM(CASE WHEN ${COST_STATUS} = 'legacy' THEN 1 ELSE 0 END) AS legacy_turn_count,
-          SUM(CASE WHEN t.break_kind = 'COMPACTED' THEN 1 ELSE 0 END) AS compaction_count,
+          SUM(CASE WHEN t.break_kind = 'COMPACTED' AND ${GENERATION_COMPLETE} THEN 1 ELSE 0 END) AS compaction_count,
           SUM(CASE WHEN ${COST_KNOWN} THEN t.cost_usd END) AS known_cost_usd,
           SUM(CASE WHEN ${COST_KNOWN} THEN t.cache_read_cost_usd END) AS cache_read_cost_usd,
           SUM(CASE WHEN ${COST_KNOWN} THEN t.cache_write_cost_usd END) AS cache_write_cost_usd,
           SUM(CASE WHEN ${COST_KNOWN} THEN t.uncached_input_cost_usd END) AS uncached_input_cost_usd,
           SUM(CASE WHEN ${WASTE_KNOWN} THEN t.wasted_usd END) AS known_wasted_usd,
           SUM(CASE WHEN t.id IS NOT NULL AND NOT ${WASTE_KNOWN} THEN 1 ELSE 0 END) AS waste_unknown_turn_count,
-          SUM(CASE WHEN t.id IS NOT NULL AND NOT ${WASTE_KNOWN} AND ${WASTED_TOKENS} > 0 THEN 1 ELSE 0 END) AS unpriced_waste_turn_count`;
+          SUM(CASE WHEN t.id IS NOT NULL AND NOT ${WASTE_KNOWN} AND ${WASTED_TOKENS} > 0 AND ${GENERATION_COMPLETE} THEN 1 ELSE 0 END) AS unpriced_waste_turn_count,
+          SUM(CASE WHEN ${GENERATION_COMPLETE} THEN ${WASTED_TOKENS} ELSE 0 END) AS total_wasted_tokens,
+          SUM(CASE WHEN ${GENERATION_COMPLETE} THEN COALESCE(json_extract(t.diagnosis_json, '$.wastedMs'), 0) ELSE 0 END) AS total_wasted_ms`;
 
 interface RawSessionAggRow {
   id: string;
@@ -167,6 +176,8 @@ interface FoldedTurn {
   cacheReadTokens: number;
   totalPromptTokens: number;
   costStatus: CostStatus;
+  /** The provider completed the generation (see GENERATION_COMPLETE). */
+  complete: boolean;
   costUsd: number;
   cacheReadCostUsd: number;
   cacheWriteCostUsd: number;
@@ -182,7 +193,8 @@ const addNullable = (a: number | null, b: number): number => (a ?? 0) + b;
 /** Apply one turn to an aggregate; each line matches a column of TURN_AGGREGATE_COLUMNS or getSessionSummary. */
 function foldTurn(agg: LiveAggregate, t: FoldedTurn): void {
   const r = agg.row;
-  const hitRate = t.kind !== "FIRST_TURN" && t.kind !== "USAGE_UNAVAILABLE";
+  const hitRate = t.kind !== "FIRST_TURN" && t.kind !== "USAGE_UNAVAILABLE" && t.complete && t.totalPromptTokens > 0;
+  const breakTurn = t.complete && !["NONE", "FIRST_TURN", "USAGE_UNAVAILABLE", "COMPACTED"].includes(t.kind);
   const costKnown = t.costStatus === "priced" || t.costStatus === "local";
   const wasteKnown = t.wastedUsd !== null && (costKnown || (t.wastedTokens === 0 && t.wastedUsd === 0));
   const wastedTokens = t.wastedTokens ?? 0;
@@ -209,12 +221,14 @@ function foldTurn(agg: LiveAggregate, t: FoldedTurn): void {
     r.known_wasted_usd = addNullable(r.known_wasted_usd, t.wastedUsd ?? 0);
   } else {
     r.waste_unknown_turn_count = Number(r.waste_unknown_turn_count ?? 0) + 1;
-    if (wastedTokens > 0) r.unpriced_waste_turn_count = Number(r.unpriced_waste_turn_count ?? 0) + 1;
+    if (wastedTokens > 0 && t.complete) r.unpriced_waste_turn_count = Number(r.unpriced_waste_turn_count ?? 0) + 1;
   }
-  r.total_wasted_tokens = Number(r.total_wasted_tokens ?? 0) + wastedTokens;
-  r.total_wasted_ms = Number(r.total_wasted_ms ?? 0) + t.wastedMs;
-  if (t.kind !== "NONE" && t.kind !== "COMPACTED" && hitRate) r.break_count = Number(r.break_count ?? 0) + 1;
-  if (t.kind === "COMPACTED") r.compaction_count = Number(r.compaction_count ?? 0) + 1;
+  if (t.complete) {
+    r.total_wasted_tokens = Number(r.total_wasted_tokens ?? 0) + wastedTokens;
+    r.total_wasted_ms = Number(r.total_wasted_ms ?? 0) + t.wastedMs;
+  }
+  if (breakTurn) r.break_count = Number(r.break_count ?? 0) + 1;
+  if (t.kind === "COMPACTED" && t.complete) r.compaction_count = Number(r.compaction_count ?? 0) + 1;
 }
 
 export class KvStore {
@@ -552,8 +566,12 @@ export class KvStore {
       ttl1h: options?.ttl1h,
       atMs: turn.requestStartedMs ?? turn.timestampMs,
     });
-    const costStatus = costStatusFor(turn.model, turn.provider, turn.usage);
     const generationStatus: GenerationStatus = turn.generationStatus ?? "complete";
+    const measuredStatus = costStatusFor(turn.model, turn.provider, turn.usage);
+    // A failed or unterminated generation carries preliminary counters, so its price is not known
+    // (local inference stays a real $0).
+    const costStatus: CostStatus =
+      generationStatus !== "complete" && measuredStatus !== "local" ? "unmeasured" : measuredStatus;
     const costKnown = isCostAvailable(costStatus);
     const costUsd = costKnown ? (turn.costUsd ?? costBreakdown.costUsd) : null;
     const persistBody = options?.storeBody !== false;
@@ -623,6 +641,7 @@ export class KvStore {
       cacheReadTokens: turn.usage.cacheReadTokens ?? 0,
       totalPromptTokens: turn.usage.totalPromptTokens ?? 0,
       costStatus,
+      complete: generationStatus === "complete",
       costUsd: costUsd ?? 0,
       cacheReadCostUsd: costKnown ? costBreakdown.cacheReadCostUsd : 0,
       cacheWriteCostUsd: costKnown ? costBreakdown.cacheWriteCostUsd : 0,
@@ -783,8 +802,6 @@ export class KvStore {
           s.healed,
           s.created_at_ms,
           ${TURN_AGGREGATE_COLUMNS},
-          SUM(COALESCE(json_extract(t.diagnosis_json, '$.wastedTokens'), 0)) AS total_wasted_tokens,
-          SUM(COALESCE(json_extract(t.diagnosis_json, '$.wastedMs'), 0)) AS total_wasted_ms,
           SUM(CASE WHEN ${BREAK_TURN} THEN 1 ELSE 0 END) AS break_count,
           SUM(CASE WHEN ${HIT_RATE_TURN} THEN t.cache_hit_rate ELSE 0 END) AS hit_rate_sum,
           COALESCE(MAX(t.id), 0) AS last_id
@@ -825,8 +842,6 @@ export class KvStore {
           s.healed,
           s.created_at_ms,
           ${TURN_AGGREGATE_COLUMNS},
-          SUM(COALESCE(json_extract(t.diagnosis_json, '$.wastedTokens'), 0)) AS total_wasted_tokens,
-          SUM(COALESCE(json_extract(t.diagnosis_json, '$.wastedMs'), 0)) AS total_wasted_ms,
           SUM(CASE WHEN ${BREAK_TURN} THEN 1 ELSE 0 END) AS break_count
         FROM sessions s
         LEFT JOIN turns t ON t.session_id = s.id
@@ -1089,8 +1104,8 @@ function hydrateSessionSummary(r: RawSessionAggRow): SessionSummary {
   const avgHit = hitRateTurnCount > 0 && r.avg_cache_hit_rate !== null ? Number(r.avg_cache_hit_rate) : null;
   const wRead = Number(r.weighted_cache_read_tokens ?? 0);
   const wTotal = Number(r.weighted_total_prompt_tokens ?? 0);
-  const weightedCacheHitRate =
-    hitRateTurnCount === 0 ? null : wTotal > 0 ? Math.min(1, Math.max(0, wRead / wTotal)) : avgHit;
+  // A zero-token denominator is no hit rate (never a fallback to the per-turn average).
+  const weightedCacheHitRate = hitRateTurnCount === 0 || wTotal <= 0 ? null : Math.min(1, Math.max(0, wRead / wTotal));
 
   return {
     id: r.id,
