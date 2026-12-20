@@ -9,6 +9,7 @@ import {
   type TurnSummary,
 } from "./api.js";
 import { DiffInspector } from "./DiffInspector.js";
+import { shouldScrollToInspector } from "./layout.js";
 import {
   createTurnsLoader,
   EMPTY_TURNS_VIEW,
@@ -77,6 +78,9 @@ export function App() {
   const [lastUpdate, setLastUpdate] = useState<number | null>(null);
   const [, setTick] = useState(0);
   const inspectorRef = useRef<HTMLElement | null>(null);
+  const turnsColRef = useRef<HTMLElement | null>(null);
+  // Set by a click on a turn; the scroll waits for the new inspector content to render (N8).
+  const scrollToInspectorPending = useRef(false);
   const streamWasDown = useRef(false);
 
   const loadAll = async (preserveSelection = true) => {
@@ -215,12 +219,34 @@ export function App() {
     setSelectedTurnId(pickWorstBreak(view.turns)?.id ?? view.turns[view.turns.length - 1]?.id ?? null);
   };
 
-  const selectTurn = (id: number) => {
-    setSelectedTurnId(id);
-    if (window.matchMedia("(max-width: 1080px)").matches) {
-      inspectorRef.current?.scrollIntoView({ block: "start" });
+  // N8: the decision comes from the rendered layout. Side by side the page stays put and the
+  // inspector's own scroll goes back to its top; stacked, the inspector is brought into view.
+  const revealInspector = () => {
+    const insp = inspectorRef.current;
+    const col = turnsColRef.current;
+    if (!insp || !col) return;
+    insp.scrollTop = 0;
+    if (shouldScrollToInspector(col.getBoundingClientRect(), insp.getBoundingClientRect(), window.innerHeight)) {
+      const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      insp.scrollIntoView({ block: "start", behavior: reduce ? "auto" : "smooth" });
     }
   };
+
+  const selectTurn = (id: number) => {
+    if (id === selectedTurnId) {
+      revealInspector();
+      return;
+    }
+    // Wait for the new details to render so the page height is final before scrolling.
+    scrollToInspectorPending.current = true;
+    setSelectedTurnId(id);
+  };
+
+  useEffect(() => {
+    if (!scrollToInspectorPending.current) return;
+    scrollToInspectorPending.current = false;
+    revealInspector();
+  }, [selectedTurnId]);
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
   const turns = turnsFor(turnsView, activeSessionId);
@@ -405,7 +431,7 @@ export function App() {
       )}
 
       <main class="workspace">
-        <section class="turns-col" aria-labelledby="turns-h">
+        <section class="turns-col" aria-labelledby="turns-h" ref={turnsColRef}>
           <div class="section-head">
             <h2 id="turns-h">Turns</h2>
           </div>
