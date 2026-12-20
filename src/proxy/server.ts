@@ -20,7 +20,7 @@ import { parseOpenAiUsage } from "../providers/openai.js";
 import { extractGeminiModel, parseGeminiUsage } from "../providers/gemini.js";
 import { cacheTtlMs, diagnoseCacheBreak } from "../diff/diagnose.js";
 import { extractConversationFingerprint } from "../diff/thread.js";
-import { healRequestPayload } from "../heal/canonicalize.js";
+import { acceptsPromptCacheKey, healRequestPayload } from "../heal/canonicalize.js";
 import { estimateCost } from "../pricing.js";
 import { StreamingUsageSseParser } from "./sse.js";
 
@@ -604,9 +604,10 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
       let recordedReqBuf = inspectReqBuf;
 
       const anyHealEnabled = Boolean(opts.heal || opts.healCacheKey || opts.healTimestamps);
-      if (anyHealEnabled && inspectReqBuf.length > 0 && req.method === "POST") {
+      // Mutations apply only to supported generation calls; all other traffic is forwarded byte-for-byte
+      if (anyHealEnabled && inspectReqBuf.length > 0 && req.method === "POST" && isGenerationEndpoint(provider, pathname)) {
         let baselineBody: string | undefined;
-        if (opts.healTimestamps && isGenerationEndpoint(provider, pathname)) {
+        if (opts.healTimestamps) {
           const preFp = extractConversationFingerprint(provider, inspectReqBuf);
           const baselineTurn = opts.store.findBaselineTurn(sessionId, provider, preFp);
           if (baselineTurn) {
@@ -615,7 +616,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
         }
         const healRes = healRequestPayload(provider, inspectReqBuf, {
           sortTools: opts.heal,
-          cacheKey: opts.healCacheKey ? `kvdiff-${sessionId}` : undefined,
+          cacheKey: opts.healCacheKey && acceptsPromptCacheKey(provider, pathname) ? `kvdiff-${sessionId}` : undefined,
           healTimestamps: Boolean(opts.healTimestamps),
           baselineBody,
         });

@@ -85,7 +85,7 @@ Options:
   --port <n>                      Local port (default: 4318)
   --host <addr>                   Bind host (default: 127.0.0.1)
   --heal                          Opt-in: reorder tool definitions by name (lossless)
-  --heal-cache-key                Opt-in: inject stable prompt_cache_key on OpenAI requests
+  --heal-cache-key                Opt-in: inject stable prompt_cache_key (OpenAI chat/responses)
   --heal-timestamps               Opt-in: pin volatile ISO/clock timestamps in system prompts
   --no-store-body                 Do not persist raw request bodies in SQLite (in-memory diffing)
   --fail-on-break                 Wrap mode CI gate: exit 2 if any cache break occurs

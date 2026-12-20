@@ -7,6 +7,7 @@ All notable changes to kvdiff are recorded here. The format follows [Keep a Chan
 ### Fixed
 
 - `--heal` is now lossless. It reorders tool definitions by moving their original bytes instead of parsing and re-serializing the whole request, so integers beyond 2^53 (for example `{"enum":[9007199254740993]}`), `1.0`, `1e2`, schema key order, string escapes and whitespace reach the provider unchanged. Recursive schema key sorting and JSON whitespace normalization were removed.
+- `--heal`, `--heal-cache-key` and `--heal-timestamps` now change only supported generation requests (Anthropic `/v1/messages`, OpenAI chat/completions, responses and completions, Gemini `generateContent`). Embeddings, moderations, files, `count_tokens` and other traffic are forwarded byte-for-byte with their original headers, and `prompt_cache_key` is added only to OpenAI chat/completions and responses requests.
 
 ## [0.1.2] - 2026-12-04
 

@@ -197,10 +197,24 @@ function arrayLength(buf: Buffer, span: JsonSpan | undefined): number {
   return readArray(buf, span.start).elements.length;
 }
 
+/**
+ * `prompt_cache_key` is accepted only by OpenAI Chat Completions and the Responses API.
+ * Other OpenAI routes (embeddings, legacy completions, files, ...) must never receive it.
+ */
+export function acceptsPromptCacheKey(provider: ProviderKind, pathname: string): boolean {
+  if (provider !== "openai") return false;
+  const clean = pathname.replace(/\/+$/, "");
+  return /(?:^|\/)(?:chat\/completions|responses)$/i.test(clean);
+}
+
 export interface HealOptions {
   /** Reorder tool definitions by name, moving their original bytes (default: true). */
   sortTools?: boolean;
-  /** Auto-inject a stable prompt_cache_key on OpenAI requests when absent. */
+  /**
+   * Auto-inject a stable prompt_cache_key on OpenAI requests when absent. Callers must pass it
+   * only for endpoints where `acceptsPromptCacheKey` is true; the body must also look like a
+   * chat (`messages`) or Responses (`input`) request.
+   */
   cacheKey?: string;
   /** Pin volatile ISO/clock timestamps in system prompts to the baseline turn when rest of text matches. */
   healTimestamps?: boolean;
@@ -357,7 +371,8 @@ export function healRequestPayload(
       }
     }
 
-    if (options?.cacheKey && provider === "openai" && !findMember(root, "prompt_cache_key")) {
+    const generationShape = Boolean(findMember(root, "messages") || findMember(root, "input"));
+    if (options?.cacheKey && provider === "openai" && generationShape && !findMember(root, "prompt_cache_key")) {
       const value = JSON.stringify(options.cacheKey);
       const last = root.members[root.members.length - 1];
       edits.push(
