@@ -357,6 +357,28 @@ function tagged(
   });
 }
 
+/**
+ * N34: why a Gemini object does not say which value the provider reads, or null. Either a key
+ * appears twice, or the object carries both names of one field: Gemini reads a field under its
+ * camelCase and its snake_case name alike (`systemInstruction`, `system_instruction`). The two
+ * names are spelled out only when `known` (they are schema keys); a reason never quotes a key
+ * that only the request chose.
+ */
+function namedTwice(obj: JsonObjectSpans, known: (key: string) => boolean): string | null {
+  const seen = new Map<string, string>();
+  for (const m of obj.members) {
+    const field = m.key.replace(/_(.)/g, (_match, next: string) => next.toUpperCase());
+    const first = seen.get(field);
+    if (first === undefined) {
+      seen.set(field, m.key);
+      continue;
+    }
+    if (first === m.key) return "has duplicate keys";
+    return known(first) && known(m.key) ? `has both ${first} and ${m.key}` : "has both spellings of one field";
+  }
+  return null;
+}
+
 /** An object whose EVERY member is in `allowed` (Gemini parts and tool entries); `exactlyOne` of `payloads`. */
 const closed = (allowed: Record<string, Rule>, payloads?: readonly string[]): Rule =>
   object((buf, obj, path) => {
@@ -368,9 +390,21 @@ const closed = (allowed: Record<string, Rule>, payloads?: readonly string[]): Ru
       const problem = allowed[m.key](buf, m.value, childPath(path, m.key));
       if (problem) return problem;
     }
+    // Every member is a schema key here, so the reason may name them.
+    const twice = namedTwice(obj, () => true);
+    if (twice) return `${subject(path)} ${twice}`;
     if (payloads && payloadCount !== 1) return `${subject(path)} does not carry exactly one supported payload`;
     return null;
   });
+
+/** A Gemini object: `record`, refused first when it names a field twice (N34). */
+const geminiRecord = (spec: Record<string, MemberRule>, oneOf?: readonly string[]): Rule => {
+  const rule = members(spec, oneOf);
+  return object((buf, obj, path) => {
+    const twice = namedTwice(obj, (key) => Object.hasOwn(spec, key));
+    return twice ? `${subject(path)} ${twice}` : rule(buf, obj, path);
+  });
+};
 
 /** Content: a string, or a list of the given parts (and null where `nullable`). */
 const content = (parts: Rule, nullable = false): Rule =>
@@ -609,10 +643,10 @@ const OPENAI_RESPONSES: Rule = record({
 
 // ---- Gemini generateContent -------------------------------------------------------------------
 
-const G_FUNCTION_CALL = record({ name: NAME, args: opt(OPAQUE), id: opt(NAME) });
-const G_FUNCTION_RESPONSE = record({ name: NAME, response: OPAQUE, id: opt(NAME) });
-const G_BLOB = record({ data: STR, mimeType: opt(STR), mime_type: opt(STR) }, ["mimeType", "mime_type"]);
-const G_FILE = record({ fileUri: opt(STR), file_uri: opt(STR), mimeType: opt(STR), mime_type: opt(STR) }, ["fileUri", "file_uri"]);
+const G_FUNCTION_CALL = geminiRecord({ name: NAME, args: opt(OPAQUE), id: opt(NAME) });
+const G_FUNCTION_RESPONSE = geminiRecord({ name: NAME, response: OPAQUE, id: opt(NAME) });
+const G_BLOB = geminiRecord({ data: STR, mimeType: opt(STR), mime_type: opt(STR) }, ["mimeType", "mime_type"]);
+const G_FILE = geminiRecord({ fileUri: opt(STR), file_uri: opt(STR), mimeType: opt(STR), mime_type: opt(STR) }, ["fileUri", "file_uri"]);
 /** A part's payloads (camelCase or snake_case spelling): exactly one per part. */
 const G_PAYLOADS: Record<string, Rule> = {
   text: STR,
@@ -624,10 +658,10 @@ const G_PAYLOADS: Record<string, Rule> = {
   function_call: G_FUNCTION_CALL,
   functionResponse: G_FUNCTION_RESPONSE,
   function_response: G_FUNCTION_RESPONSE,
-  executableCode: record({ code: STR }),
-  executable_code: record({ code: STR }),
-  codeExecutionResult: record({ outcome: STR }),
-  code_execution_result: record({ outcome: STR }),
+  executableCode: geminiRecord({ code: STR }),
+  executable_code: geminiRecord({ code: STR }),
+  codeExecutionResult: geminiRecord({ outcome: STR }),
+  code_execution_result: geminiRecord({ outcome: STR }),
 };
 const G_PART = closed(
   {
@@ -640,7 +674,7 @@ const G_PART = closed(
   },
   Object.keys(G_PAYLOADS)
 );
-const G_DECLARATIONS = list(record({ name: NAME, description: opt(STR), parameters: opt(OPAQUE) }));
+const G_DECLARATIONS = list(geminiRecord({ name: NAME, description: opt(STR), parameters: opt(OPAQUE) }));
 /** Gemini built-in tools (their settings are opaque); a function declaration group is sorted. */
 const G_BUILTIN_TOOLS = [
   "googleSearch",
@@ -659,10 +693,10 @@ const G_BUILTIN_TOOLS = [
   "googleMaps",
   "google_maps",
 ];
-const G_SYSTEM = record({ role: opt(STR), parts: list(G_PART) });
+const G_SYSTEM = geminiRecord({ role: opt(STR), parts: list(G_PART) });
 
-const GEMINI_GENERATE_CONTENT: Rule = record({
-  contents: list(record({ role: opt(enumOf("user", "model", "function")), parts: list(G_PART) })),
+const GEMINI_GENERATE_CONTENT: Rule = geminiRecord({
+  contents: list(geminiRecord({ role: opt(enumOf("user", "model", "function")), parts: list(G_PART) })),
   systemInstruction: opt(G_SYSTEM),
   system_instruction: opt(G_SYSTEM),
   tools: opt(
@@ -902,7 +936,12 @@ function systemBlocks(provider: ProviderKind, operation: HealOperation, buf: Buf
     return out;
   }
   if (provider === "gemini") {
-    const si = member(root, "systemInstruction") ?? member(root, "system_instruction");
+    const camel = member(root, "systemInstruction");
+    const snake = member(root, "system_instruction");
+    // N34: a body with both names does not say which instruction the provider read. A current
+    // request like that was refused by its table; a baseline like that offers no blocks to pin to.
+    if (camel && snake) return out;
+    const si = camel ?? snake;
     const list = si && isObjectAt(buf, si) ? member(readObject(buf, si.start), "parts") : undefined;
     if (list && isArrayAt(buf, list)) parts("parts", list);
     return out;
@@ -964,18 +1003,22 @@ function timestampEdits(
   currRoot: JsonObjectSpans,
   baselineBody: string
 ): ByteEdit[] {
+  // N34: the baseline is read on its own. One that cannot be read safely (a duplicate key inside
+  // a system block throws) gives no pin; it must not stop the other transformations of the
+  // current request, which is read outside this guard.
+  let base: Buffer;
+  let baseBlocks: SystemBlock[];
   try {
     JSON.parse(baselineBody);
+    base = Buffer.from(baselineBody, "utf8");
+    const baseStart = skipWs(base, 0);
+    if (!isObjectAt(base, { start: baseStart, end: base.length })) return [];
+    const baseRoot = readObject(base, baseStart);
+    if (hasDuplicateKeys(baseRoot)) return [];
+    baseBlocks = systemBlocks(provider, operation, base, baseRoot);
   } catch {
     return [];
   }
-  const base = Buffer.from(baselineBody, "utf8");
-  const baseStart = skipWs(base, 0);
-  if (!isObjectAt(base, { start: baseStart, end: base.length })) return [];
-  const baseRoot = readObject(base, baseStart);
-  if (hasDuplicateKeys(baseRoot)) return [];
-
-  const baseBlocks = systemBlocks(provider, operation, base, baseRoot);
   const currBlocks = systemBlocks(provider, operation, curr, currRoot);
   const edits: ByteEdit[] = [];
   for (let k = 0; k < currBlocks.length; k++) {
