@@ -36,6 +36,8 @@ export function createOpenAiUsageAccumulator(): UsageAccumulator {
   let sawCacheRead = false;
   let sawOutput = false;
   let terminal = false;
+  /** The chat/completions [DONE] sentinel arrived (see outcome()). */
+  let done = false;
   let providerError: string | null = null;
 
   const inspectOutcome = (obj: Record<string, unknown>): void => {
@@ -131,7 +133,7 @@ export function createOpenAiUsageAccumulator(): UsageAccumulator {
       inspectObject(asRecord(ev));
     },
     markDone(): void {
-      terminal = true;
+      done = true;
     },
     expectChoices(n: number): void {
       if (Number.isInteger(n) && n > 1) expectedChoices = n;
@@ -140,7 +142,9 @@ export function createOpenAiUsageAccumulator(): UsageAccumulator {
       // Every choice seen has finished, and as many choices as the request asked for were seen (M3).
       const choicesDone =
         choicesSeen.size >= expectedChoices && [...choicesSeen].every((i) => choicesFinished.has(i));
-      return { terminal: (terminal || choicesDone) && providerError === null, providerError };
+      // [DONE] ends the stream, but not a generation that never produced every requested choice.
+      const doneWithChoices = done && (expectedChoices === 1 || choicesSeen.size >= expectedChoices);
+      return { terminal: (terminal || choicesDone || doneWithChoices) && providerError === null, providerError };
     },
     finish(): TokenUsage {
       // llama.cpp without a usage block: output is the last cumulative predicted_n.

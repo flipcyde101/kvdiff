@@ -73,8 +73,13 @@ describe("M3: an n>1 chat/completions stream is complete only when every request
     expect(turn.generationStatus).toBe("complete");
   });
 
-  it("[DONE] still terminates an n=2 stream", async () => {
+  it("[DONE] does not complete an n=2 stream that produced one choice (fourth review)", async () => {
     const turn = await record(2, [chunk(0, null), chunk(0, "stop"), "data: [DONE]\n\n"]);
+    expect(turn.generationStatus).toBe("unterminated");
+  });
+
+  it("[DONE] terminates an n=2 stream once both choices appeared", async () => {
+    const turn = await record(2, [chunk(0, null), chunk(1, null), chunk(0, "stop"), "data: [DONE]\n\n"]);
     expect(turn.generationStatus).toBe("complete");
   });
 
