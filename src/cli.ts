@@ -1,7 +1,7 @@
 import { homedir } from "node:os";
 import { realpathSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { KvStore } from "./store.js";
 import { createProxyServer, type DrainResult } from "./proxy/server.js";
@@ -88,14 +88,26 @@ export function kvdiffHome(env: NodeJS.ProcessEnv = process.env): string {
   return env.KVDIFF_HOME && env.KVDIFF_HOME.trim() ? resolve(env.KVDIFF_HOME) : join(homedir(), ".kvdiff");
 }
 
+/** The bind host whose token file keeps the original `ui-token-<port>` name. */
+const DEFAULT_HOST = "127.0.0.1";
+
 /**
- * Per-instance file holding the session API token of the kvdiff listening on `port`
- * (`$KVDIFF_HOME/ui-token-<port>`), for scripts and agents. User-only; each instance removes only
- * its own file on clean shutdown, so concurrent instances never take each other's credential away.
+ * Per-listener file holding the session API token of the kvdiff listening on `host:port`, for
+ * scripts and agents: `$KVDIFF_HOME/ui-token-<port>` for the default host 127.0.0.1, and
+ * `$KVDIFF_HOME/ui-token-<host>-<port>` for any other bind address, so two listeners that share a
+ * port on different local addresses (N2) never share a credential file. A host with characters
+ * that are not safe in a file name (an IPv6 literal) is written with those replaced and a short
+ * hash of the exact host appended, so distinct hosts never map to one name. User-only; each
+ * instance removes only its own file on clean shutdown.
  */
-export function accessTokenFilePath(env: NodeJS.ProcessEnv = process.env, port: number): string {
-  return join(kvdiffHome(env), `ui-token-${port}`);
+export function accessTokenFilePath(env: NodeJS.ProcessEnv = process.env, port: number, host = DEFAULT_HOST): string {
+  const h = host.trim().toLowerCase().replace(/^\[(.*)\]$/, "$1");
+  if (h === DEFAULT_HOST) return join(kvdiffHome(env), `ui-token-${port}`);
+  const safe = h.replace(/[^a-z0-9.-]/g, "_");
+  const tag = safe === h ? safe : `${safe}-${createHash("sha256").update(h).digest("hex").slice(0, 8)}`;
+  return join(kvdiffHome(env), `ui-token-${tag}-${port}`);
 }
+
 
 /**
  * `$KVDIFF_HOME/ui-token`: a copy of the most recently started instance's token, for the common
@@ -120,17 +132,17 @@ function defaultIsInteractive(stream: "stdout" | "stderr"): boolean {
   return Boolean((stream === "stdout" ? process.stdout : process.stderr).isTTY);
 }
 
-/** Write this instance's token file and the `ui-token` latest-instance copy. Returns the per-port path. */
-function publishAccessToken(env: NodeJS.ProcessEnv, port: number, token: string): string {
-  const file = accessTokenFilePath(env, port);
+/** Write this instance's token file and the `ui-token` latest-instance copy. Returns the per-listener path. */
+function publishAccessToken(env: NodeJS.ProcessEnv, host: string, port: number, token: string): string {
+  const file = accessTokenFilePath(env, port, host);
   writeAccessTokenFile(file, token);
   writeAccessTokenFile(latestAccessTokenFilePath(env), token);
   return file;
 }
 
 /** Remove this instance's token files; files holding another instance's token are left alone. */
-function withdrawAccessToken(env: NodeJS.ProcessEnv, port: number, token: string): void {
-  removeAccessTokenFile(accessTokenFilePath(env, port), token);
+function withdrawAccessToken(env: NodeJS.ProcessEnv, host: string, port: number, token: string): void {
+  removeAccessTokenFile(accessTokenFilePath(env, port, host), token);
   removeAccessTokenFile(latestAccessTokenFilePath(env), token);
 }
 
@@ -232,8 +244,10 @@ Session API (UI data at /__kvdiff/api/*):
   On a terminal, serve, ui, --demo and wrap mode print http://127.0.0.1:<port>/?token=<t>; open
   it in the browser. When output is captured (CI, pipes, files) the token is never printed: the
   address and the token file are printed instead. Each instance writes its token to
-  ~/.kvdiff/ui-token-<port> ($KVDIFF_HOME when set), user-only, and removes only its own file on
-  clean shutdown; ~/.kvdiff/ui-token holds the most recently started instance's token.
+  ~/.kvdiff/ui-token-<port> ($KVDIFF_HOME when set; ui-token-<host>-<port> when --host is not
+  127.0.0.1, so listeners sharing a port on different addresses keep separate files), user-only,
+  and removes only its own file on clean shutdown; ~/.kvdiff/ui-token holds the most recently
+  started instance's token.
   Scripts: send "Authorization: Bearer <t>". Missing/wrong token: HTTP 401
   {"error":{"code":"unauthorized"}}. Proxy traffic to providers never needs the token.
 
@@ -868,14 +882,14 @@ export async function main(
         defaultSessionId: "demo-claude-mcp",
       });
       try {
-        const tokenFile = publishAccessToken(env, proxy.port, proxy.accessToken);
+        const tokenFile = publishAccessToken(env, args.host, proxy.port, proxy.accessToken);
         log(`[kvdiff] Demo mode ready -> ${signInLine(proxy, tokenFile, isInteractive("stdout"))}`);
         log(`[kvdiff] Open that link to view the UI. Session API token for scripts: ${tokenFile}`);
         log(`[kvdiff] Seeded 17-turn Claude Code + MCP session (Turn 14 cache bust + Turn 15 --heal + Turn 17 /compact) & Antigravity/Gemini session.`);
         log(`[kvdiff] Press Ctrl+C to stop.`);
         await untilShutdown();
       } finally {
-        withdrawAccessToken(env, proxy.port, proxy.accessToken);
+        withdrawAccessToken(env, args.host, proxy.port, proxy.accessToken);
         await proxy.close();
       }
     } finally {
@@ -975,7 +989,7 @@ export async function main(
         },
       });
       try {
-        const tokenFile = publishAccessToken(env, proxy.port, proxy.accessToken);
+        const tokenFile = publishAccessToken(env, args.host, proxy.port, proxy.accessToken);
         log(`[kvdiff] Listening on ${proxy.url} (${describeRequestMutations(args)})`);
         log(`[kvdiff] Waterfall UI: ${signInLine(proxy, tokenFile, isInteractive("stdout"))}`);
         log(`[kvdiff] Session API token for scripts: ${tokenFile} (send as Authorization: Bearer <token>)`);
@@ -984,7 +998,7 @@ export async function main(
         }
         await untilShutdown();
       } finally {
-        withdrawAccessToken(env, proxy.port, proxy.accessToken);
+        withdrawAccessToken(env, args.host, proxy.port, proxy.accessToken);
         await proxy.close();
       }
       return;
@@ -1015,7 +1029,7 @@ export async function main(
 
     let tokenFile: string | null = null;
     try {
-      tokenFile = publishAccessToken(env, proxy.port, proxy.accessToken);
+      tokenFile = publishAccessToken(env, args.host, proxy.port, proxy.accessToken);
       store.createSession({
         id: sessionId,
         label: sessionLabelForRun(args.wrappedCommand, sessionId),
@@ -1097,7 +1111,7 @@ export async function main(
 
       process.exitCode = exitCode;
     } finally {
-      if (tokenFile) withdrawAccessToken(env, proxy.port, proxy.accessToken);
+      if (tokenFile) withdrawAccessToken(env, args.host, proxy.port, proxy.accessToken);
       await proxy.close();
     }
   } finally {
