@@ -26,6 +26,12 @@ interface NormalizedLogRow {
   ordinal: number;
   /** Copies of this request named different models: the model stays unknown whatever arrives later (F02). */
   modelConflict?: boolean;
+  /**
+   * The TTL buckets were put together from different copies and account for more writes than the
+   * write count, and no single copy has reported that split yet (T02). Decided once every copy is
+   * read (settleSplits): such a request is unmeasured unless a copy reported the whole split.
+   */
+  splitUnwitnessed?: boolean;
 }
 
 export interface LogAuditCauseSummary {
@@ -343,8 +349,10 @@ function mergeModel(
  * agree (null when they contradict each other; a copy without a write count holds its writes in the
  * input, so the uncached remainder is what is compared, N10), an explicit write count beats a missing one, each
  * TTL bucket is taken from whichever copy reported it, and output is the larger (final) count.
- * Buckets merged from different copies may not account for more writes than either copy did on its
- * own when that exceeds the write count: that split was measured by no copy (S01).
+ * Buckets merged from different copies may not account for more writes than the write count unless
+ * one copy reported that whole split on its own: otherwise the split was measured by no copy (S01).
+ * A later copy can still be that witness, so the row is only flagged here (splitUnwitnessed) and
+ * the question is settled once every copy is read, whatever order they came in (T02).
  */
 function reconcileCopies(a: NormalizedLogRow, b: Omit<NormalizedLogRow, "ordinal">): Omit<NormalizedLogRow, "ordinal"> | null {
   const uncached = (x: { inputTokens: number; cacheWriteTokens: number }) => x.inputTokens + x.cacheWriteTokens;
@@ -359,8 +367,9 @@ function reconcileCopies(a: NormalizedLogRow, b: Omit<NormalizedLogRow, "ordinal
   const write = explicit.cacheWriteTokens;
   const splitOf = (x: { cacheWrite5mTokens?: number; cacheWrite1hTokens?: number }) => (x.cacheWrite5mTokens ?? 0) + (x.cacheWrite1hTokens ?? 0);
   const split = (w5 ?? 0) + (w1 ?? 0);
-  if (split > write && split > Math.max(splitOf(a), splitOf(b))) return null;
-  const { cacheWriteImplied: _a, ordinal: _o, ...rest } = a;
+  // The buckets agree copy by copy, so a copy whose own split equals the merged one reported all of it.
+  const witnessed = split <= write || splitOf(b) === split || (splitOf(a) === split && !a.splitUnwitnessed);
+  const { cacheWriteImplied: _a, ordinal: _o, splitUnwitnessed: _s, ...rest } = a;
   return {
     ...rest,
     inputTokens: explicit.inputTokens,
@@ -370,7 +379,28 @@ function reconcileCopies(a: NormalizedLogRow, b: Omit<NormalizedLogRow, "ordinal
     outputTokens: Math.max(a.outputTokens, b.outputTokens),
     totalPromptTokens: Math.max(a.totalPromptTokens, b.totalPromptTokens, split > write ? explicit.inputTokens + a.cacheReadTokens + split : 0),
     ...(a.cacheWriteImplied && b.cacheWriteImplied ? { cacheWriteImplied: true } : {}),
+    ...(witnessed ? {} : { splitUnwitnessed: true }),
   };
+}
+
+/**
+ * Once every copy is read: a request whose merged TTL split no copy reported in full is unmeasured
+ * (S01), in whatever order its copies arrived (T02).
+ */
+function settleSplits(out: SourceRows): void {
+  for (const [key, row] of out.rows) {
+    if (!row.splitUnwitnessed) continue;
+    out.rows.delete(key);
+    out.unmeasured.set(key, {
+      timestampMs: row.timestampMs,
+      streamKey: row.streamKey,
+      model: row.model,
+      ordinal: row.ordinal,
+      contradictory: true,
+      outputTokens: row.outputTokens,
+      ...(row.modelConflict ? { modelConflict: true } : {}),
+    });
+  }
 }
 
 /**
@@ -618,6 +648,7 @@ function summarizeSource(
   parsed: SourceRows,
   minPromptTokens: number
 ): LogAuditSourceReport {
+  settleSplits(parsed);
   const rows = [...parsed.rows.values()];
   const provider = source === "claude" ? "anthropic" : "openai";
   const streams = new Map<string, NormalizedLogRow[]>();
