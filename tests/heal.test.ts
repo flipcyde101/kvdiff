@@ -215,11 +215,11 @@ describe("M8: timestamp pinning only touches recognized clock fields", () => {
     );
     expect(
       pinSystem(
-        "Current date and time: 2026-12-17 10:00:00 UTC\nYou are helpful.",
-        "Current date and time: 2026-12-17 10:07:12 UTC\nYou are helpful.",
+        "Current date and time: 2026-12-17 10:00:00 UTC\n\nYou are helpful.",
+        "Current date and time: 2026-12-17 10:07:12 UTC\n\nYou are helpful.",
         "openai"
       ).system
-    ).toBe("Current date and time: 2026-12-17 10:00:00 UTC\nYou are helpful.");
+    ).toBe("Current date and time: 2026-12-17 10:00:00 UTC\n\nYou are helpful.");
   });
 
   it("replaces only the timestamp span, keeping the current request's own escape spellings", () => {
@@ -230,10 +230,10 @@ describe("M8: timestamp pinning only touches recognized clock fields", () => {
       '{"model":"claude-sonnet-4-5","system":"Café bot.\\nCurrent time: 09:00:00","messages":[{"role":"user","content":"x"}]}'
     );
     // an escaped multi-byte prefix and a surrogate pair before the field shift nothing
-    const base2 = '{"system":"\\ud83d\\ude00 \\"q\\"\\nCurrent date: 2026-12-17","messages":[]}';
-    const curr2 = Buffer.from('{"system":"😀 \\"q\\"\\nCurrent date: 2026-12-18","messages":[]}', "utf8");
+    const base2 = '{"system":"\\ud83d\\ude00 \\"q\\".\\nCurrent date: 2026-12-17","messages":[]}';
+    const curr2 = Buffer.from('{"system":"😀 \\"q\\".\\nCurrent date: 2026-12-18","messages":[]}', "utf8");
     const res2 = healRequestPayload("anthropic", curr2, { sortTools: false, healTimestamps: true, baselineBody: base2 });
-    expect(res2.body.toString("utf8")).toBe('{"system":"😀 \\"q\\"\\nCurrent date: 2026-12-17","messages":[]}');
+    expect(res2.body.toString("utf8")).toBe('{"system":"😀 \\"q\\".\\nCurrent date: 2026-12-17","messages":[]}');
   });
 
   it("never pins conditional business rules or prose that mention a date or time", () => {
@@ -255,8 +255,12 @@ describe("M8: timestamp pinning only touches recognized clock fields", () => {
   });
 
   it("pins standalone clock lines and dedicated fields only", () => {
+    expect(pinSystem("You are helpful.\nCurrent date: 2026-12-17\n\nBe brief.", "You are helpful.\nCurrent date: 2026-12-18\n\nBe brief.").system).toBe(
+      "You are helpful.\nCurrent date: 2026-12-17\n\nBe brief."
+    );
+    // N23 (round 7): without the blank line, `Be brief.` could be the rest of the clock line's sentence.
     expect(pinSystem("You are helpful.\nCurrent date: 2026-12-17\nBe brief.", "You are helpful.\nCurrent date: 2026-12-18\nBe brief.").system).toBe(
-      "You are helpful.\nCurrent date: 2026-12-17\nBe brief."
+      "You are helpful.\nCurrent date: 2026-12-18\nBe brief."
     );
     expect(pinSystem("<env>\n  Current date: 2026-12-17\n</env>", "<env>\n  Current date: 2026-12-18\n</env>").system).toBe(
       "<env>\n  Current date: 2026-12-17\n</env>"

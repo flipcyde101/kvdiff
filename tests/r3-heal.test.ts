@@ -42,9 +42,10 @@ describe("M8: a clock field never consumes a rule that follows its value", () =>
   it("still pins a field whose whole value is the clock", () => {
     const cases: Array<[string, string]> = [
       ["Current time: 17:00", "Current time: 18:00"],
-      ["Current time: 17:00 UTC\nBe brief.", "Current time: 18:00 UTC\nBe brief."],
+      // N23 (round 7): a blank line ends the block; prose directly after the clock line does not.
+      ["Current time: 17:00 UTC\n\nBe brief.", "Current time: 18:00 UTC\n\nBe brief."],
       ["Current date: 2026-12-17", "Current date: 2026-12-18"],
-      ["Be terse.\nCurrent time: 2026-12-17T09:00:00Z\nCite files.", "Be terse.\nCurrent time: 2026-12-17T09:05:00Z\nCite files."],
+      ["Be terse.\nCurrent time: 2026-12-17T09:00:00Z\n\nCite files.", "Be terse.\nCurrent time: 2026-12-17T09:05:00Z\n\nCite files."],
       ["Current date: 2026-12-17\nCurrent time: 09:00", "Current date: 2026-12-18\nCurrent time: 09:05"],
     ];
     for (const [prev, curr] of cases) {

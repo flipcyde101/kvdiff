@@ -65,13 +65,13 @@ describe("M8 (round 6): only an exact `<label>: <value>` line is a clock line", 
     ]);
   });
 
-  it("pins exact clock lines, indented or not, before an independent line", () => {
+  // N23 (round 7): `Current time: X\nBe brief.` and `Current time: X\ncwd: /repo`, pinned in
+  // round 6, are now kept as sent (tests/n23-heal-clock-neighbours.test.ts).
+  it("pins exact clock lines, indented or not, at the end of a block", () => {
     expectPinned([
       both((t) => `Current time: ${t}`),
       both((t) => `  Current time: ${t}\t`),
-      both((t) => `Current time: ${t}\nBe brief.`),
       both((t) => `Current time: ${t}\n\nRules follow.`),
-      both((t) => `Current time: ${t}\ncwd: /repo`),
       both((t) => `<env>\nWorking directory: /repo\nCurrent time: ${t}\n</env>`),
       ["<env>\nToday's date: 2026-12-17\n</env>", "<env>\nToday's date: 2026-12-18\n</env>"],
       ["Current date and time: 2026-12-17T09:00:00Z", "Current date and time: 2026-12-17T09:05:00Z"],

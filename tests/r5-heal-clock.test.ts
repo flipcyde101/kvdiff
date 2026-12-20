@@ -79,6 +79,13 @@ describe("Round 5: whole clock lines still pin", () => {
       both((t) => `Current time: ${t}`),
       both((t) => `Current time: ${t}\n\nRules follow.`),
       both((t) => `<env>\nWorking directory: /repo\nCurrent time: ${t}\n</env>`),
+      ["Today's date: 2026-12-17\n\nÉcris en français.", "Today's date: 2026-12-18\n\nÉcris en français."],
+    ]);
+  });
+
+  // N23 (round 7): a field or a capitalised word directly after the clock line is no evidence.
+  it("no longer pins before a field or a new sentence on the next line", () => {
+    expectKept([
       both((t) => `Current time: ${t}\ncwd: /repo`),
       ["Today's date: 2026-12-17\nÉcris en français.", "Today's date: 2026-12-18\nÉcris en français."],
     ]);

@@ -729,9 +729,9 @@ export interface HealOptions {
    * exactly `<label>: <value>` with nothing else on it: a recognized clock label (`Current time`,
    * `Current UTC`, `Current date and time`, `Today's date`, ...), a colon and a date or time.
    * Bullets, quotes, Markdown emphasis, code marks, a closing `.`, `=` and sentence forms (`Today
-   * is ...`) are not clock lines, and a line whose next line could continue it is never pinned
-   * (see `nextLineIsIndependent`). Only the value's bytes are replaced, and only when every other
-   * character of the text is identical.
+   * is ...`) are not clock lines, and a line that the line before or after it could belong to is
+   * never pinned (see `startsBlock` and `endsBlock`). Only the value's bytes are replaced, and
+   * only when every other character of the text is identical.
    */
   healTimestamps?: boolean;
   /** Baseline raw JSON body from the previous turn in this conversation thread. */
@@ -752,16 +752,28 @@ const FIELD_LABEL = String.raw`(?:current\s+(?:utc\s+|local\s+|system\s+)?(?:dat
  */
 const CLOCK_LINE_RE = new RegExp(String.raw`^${FIELD_LABEL}[ \t]*:[ \t]*(${CLOCK_VALUE})$`, "di");
 
-/** Words that continue a condition on the next line (`17:00` / `or later requires approval`). */
-const CONTINUATION_WORDS = new Set(
-  "or and but nor unless until after before then otherwise onwards later earlier only except if when while through to".split(" ")
+/**
+ * A field line of an environment block: a label of at most six words, a colon, a space and a value
+ * (`OS Version: Linux 5.15`, `Is directory a git repo: Yes`). A label with nothing after it
+ * (`The header to match:`) introduces the next line, and a colon inside a word (`17:30`,
+ * `https://...`) is not a label's, so neither is a field. Words cannot hold a space, so the match
+ * is linear.
+ */
+const FIELD_LINE_RE = /^[A-Za-z][\w'’.-]*(?: [\w'’.-]+){0,5}[ \t]*:[ \t]+\S/;
+
+/** A line that is one opening or closing tag and nothing else; group 1 is the tag's name. */
+const TAG_LINE_RE = /^<\/?([A-Za-z][\w.-]{0,40})>$/;
+
+/**
+ * Tags that delimit an environment block (`<env>` ... `</env>`), `-` read as `_`. Round 7 (M8):
+ * only these make a tag line a boundary. Any other tag line (`<em>`, `<p>`, `<rules>`, `<when>`)
+ * says nothing about the text around it: it can wrap the second half of a rule.
+ */
+const ENV_BLOCK_TAGS = new Set(
+  "env env_info environment environment_context environment_details environment_info context metadata runtime_info session_context session_info system_context system_info".split(
+    " "
+  )
 );
-
-/** A one-word field line (`cwd: /repo`, `Model=x`): independent even when it starts lowercase. */
-const FIELD_LINE_RE = /^[A-Za-z][\w.-]{0,40}[ \t]*[:=]/;
-
-/** A line that is one opening or closing tag and nothing else (`</env>`, `<rules>`). */
-const TAG_LINE_RE = /^<\/?[A-Za-z][\w.-]{0,40}>$/;
 
 const isBlank = (ch: string): boolean => ch === " " || ch === "\t";
 
@@ -772,23 +784,31 @@ function trimRange(text: string, start: number, end: number): [number, number] {
   return [start, end];
 }
 
+/** Nothing, a blank line, or a tag line of an environment block: where a block starts or ends. */
+function isBlockBoundary(line: string | undefined): boolean {
+  if (line === undefined || line === "") return true;
+  const tag = TAG_LINE_RE.exec(line)?.[1];
+  return tag !== undefined && ENV_BLOCK_TAGS.has(tag.toLowerCase().replace(/-/g, "_"));
+}
+
 /**
- * M8: positive evidence that the line after a clock line starts something new, so the clock line
- * is a field of its own rather than the first half of a wrapped rule. Round 6: no markup is set
- * aside. The next line (trimmed of spaces and tabs) must be empty (a blank line or the end of the
- * text), a whole tag line (`</env>`), a one-word field (`cwd: /repo`) or begin with a capitalised
- * word that is not a continuation (`Be brief.`, not `Or later, escalate.` or `Or_later`). A line
- * that begins with anything else (a lowercase word, markup such as `__Or__` or `<em>`, `(`, a
- * digit) keeps the value as sent.
+ * M8 / N23 (round 7): a clock line is pinned only when the lines around it show that it is a field
+ * of an environment block and not half of a wrapped rule (`Escalate only when the header reads` /
+ * `Current time: 17:00`, or `Current time: 17:00` / `EST or later requires approval.`).
+ *
+ * After it, nothing is guessed from how a line begins (any capitalised word, and any field-shaped
+ * line such as `EST: escalate`, can complete a time): the line after must be a block boundary, or
+ * another clock line that is itself followed that way (see `clockValueSpans`).
+ *
+ * Before it (`startsBlock`), the line (trimmed) must be a block boundary, a field line of the same
+ * block (`OS Version: Linux 5.15`), or a finished sentence: it ends in `.`, `!` or `?`, so the
+ * clock line cannot be the rest of it. `Escalate only when the header reads` and `The header to
+ * match:` are not finished.
  */
-function nextLineIsIndependent(line: string | undefined): boolean {
-  if (line === undefined) return true;
-  const [a, b] = trimRange(line, 0, line.length);
-  const next = line.slice(a, b);
-  if (next === "" || TAG_LINE_RE.test(next)) return true;
-  const word = /^\p{L}+/u.exec(next)?.[0];
-  if (word === undefined || CONTINUATION_WORDS.has(word.toLowerCase())) return false;
-  return FIELD_LINE_RE.test(next) || /^\p{Lu}/u.test(word);
+function startsBlock(before: string | undefined): boolean {
+  if (isBlockBoundary(before) || FIELD_LINE_RE.test(before as string)) return true;
+  const last = (before as string).at(-1);
+  return last === "." || last === "!" || last === "?";
 }
 
 /** [start, end) of every line of `text`, found in one pass. */
@@ -807,16 +827,21 @@ function lineRanges(text: string): Array<[number, number]> {
 /** Decoded [start, end) of each pinnable clock value in `text`: one per clock line, in order. */
 function clockValueSpans(text: string): Array<[number, number]> {
   const spans: Array<[number, number]> = [];
-  const lines = lineRanges(text);
-  for (let i = 0; i < lines.length; i++) {
-    const [start, end] = trimRange(text, lines[i][0], lines[i][1]);
-    const m = CLOCK_LINE_RE.exec(text.slice(start, end));
-    if (m === null || m.indices?.[1] === undefined) continue;
-    const next = i + 1 < lines.length ? text.slice(lines[i + 1][0], lines[i + 1][1]) : undefined;
-    if (!nextLineIsIndependent(next)) continue;
-    spans.push([start + m.indices[1][0], start + m.indices[1][1]]);
+  const lines = lineRanges(text).map(([from, to]) => trimRange(text, from, to));
+  const lineAt = (i: number) => text.slice(lines[i][0], lines[i][1]);
+  // Bottom up, so each line knows whether what follows it ends the block: nothing follows the
+  // last line; above that, a boundary line, or a clock line that is itself followed that way.
+  let blockEndsBelow = true;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lineAt(i);
+    const m = CLOCK_LINE_RE.exec(line);
+    const value = m?.indices?.[1];
+    if (value !== undefined && blockEndsBelow && startsBlock(i > 0 ? lineAt(i - 1) : undefined)) {
+      spans.push([lines[i][0] + value[0], lines[i][0] + value[1]]);
+    }
+    blockEndsBelow = isBlockBoundary(line) || (m !== null && blockEndsBelow);
   }
-  return spans;
+  return spans.reverse();
 }
 
 /**

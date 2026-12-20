@@ -33,20 +33,33 @@ describe("M8 (round 4): a wrapped conditional instruction is never reversed", ()
     }
   });
 
-  it("still pins clock lines followed by a new sentence, a field, a tag or a blank line", () => {
+  it("still pins clock lines followed by an environment tag, a blank line or the end of the text", () => {
     const cases: Array<[string, string]> = [
-      ["Current time: 17:00 UTC\nBe brief.", "Current time: 18:00 UTC\nBe brief."],
       ["<env>\n  Current date: 2026-12-17\n</env>", "<env>\n  Current date: 2026-12-18\n</env>"],
-      ["Current date: 2026-12-17\nWorking directory: /repo", "Current date: 2026-12-18\nWorking directory: /repo"],
-      ["Current date: 2026-12-17\ncwd: /repo", "Current date: 2026-12-18\ncwd: /repo"],
       ["Current time: 17:00\n\nor later sections follow.", "Current time: 18:00\n\nor later sections follow."],
-      ["You are helpful.\nCurrent date: 2026-12-17\nBe brief.", "You are helpful.\nCurrent date: 2026-12-18\nBe brief."],
+      ["You are helpful.\nCurrent date: 2026-12-17\n\nBe brief.", "You are helpful.\nCurrent date: 2026-12-18\n\nBe brief."],
       ["Current time: 17:00", "Current time: 18:00"],
     ];
     for (const [prev, curr] of cases) {
       const { res, system } = pin(prev, curr);
       expect(system, JSON.stringify(curr)).toBe(prev);
       expect(res.changes).toEqual(["pinned volatile system timestamp to baseline"]);
+    }
+  });
+
+  // N23 (round 7): a capitalised word or a field after the clock line proves nothing (`Is the
+  // daily cutoff.`, `EST: escalate`), so these four, pinned until round 6, are kept as sent.
+  it("no longer pins a clock line followed directly by a new sentence or a field", () => {
+    const cases: Array<[string, string]> = [
+      ["Current time: 17:00 UTC\nBe brief.", "Current time: 18:00 UTC\nBe brief."],
+      ["Current date: 2026-12-17\nWorking directory: /repo", "Current date: 2026-12-18\nWorking directory: /repo"],
+      ["Current date: 2026-12-17\ncwd: /repo", "Current date: 2026-12-18\ncwd: /repo"],
+      ["You are helpful.\nCurrent date: 2026-12-17\nBe brief.", "You are helpful.\nCurrent date: 2026-12-18\nBe brief."],
+    ];
+    for (const [prev, curr] of cases) {
+      const { res, system } = pin(prev, curr);
+      expect(system, JSON.stringify(curr)).toBe(curr);
+      expect(res.changes).toEqual([]);
     }
   });
 });
