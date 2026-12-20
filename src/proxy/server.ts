@@ -39,6 +39,13 @@ import {
 const DEFAULT_MAX_REQUEST_BYTES = 32 * 1024 * 1024;
 /** How long close() waits for in-flight turn recordings before closing the listener. */
 const DEFAULT_DRAIN_TIMEOUT_MS = 5_000;
+/**
+ * A Responses API continuation can arrive while its parent (named by previous_response_id) is
+ * still being recorded. Recording the child waits at most this long for the parent's turn...
+ */
+const PARENT_RECORDING_WAIT_MS = 5_000;
+/** ...and --heal-timestamps, which must pin against the parent's body before forwarding, this long. */
+const PARENT_HEAL_WAIT_MS = 1_000;
 const MINUTE_MS = 60_000;
 
 export interface ProxyServerOptions {
@@ -592,6 +599,16 @@ function logSkippedInspection(what: string, code: string, detail: string): void 
   }
 }
 
+function logParentWait(pathname: string, waitedMs: number, consequence: string): void {
+  try {
+    process.stderr.write(
+      `[kvdiff] POST ${pathname}: the previous_response_id parent was still being recorded after ${waitedMs} ms; ${consequence}.\n`
+    );
+  } catch {
+    // stderr may already be closed during shutdown
+  }
+}
+
 function describeDecodeFailure(r: Exclude<DecodeResult, { status: "identity" | "decoded" }>): string {
   if (r.status === "too_large") return `content-encoding ${r.encoding} decodes past ${r.limit} bytes`;
   if (r.status === "corrupt") return `content-encoding ${r.encoding} did not decode`;
@@ -861,17 +878,91 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
   // Generation requests whose turn is not stored yet. A client can see the end of its response
   // before kvdiff has decoded, parsed and stored it, so results are read only after a drain.
   const pendingRecordings = new Set<Promise<void>>();
-  const trackPendingRecording = (): (() => void) => {
+  // The same pending recordings by session (with their arrival order) and by provider response ID
+  // once a stream reveals it, so a continuation can wait for its own parent and nothing else.
+  interface PendingEntry {
+    seq: number;
+    done: Promise<void>;
+  }
+  const pendingBySession = new Map<string, Set<PendingEntry>>();
+  const pendingByResponseId = new Map<string, Promise<void>>();
+  let pendingSeq = 0;
+  const trackPendingRecording = (
+    sessionId: string
+  ): { seq: number; settle: () => void; registerResponseId: (id: string | null) => void } => {
     let finish!: () => void;
     const pending = new Promise<void>((r) => (finish = r));
     pendingRecordings.add(pending);
+    const entry: PendingEntry = { seq: ++pendingSeq, done: pending };
+    const sessionSet = pendingBySession.get(sessionId) ?? new Set<PendingEntry>();
+    sessionSet.add(entry);
+    pendingBySession.set(sessionId, sessionSet);
+    let responseId: string | null = null;
     let settled = false;
-    return () => {
-      if (settled) return;
-      settled = true;
-      pendingRecordings.delete(pending);
-      finish();
+    return {
+      seq: entry.seq,
+      registerResponseId: (id) => {
+        if (settled || responseId !== null || !id) return;
+        responseId = id;
+        pendingByResponseId.set(id, pending);
+      },
+      settle: () => {
+        if (settled) return;
+        settled = true;
+        pendingRecordings.delete(pending);
+        sessionSet.delete(entry);
+        if (sessionSet.size === 0) pendingBySession.delete(sessionId);
+        if (responseId !== null && pendingByResponseId.get(responseId) === pending) pendingByResponseId.delete(responseId);
+        finish();
+      },
     };
+  };
+
+  /**
+   * Wait (bounded) until the parent of a Responses API continuation is recorded. The parent is
+   * the pending recording that revealed that response ID; when no pending stream has revealed it
+   * and it is not stored yet (a buffered response's ID is read only after it ends), the session's
+   * recordings that arrived before this request. Later requests are never awaited, so two
+   * continuations cannot wait on each other. Returns false when the wait timed out.
+   */
+  const waitForParentRecording = async (
+    sessionId: string,
+    provider: ProviderKind,
+    previousResponseId: string | null | undefined,
+    selfSeq: number,
+    timeoutMs: number
+  ): Promise<boolean> => {
+    if (!previousResponseId) return true;
+    let waitOn: Array<Promise<void>>;
+    const byId = pendingByResponseId.get(previousResponseId);
+    if (byId) {
+      waitOn = [byId];
+    } else {
+      const stored = opts.store.findBaselineTurn(sessionId, provider, {
+        explicitKey: null,
+        firstUserHash: null,
+        systemHash: null,
+        messageCount: 1,
+        previousResponseId,
+      });
+      if (stored) return true;
+      waitOn = [...(pendingBySession.get(sessionId) ?? [])].filter((e) => e.seq < selfSeq).map((e) => e.done);
+    }
+    if (waitOn.length === 0) return true;
+    let timer: NodeJS.Timeout | undefined;
+    const settled = await Promise.race([
+      Promise.all(waitOn).then(() => true),
+      new Promise<boolean>((r) => (timer = setTimeout(() => r(false), timeoutMs))),
+    ]);
+    clearTimeout(timer);
+    return settled;
+  };
+  // Request-start times are strictly increasing within this proxy, so baseline ordering by request
+  // start never ties (two requests in the same millisecond are still ordered as they arrived).
+  let lastStartedAt = 0;
+  const nextStartedAt = (): number => {
+    lastStartedAt = Math.max(Date.now(), lastStartedAt + 1);
+    return lastStartedAt;
   };
   let failedRecordings = 0;
   let unreadableResponses = 0;
@@ -950,6 +1041,8 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
     });
     // Set for generation requests: marks this request's recording as finished (idempotent).
     let settleRecording: () => void = () => {};
+    let registerResponseId: (id: string | null) => void = () => {};
+    let recordingSeq = 0;
     if (listenerPort === 0) {
       // Bound but the self-target check has not finished: forwarding now could loop.
       res.writeHead(503, { "content-type": "application/json; charset=utf-8", "retry-after": "1" });
@@ -1052,7 +1145,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
       }
 
       // Reverse proxy LLM API traffic
-      const startedAt = Date.now();
+      const startedAt = nextStartedAt();
       const provider = detectProvider(normalized, req.headers, Boolean(opts.upstreamLocal));
       const upstreamBase = resolveUpstreamBase(provider, opts);
       const upstreamUrl = buildUpstreamUrl(
@@ -1067,8 +1160,14 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
         forwardUnchanged(req, res, upstreamUrl, accessToken);
         return;
       }
+      const sessionHeader = req.headers["x-kvdiff-session"];
+      const sessionId =
+        (typeof sessionHeader === "string" && sessionHeader.trim()) || opts.defaultSessionId;
       // From here until the turn is stored (or the exchange fails) this request is a pending recording.
-      settleRecording = trackPendingRecording();
+      const pending = trackPendingRecording(sessionId);
+      settleRecording = pending.settle;
+      registerResponseId = pending.registerResponseId;
+      recordingSeq = pending.seq;
 
       const { buf: rawReqBuf, truncated: reqTruncated } = await readStreamToBuffer(req, maxRequestBytes);
       if (reqTruncated) {
@@ -1090,10 +1189,6 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
         logSkippedInspection(`${req.method} ${pathname}`, `request_${reqDecoded.reason}`, describeDecodeFailure(reqDecoded));
       }
 
-      const sessionHeader = req.headers["x-kvdiff-session"];
-      const sessionId =
-        (typeof sessionHeader === "string" && sessionHeader.trim()) || opts.defaultSessionId;
-
       let forwardReqBuf = rawReqBuf;
       let healed = false;
       let healChanges: string[] = [];
@@ -1107,6 +1202,11 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
         let baselineBody: string | undefined;
         if (opts.healTimestamps) {
           const preFp = extractConversationFingerprint(provider, inspectReqBuf);
+          // A continuation pins against its parent's body, which may still be being recorded.
+          const parentReady = await waitForParentRecording(sessionId, provider, preFp.previousResponseId, recordingSeq, PARENT_HEAL_WAIT_MS);
+          if (!parentReady) {
+            logParentWait(pathname, PARENT_HEAL_WAIT_MS, "timestamps are not pinned for this request");
+          }
           const baselineTurn = opts.store.findBaselineTurn(sessionId, provider, preFp, { startedAtMs: startedAt });
           if (baselineTurn) {
             baselineBody = baselineTurn.rawRequestBody || ephemeralBodies.get(baselineTurn.id);
@@ -1168,7 +1268,10 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
 
           if (sseParser && sseDecompressor) {
             sseDecompressDone = new Promise<void>((resolveDone) => {
-              sseDecompressor.on("data", (decChunk: Buffer) => sseParser.push(decChunk));
+              sseDecompressor.on("data", (decChunk: Buffer) => {
+                sseParser.push(decChunk);
+                registerResponseId(sseParser.responseId);
+              });
               sseDecompressor.on("end", () => resolveDone());
               sseDecompressor.on("error", (err: NodeJS.ErrnoException) => {
                 sseDecodeFailure = err.code === "ERR_BUFFER_TOO_LARGE" ? "decoded_too_large" : "decode_corrupt";
@@ -1197,6 +1300,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
                 if (!sseDecodeFailure) sseDecompressor.write(chunk);
               } else if (!sseDecodeFailure) {
                 sseParser.push(chunk);
+                registerResponseId(sseParser.responseId);
               }
             } else if (respBytes < maxBufferedBytes) {
               respChunks.push(chunk);
@@ -1282,6 +1386,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
                 );
               }
 
+              registerResponseId(responseId);
               const currObj = safeParseJsonObject(recordedReqBuf);
               const model = extractModelFromRequest(provider, normalized, currObj);
               const recordedFp = extractConversationFingerprint(provider, recordedReqBuf, currObj);
@@ -1292,6 +1397,13 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
               const ttl1h = provider === "anthropic" && cacheTtlMs(provider, currObj) === 60 * MINUTE_MS;
               const nowMs = Date.now();
               const rawBodyStr = recordedReqBuf.toString("utf8");
+              // A continuation is compared with its parent: wait (bounded) if that is still being
+              // recorded. The wait never delays the client, whose response has already ended.
+              if (
+                !(await waitForParentRecording(sessionId, provider, recordedFp.previousResponseId, recordingSeq, PARENT_RECORDING_WAIT_MS))
+              ) {
+                logParentWait(pathname, PARENT_RECORDING_WAIT_MS, "recorded without its parent as baseline");
+              }
 
               const turn = opts.store.recordTurnAtomic(
                 sessionId,

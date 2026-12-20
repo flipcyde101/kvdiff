@@ -409,6 +409,99 @@ describe("M6: Responses API lineage and request-start ordering", () => {
   });
 });
 
+describe("M6: a continuation that arrives before its streamed parent is recorded", () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+  afterEach(async () => {
+    while (cleanups.length > 0) await cleanups.pop()!();
+  });
+
+  /**
+   * The parent stream delivers response.created and response.completed but its HTTP stream stays
+   * open until released, as when a client acts on response.completed: the client has the parent's
+   * ID while kvdiff cannot have recorded the parent yet.
+   */
+  async function setup(session: string, extra: Record<string, unknown> = {}) {
+    let releaseParent!: () => void;
+    const parentOpen = new Promise<void>((r) => (releaseParent = r));
+    const seen: Array<Record<string, unknown>> = [];
+    const upstream = await startMockUpstream(async (req, res) => {
+      const body = await readJson(req);
+      seen.push(body);
+      const id = `resp_${inputMarker(body)}`;
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(`data: ${JSON.stringify({ type: "response.created", response: { id, status: "in_progress" } })}\n\n`);
+      res.write(`data: ${JSON.stringify({ type: "response.completed", response: { id, status: "completed", usage: responsesUsage } })}\n\n`);
+      if (inputMarker(body) === "P1") await parentOpen;
+      res.end();
+    });
+    cleanups.push(() => closeServer(upstream.server));
+    const store = new KvStore(":memory:");
+    cleanups.push(() => store.close());
+    const proxy = await createProxyServer({
+      store,
+      port: 0,
+      heal: false,
+      defaultSessionId: session,
+      upstreamOpenAi: upstream.url,
+      ...extra,
+    });
+    cleanups.push(() => proxy.close());
+    /** Resolves once response.completed arrived, without waiting for the HTTP stream to end. */
+    const postUntilCompleted = async (body: Record<string, unknown>) => {
+      const r = await fetch(`${proxy.url}/v1/responses`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "gpt-5", stream: true, ...body }),
+      });
+      const reader = r.body!.getReader();
+      let text = "";
+      while (!text.includes("response.completed")) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        text += Buffer.from(value).toString("utf8");
+      }
+      // Keep reading in the background (a cancelled read would abort the exchange and its turn).
+      void (async () => {
+        while (!(await reader.read()).done);
+      })().catch(() => {});
+    };
+    return { store, proxy, seen, releaseParent, postUntilCompleted };
+  }
+
+  it("waits (bounded) for the pending parent's recording, so the child is compared with its parent", async () => {
+    const session = "s-pending-parent";
+    const { store, proxy, releaseParent, postUntilCompleted } = await setup(session);
+    // Parent P1: its recording stays pending while its stream is open.
+    await postUntilCompleted({ input: "P1", instructions: "be brief" });
+    expect(store.getSessionTurns(session)).toHaveLength(0);
+    // Child C1 continues P1 and completes (upstream and client) while P1 is still unrecorded.
+    await postUntilCompleted({ previous_response_id: "resp_P1", input: "C1", instructions: "be brief" });
+    await new Promise((r) => setTimeout(r, 50));
+    releaseParent();
+    expect((await proxy.drainRecordings(5000)).drained).toBe(true);
+    const parent = turnFor(store, session, '"P1"');
+    const child = turnFor(store, session, '"C1"');
+    expect(child.diagnosis.kind).not.toBe("FIRST_TURN");
+    expect(child.diagnosis.prevTurnIndex).toBe(parent.turnIndex);
+    expect(parent.turnIndex).toBeLessThan(child.turnIndex);
+  });
+
+  it("--heal-timestamps pins a continuation against its pending parent's body", async () => {
+    const session = "s-pending-heal";
+    const { seen, releaseParent, postUntilCompleted } = await setup(session, { healTimestamps: true });
+    await postUntilCompleted({ input: "P1", instructions: "Current time: 2026-12-17T09:00:00Z" });
+    const child = postUntilCompleted({
+      previous_response_id: "resp_P1",
+      input: "C1",
+      instructions: "Current time: 2026-12-17T09:05:00Z",
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    releaseParent();
+    await child;
+    expect(seen.map((b) => b.instructions)).toEqual(["Current time: 2026-12-17T09:00:00Z", "Current time: 2026-12-17T09:00:00Z"]);
+  });
+});
+
 describe("M6: migration keeps lineage working after reopen", () => {
   it("migrates a v0.1.2 database, backfills fingerprints and resolves continuations after reopening", () => {
     const dir = mkdtempSync(join(tmpdir(), "kvdiff-m6-"));
