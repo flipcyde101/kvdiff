@@ -195,3 +195,50 @@ describe("a settled development database is recomputed like a 0.1.x upgrade", ()
   });
 });
 
+describe("F04/F05: a legacy compaction's baseline must be an earlier turn of the same provider", () => {
+  const legacy = (prevTurnIndex: number) =>
+    diag("COMPACTED", {
+      wastedUsd: 0.3,
+      wastedTokens: 98_000,
+      prevTurnIndex,
+      summary: "Context compacted (OLD TEXT).",
+      compaction: { messagesBefore: 12, messagesAfter: 2, keptMessages: 0, replacedMessages: 12, keptPrefixTokens: 2_000, rewrittenTokens: 98_000, recacheUsd: 0.3, expected: true },
+    });
+
+  it("a reference to the row itself leaves the loss unknown", () => {
+    const path = settledDevDb([{ kind: "COMPACTED", usage: curr100k, wasted: 0.3, diagnosis: legacy(1) }], 0);
+    const t = snapshot(path).turns[0];
+    expect(t.diagnosis.kind).toBe("HISTORY_MUTATED");
+    expect(t.diagnosis.wastedTokens ?? null).toBeNull();
+    expect(t.diagnosis.wastedUsd).toBeNull();
+    expect(t.diagnosis.summary).toMatch(/no eligible earlier turn/);
+  });
+
+  it("a reference to another provider's turn leaves the loss unknown", () => {
+    const path = settledDevDb(
+      [{ provider: "openai", model: "gpt-5.4", usage: prev10k }, { kind: "COMPACTED", usage: curr100k, wasted: 0.3, diagnosis: legacy(1) }],
+      0
+    );
+    const t = snapshot(path).turns[1];
+    expect(t.diagnosis.wastedTokens ?? null).toBeNull();
+    expect(t.diagnosis.wastedUsd).toBeNull();
+  });
+
+  it("a rebuilt loss is described as an estimate bounded by the baseline's prompt, not as cached tokens", () => {
+    const path = settledDevDb([{ usage: prev10k }, { kind: "COMPACTED", usage: curr100k, wasted: 0.3, diagnosis: legacy(1) }], 0);
+    const t = snapshot(path).turns[1];
+    expect(t.diagnosis.wastedTokens).toBe(8_000);
+    expect(t.diagnosis.summary).toMatch(/Estimated ordinary loss: 8,000 .*bounded by baseline turn #1's 10,000-token prompt/);
+    expect(t.diagnosis.summary).not.toMatch(/previously cached/);
+  });
+
+  it("unmeasured current usage is named as the reason, not the baseline", () => {
+    const path = settledDevDb(
+      [{ usage: prev10k }, { kind: "COMPACTED", usage: { ...curr100k, usageAvailable: false }, wasted: 0.3, diagnosis: legacy(1) }],
+      0
+    );
+    const t = snapshot(path).turns[1];
+    expect(t.diagnosis.wastedUsd).toBeNull();
+    expect(t.diagnosis.summary).not.toMatch(/baseline turn's prompt size/);
+  });
+});

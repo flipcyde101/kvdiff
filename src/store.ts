@@ -771,7 +771,7 @@ export class KvStore {
     const measuredUsage = usage !== null && complete && cacheMeasured(usage) && kind !== "USAGE_UNAVAILABLE";
     // The earlier compaction rule counted every uncached token as re-cache; as an ordinary miss only
     // the baseline's prompt could have been lost, so the loss is rebuilt from it, or unknown (D02).
-    const baseline = downgrade ? this.legacyBaselinePrompt(r.session_id, diagnosis.prevTurnIndex) : null;
+    const baseline = downgrade ? this.legacyBaselinePrompt(r, diagnosis.prevTurnIndex) : null;
     let lost: number | null | undefined = diagnosis.wastedTokens;
     if (downgrade) {
       lost =
@@ -837,13 +837,17 @@ export class KvStore {
       );
       // The old explanation (its advice and dollar figures) is replaced, not appended to.
       const prevIndex = diagnosis.prevTurnIndex;
+      // The baseline's prompt bounds the loss; it does not show the provider had cached all of it (F05).
+      const fmt = (n: number) => Math.round(n).toLocaleString("en-US");
       params.push(
         `${LEGACY_COMPACTION_SUMMARY} under a rule that also matched ordinary edits, ` +
           "so it is counted as an ordinary history change. " +
-          (lost !== null && lost !== undefined && baseline !== null
-            ? `Re-read ${Math.round(lost).toLocaleString("en-US")} of ${Math.round(baseline.promptTokens).toLocaleString("en-US")} ` +
-              `previously cached tokens, rebuilt from baseline turn #${prevIndex}'s prompt.`
-            : "Its loss is unknown: the baseline turn's prompt size is not available, so it cannot be rebuilt.")
+          (typeof lost === "number" && baseline !== null
+            ? `Estimated ordinary loss: ${fmt(lost)} prompt tokens not read from cache, bounded by baseline turn ` +
+              `#${prevIndex}'s ${fmt(baseline.promptTokens)}-token prompt (how much of that prompt was cached is not known).`
+            : !measuredUsage
+              ? "Its loss is unknown: this turn's usage is not a complete measurement."
+              : "Its loss is unknown: no eligible earlier turn of this session is recorded as its baseline, so it cannot be rebuilt.")
       );
       if (typeof lost === "number") {
         sets.push("'$.wastedTokens', ?");
@@ -880,18 +884,22 @@ export class KvStore {
 
   /**
    * The billed prompt of the baseline an older diagnosis recorded (prevTurnIndex), when that turn is
-   * an eligible comparison: a successful, complete generation with measured usage. Null otherwise.
+   * an eligible comparison: an earlier turn (lower turn index, another row) of the same session and
+   * provider, a successful, complete generation with measured usage. Null otherwise, also for a
+   * reference to the row itself or to another provider's turn (F04).
    */
-  private legacyBaselinePrompt(sessionId: string, prevTurnIndex: unknown): { promptTokens: number } | null {
+  private legacyBaselinePrompt(current: RepriceRow, prevTurnIndex: unknown): { promptTokens: number } | null {
     if (typeof prevTurnIndex !== "number" || !Number.isInteger(prevTurnIndex)) return null;
+    if (prevTurnIndex >= Number(current.turn_index)) return null;
     const row = this.db
       .prepare(`
         SELECT usage_json FROM turns
-        WHERE session_id = ? AND turn_index = ? AND status_code >= 200 AND status_code < 300
+        WHERE session_id = ? AND turn_index = ? AND id != ? AND provider = ?
+          AND status_code >= 200 AND status_code < 300
           AND (generation_status IS NULL OR generation_status = 'complete') AND break_kind != 'USAGE_UNAVAILABLE'
         ORDER BY id LIMIT 1
       `)
-      .get(sessionId, prevTurnIndex) as { usage_json: string } | undefined;
+      .get(current.session_id, prevTurnIndex, current.id, current.provider) as { usage_json: string } | undefined;
     const u = row ? parseLegacyUsage(row.usage_json) : null;
     if (!u || !cacheMeasured(u)) return null;
     const promptTokens = effectivePromptTokens({ ...u, effectivePromptTokens: undefined });
