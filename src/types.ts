@@ -223,6 +223,11 @@ export interface CacheDiagnosis {
    */
   excerptRedacted?: "privacy" | "pruned";
   /**
+   * Set on excerpts an older build saved without recording the baseline they were cut from: any
+   * earlier body of the session may be their source, so pruning any of them clears these excerpts.
+   */
+  excerptProvenance?: "unverified";
+  /**
    * Set when the baseline's request body was not available, so no byte comparison was run: the
    * kind and token counts come from usage and timing only, and byteOffset/jsonPath are null.
    */

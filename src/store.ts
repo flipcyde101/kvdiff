@@ -36,6 +36,12 @@ const EXCERPTS_PRUNED = `json_set(diagnosis_json,
   '$.prevHighlightOffset', json('null'), '$.currHighlightOffset', json('null'),
   '$.excerptRedacted', COALESCE(json_extract(diagnosis_json, '$.excerptRedacted'), 'pruned'))`;
 
+/**
+ * A diagnosis an older build wrote with excerpts but no baseline reference (missing or JSON null):
+ * the body its earlier excerpt was cut from is unknown, so any other turn of the session may be it.
+ */
+const EXCERPT_UNVERIFIED = `json_extract(diagnosis_json, '$.excerptProvenance') = 'unverified'`;
+
 /** Rows per transaction in open-time migrations, so memory stays bounded on large databases. */
 const MIGRATION_BATCH = 256;
 /** Candidates sharing an opener read per page when looking for an ancestor (newest first). */
@@ -1418,8 +1424,10 @@ export class KvStore {
   }
 
   /**
-   * Clear the excerpts cut from the bodies of `ids`: those turns' own excerpts and the excerpts of
-   * turns diagnosed against one of them. Returns the turns changed.
+   * Clear the excerpts cut from the bodies of `ids`: those turns' own excerpts, the excerpts of
+   * turns diagnosed against one of them, and unverified excerpts (no recorded baseline, see
+   * EXCERPT_UNVERIFIED) of other turns in the same session (turn order
+   * need not follow request order, so any of them may be the source). Returns the turns changed.
    */
   private clearExcerptsFrom(ids: number[]): Array<{ session_id: string; turn_index: number }> {
     return this.db
@@ -1434,6 +1442,13 @@ export class KvStore {
               WHERE b.session_id = turns.session_id
                 AND b.turn_index = json_extract(turns.diagnosis_json, '$.prevTurnIndex')
             )
+            OR (
+              ${EXCERPT_UNVERIFIED}
+              AND EXISTS (
+                SELECT 1 FROM turns b JOIN cleared c ON c.id = b.id
+                WHERE b.session_id = turns.session_id AND b.id != turns.id
+              )
+            )
           )
         RETURNING session_id, turn_index
       `)
@@ -1444,14 +1459,17 @@ export class KvStore {
    * Scrub excerpts older builds kept after their source body was gone, in rows written by an older
    * build (fp_version NULL: every row on the first open after an upgrade, and rows an older build
    * wrote into a migrated database since): the turn's own body, its baseline's body, or, for
-   * diagnoses that never recorded their baseline, any body-less turn in the same session (the
-   * source cannot be ruled out). Runs before the fingerprint pass marks those rows.
+   * diagnoses that never recorded their baseline (missing or JSON null), any body-less turn in the
+   * same session (the source cannot be ruled out). Runs before the fingerprint pass marks those rows.
+   * Such diagnoses that keep their excerpts are marked unverified, so a later prune of any earlier
+   * body of the session clears them, and so does a later open after a body went missing (H5).
    */
   private scrubOlderRowsExcerpts(): void {
     const NO_BODY = (t: string) => `(length(${t}.raw_request_body) = 0 AND COALESCE(length(${t}.raw_request_body_gz), 0) = 0)`;
+    const NO_BASELINE = `COALESCE(json_type(turns.diagnosis_json, '$.prevTurnIndex'), 'null') = 'null'`;
     this.db.exec(`
       UPDATE turns SET diagnosis_json = ${EXCERPTS_PRUNED}
-      WHERE turns.fp_version IS NULL AND ${HAS_EXCERPT}
+      WHERE (turns.fp_version IS NULL OR ${EXCERPT_UNVERIFIED}) AND ${HAS_EXCERPT}
         AND (
           ${NO_BODY("turns")}
           OR EXISTS (
@@ -1461,10 +1479,15 @@ export class KvStore {
               AND ${NO_BODY("b")}
           )
           OR (
-            json_type(turns.diagnosis_json, '$.prevTurnIndex') IS NULL
-            AND EXISTS (SELECT 1 FROM turns b WHERE b.session_id = turns.session_id AND ${NO_BODY("b")})
+            ${NO_BASELINE}
+            AND EXISTS (
+              SELECT 1 FROM turns b
+              WHERE b.session_id = turns.session_id AND ${NO_BODY("b")}
+            )
           )
         );
+      UPDATE turns SET diagnosis_json = json_set(diagnosis_json, '$.excerptProvenance', 'unverified')
+      WHERE turns.fp_version IS NULL AND ${HAS_EXCERPT} AND ${NO_BASELINE};
     `);
   }
 
