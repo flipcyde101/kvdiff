@@ -800,34 +800,51 @@ function hasPromptCounters(provider: ProviderKind, obj: JsonObj): boolean {
 
 /**
  * One operation's reading of a buffered object: null when the object carries none of that
- * operation's generation container (a minimal body), else what the container's own terminal
- * evidence says. `known`: the route named this operation (a Responses `status` is then the
- * response's own; on an unknown route only an `output` list or `object: "response"` shows one).
+ * operation's generation fields (a minimal body), else what the container's own terminal evidence
+ * says. Round 6 (M3): a container is recognised by the PRESENCE of its fields, whatever their
+ * values; invalid values are then simply not terminal evidence. `known`: the route named this
+ * operation (a Responses `status` member is then the response's own; on an unknown route only an
+ * `output` member or `object: "response"` shows one).
  */
 type Classifier = (obj: JsonObj, known: boolean, requestedChoices: number | null) => GenerationStatus | null;
 
 const responsesEvidence: Classifier = (obj, known) => {
-  const status = typeof obj.status === "string" ? obj.status.toLowerCase() : null;
-  const container = Array.isArray(obj.output) || (status !== null && (known || obj.object === "response"));
+  const container = "output" in obj || ("status" in obj && (known || obj.object === "response"));
   if (!container) return null;
-  return status !== null && RESPONSES_TERMINAL_STATUS.has(status) ? "complete" : "unterminated";
+  const status = typeof obj.status === "string" ? obj.status.toLowerCase() : null;
+  const outputOk = obj.output === undefined || Array.isArray(obj.output);
+  return status !== null && RESPONSES_TERMINAL_STATUS.has(status) && outputOk ? "complete" : "unterminated";
 };
 
+/**
+ * Every choice finished, and the choices are exactly the expected ones: `n` of them when `n > 1`
+ * was requested, else as many as were returned, each index (its position when it has none) an
+ * integer from 0 below that count, none repeated.
+ */
 const choicesEvidence: Classifier = (obj, _known, requestedChoices) => {
   if (!("choices" in obj)) return null;
   const choices = Array.isArray(obj.choices) ? obj.choices.map(asObj) : null;
   if (choices === null || choices.length === 0) return "unterminated";
   if (!choices.every((c) => c !== null && typeof c.finish_reason === "string")) return "unterminated";
-  if (requestedChoices !== null) {
-    const indexes = new Set(choices.map((c, i) => (typeof c!.index === "number" ? c!.index : i)));
-    if (indexes.size < requestedChoices) return "unterminated";
+  const expected = requestedChoices ?? choices.length;
+  const indexes = new Set<number>();
+  for (let i = 0; i < choices.length; i++) {
+    const index = choices[i]!.index ?? i;
+    if (typeof index !== "number" || !Number.isInteger(index) || index < 0 || index >= expected) return "unterminated";
+    indexes.add(index);
   }
-  return "complete";
+  return indexes.size === expected ? "complete" : "unterminated";
 };
 
+/**
+ * An Anthropic message: `type: "message"` (or no type beside a content list), its content (when
+ * present) a list, and a string stop_reason (6A04: a stop_reason on another object is not one).
+ */
 const anthropicEvidence: Classifier = (obj) => {
-  if (!Array.isArray(obj.content) && !("stop_reason" in obj)) return null;
-  return typeof obj.stop_reason === "string" ? "complete" : "unterminated";
+  if (!("content" in obj) && !("stop_reason" in obj) && obj.type !== "message") return null;
+  const contentOk = obj.content === undefined || Array.isArray(obj.content);
+  const envelope = contentOk && (obj.type === "message" || (obj.type === undefined && Array.isArray(obj.content)));
+  return envelope && typeof obj.stop_reason === "string" ? "complete" : "unterminated";
 };
 
 const geminiEvidence: Classifier = (obj) => {
@@ -861,7 +878,8 @@ const SHAPE_ORDER: Classifier[] = [responsesEvidence, anthropicEvidence, choices
  *    chat choice has a string `finish_reason` (and at least the requested `n` distinct choices);
  *    an Anthropic message has a string `stop_reason`; every Gemini candidate has a `finishReason`,
  *    or the prompt was blocked; llama.cpp says `stop: true`. Another provider's fields are not read.
- * 3. Only a minimal body without any such container falls back to real prompt counters.
+ * 3. Only a minimal body without any such container (see `isMinimalBody`: no `status`, no foreign
+ *    `type` or `object`) falls back to real prompt counters.
  */
 function bufferedObjectStatus(provider: ProviderKind, operation: HealOperation | null, obj: JsonObj, requestedChoices: number | null): GenerationStatus {
   const status = typeof obj.status === "string" ? obj.status.toLowerCase() : null;
@@ -872,7 +890,18 @@ function bufferedObjectStatus(provider: ProviderKind, operation: HealOperation |
     const evidence = classify(obj, operation !== null, requestedChoices);
     if (evidence !== null) return evidence;
   }
-  return hasPromptCounters(provider, obj) ? "complete" : "unterminated";
+  return isMinimalBody(obj) && hasPromptCounters(provider, obj) ? "complete" : "unterminated";
+}
+
+/**
+ * 6A03: the only bodies whose usage counters alone can show a finished generation: a minimal
+ * compatible server's reply with no `status` at all (a status word there is an acknowledgement
+ * such as `"accepted"`) and no discriminator naming something other than a completion.
+ */
+function isMinimalBody(obj: JsonObj): boolean {
+  if ("status" in obj) return false;
+  if (obj.type !== undefined && obj.type !== "message") return false;
+  return obj.object === undefined || obj.object === "chat.completion" || obj.object === "text_completion" || obj.object === "response";
 }
 
 function generationStatusOf(outcome: StreamOutcome): GenerationStatus {
