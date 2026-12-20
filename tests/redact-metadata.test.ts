@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { KvStore } from "../src/store.js";
 import { createProxyServer, describeUpstreamForLog } from "../src/proxy/server.js";
-import { main, sessionLabelForCommand } from "../src/cli.js";
+import { main, sessionLabelForCommand, sessionLabelForRun } from "../src/cli.js";
 
 const ARG_MARK = "PRIVARG_confidential_client_instructions_41c2";
 
@@ -27,6 +27,12 @@ describe("H6: wrapped command arguments and upstream URLs are not retained", () 
   afterEach(() => {
     while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
     process.exitCode = undefined;
+  });
+
+  it("N7: run labels add a 4-character run id to the executable, never arguments", () => {
+    expect(sessionLabelForRun(["claude", "-p", ARG_MARK], "run-1a2b3c4d")).toBe("claude #3c4d");
+    expect(sessionLabelForRun(["claude", "--resume"], "run-ffff0000")).not.toBe(sessionLabelForRun(["claude"], "run-ffff0001"));
+    expect(sessionLabelForRun([], "run-00000abc")).toBe("wrapped command #0abc");
   });
 
   it("labels a session with the executable name only", () => {
@@ -65,7 +71,9 @@ describe("H6: wrapped command arguments and upstream URLs are not retained", () 
     const store = new KvStore(dbPath);
     const [session] = store.listSessions();
     store.close();
-    expect(session.label).toBe("node");
+    // N7: the executable plus a short run id, so two runs of the same tool are distinguishable
+    expect(session.label).toMatch(/^node #[0-9a-f]{4}$/);
+    expect(session.label.slice(-4)).toBe(session.id.slice(-4));
     expect(session.command).toBe("node");
     expect(JSON.stringify(session)).not.toContain(ARG_MARK);
 

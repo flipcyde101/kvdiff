@@ -74,6 +74,15 @@ export function sessionLabelForCommand(command: readonly string[]): string {
   return name || "wrapped command";
 }
 
+/**
+ * Session label for one wrapped run: the executable name plus the last four characters of the
+ * run's session ID (`claude #3c4d`), so two runs of the same tool can be told apart in the UI and
+ * `kvdiff sessions` while still carrying no argument.
+ */
+export function sessionLabelForRun(command: readonly string[], sessionId: string): string {
+  return `${sessionLabelForCommand(command)} #${sessionId.slice(-4)}`;
+}
+
 /** Directory for kvdiff's per-user files (`KVDIFF_HOME`, default `~/.kvdiff`). */
 export function kvdiffHome(env: NodeJS.ProcessEnv = process.env): string {
   return env.KVDIFF_HOME && env.KVDIFF_HOME.trim() ? resolve(env.KVDIFF_HOME) : join(homedir(), ".kvdiff");
@@ -475,7 +484,7 @@ function validateReportOptions(parsed: ParsedArgs, formatProvided: boolean): voi
  */
 export function describeRequestMutations(flags: { heal: boolean; healCacheKey: boolean; healTimestamps: boolean }): string {
   const active: string[] = [];
-  if (flags.heal) active.push("tool/schema canonicalization (--heal)");
+  if (flags.heal) active.push("tool reordering by name (--heal)");
   if (flags.healTimestamps) active.push("timestamp pinning (--heal-timestamps)");
   if (flags.healCacheKey) active.push("prompt_cache_key injection (--heal-cache-key)");
   return active.length === 0 ? "passthrough, requests forwarded unmodified" : `HEAL ON: ${active.join(", ")}`;
@@ -983,7 +992,7 @@ export async function main(
       tokenFile = publishAccessToken(env, proxy.port, proxy.accessToken);
       store.createSession({
         id: sessionId,
-        label: cmdLabel,
+        label: sessionLabelForRun(args.wrappedCommand, sessionId),
         command: cmdLabel,
         healed: args.heal || args.healCacheKey || args.healTimestamps,
       });

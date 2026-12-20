@@ -23,6 +23,12 @@ describe("startup status lists every active request mutation (L4)", () => {
     expect(status).toContain(flag);
   });
 
+  it("--heal is described as lossless tool reordering, never schema canonicalization (removed in 0.2)", () => {
+    const status = describeRequestMutations({ ...off, heal: true });
+    expect(status).toBe("HEAL ON: tool reordering by name (--heal)");
+    expect(status).not.toMatch(/schema|canonicali/i);
+  });
+
   it("lists all enabled transformations together", () => {
     const status = describeRequestMutations({ heal: true, healCacheKey: true, healTimestamps: true });
     expect(status).toMatch(/--heal(?![-\w])/);
