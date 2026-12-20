@@ -159,3 +159,73 @@ describe("H2: lossless healing", () => {
     expect(untouched.body.equals(withNull)).toBe(true);
   });
 });
+
+describe("M8: timestamp pinning only touches recognized clock fields", () => {
+  function pinSystem(prevSystem: string, currSystem: string, provider: "anthropic" | "openai" = "anthropic") {
+    const wrap = (system: string) =>
+      provider === "anthropic"
+        ? JSON.stringify({ model: "claude-sonnet-4-5", system, messages: [{ role: "user", content: "hi" }] })
+        : JSON.stringify({ model: "gpt-5", messages: [{ role: "system", content: system }, { role: "user", content: "hi" }] });
+    const curr = Buffer.from(wrap(currSystem), "utf8");
+    const res = healRequestPayload(provider, curr, { sortTools: false, healTimestamps: true, baselineBody: wrap(prevSystem) });
+    const parsed = JSON.parse(res.body.toString("utf8"));
+    const system = provider === "anthropic" ? parsed.system : parsed.messages[0].content;
+    return { res, system, curr };
+  }
+
+  it("does not revert a changed deadline in normal prompt text", () => {
+    const { res, system, curr } = pinSystem(
+      "Ship the release by 2026-12-17T10:00:00Z.",
+      "Ship the release by 2026-12-18T10:00:00Z."
+    );
+    expect(system).toBe("Ship the release by 2026-12-18T10:00:00Z.");
+    expect(res.changes).toEqual([]);
+    expect(res.body.equals(curr)).toBe(true);
+  });
+
+  it("does not pin a clock field when a deadline elsewhere in the text also changed", () => {
+    const { system } = pinSystem(
+      "Deadline: 2026-12-17T10:00:00Z. Current time: 2026-12-17T09:00:00Z",
+      "Deadline: 2026-12-18T10:00:00Z. Current time: 2026-12-17T09:05:00Z"
+    );
+    expect(system).toBe("Deadline: 2026-12-18T10:00:00Z. Current time: 2026-12-17T09:05:00Z");
+  });
+
+  it("a literal <TS> in user text cannot collide with a timestamp", () => {
+    const { system } = pinSystem(
+      "Reply with the literal <TS> token. Current time: 2026-12-17T09:00:00Z",
+      "Reply with the literal 2026-12-18T10:00:00Z token. Current time: 2026-12-17T09:05:00Z"
+    );
+    expect(system).toBe("Reply with the literal 2026-12-18T10:00:00Z token. Current time: 2026-12-17T09:05:00Z");
+
+    const kept = pinSystem("Use <TS> as the marker. Current time: 09:00:00", "Use <TS> as the marker. Current time: 09:05:00");
+    expect(kept.system).toBe("Use <TS> as the marker. Current time: 09:00:00");
+  });
+
+  it("does not pin unlabeled clock times", () => {
+    const { system } = pinSystem("Nightly build ran at 03:00:00 UTC.", "Nightly build ran at 04:00:00 UTC.");
+    expect(system).toBe("Nightly build ran at 04:00:00 UTC.");
+  });
+
+  it("pins recognized clock fields: Current time, Today's date is, Current date and time", () => {
+    expect(pinSystem("Be brief.\nToday's date is 2026-12-17.", "Be brief.\nToday's date is 2026-12-18.").system).toBe(
+      "Be brief.\nToday's date is 2026-12-17."
+    );
+    expect(
+      pinSystem(
+        "Current date and time: 2026-12-17 10:00:00 UTC\nYou are helpful.",
+        "Current date and time: 2026-12-17 10:07:12 UTC\nYou are helpful.",
+        "openai"
+      ).system
+    ).toBe("Current date and time: 2026-12-17 10:00:00 UTC\nYou are helpful.");
+  });
+
+  it("reuses the baseline's exact string bytes when pinning", () => {
+    const base = '{"model":"claude-sonnet-4-5","system":"Caf\\u00e9 bot. Current time: 09:00:00","messages":[]}';
+    const curr = Buffer.from('{"model":"claude-sonnet-4-5","system":"Café bot. Current time: 09:05:00","messages":[{"role":"user","content":"x"}]}', "utf8");
+    const res = healRequestPayload("anthropic", curr, { sortTools: false, healTimestamps: true, baselineBody: base });
+    expect(res.body.toString("utf8")).toBe(
+      '{"model":"claude-sonnet-4-5","system":"Caf\\u00e9 bot. Current time: 09:00:00","messages":[{"role":"user","content":"x"}]}'
+    );
+  });
+});

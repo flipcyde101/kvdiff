@@ -216,22 +216,55 @@ export interface HealOptions {
    * chat (`messages`) or Responses (`input`) request.
    */
   cacheKey?: string;
-  /** Pin volatile ISO/clock timestamps in system prompts to the baseline turn when rest of text matches. */
+  /**
+   * Pin explicitly labeled clock fields in system prompts (`Current time: ...`,
+   * `Today's date is ...`, `Current date and time: ...`) to the baseline turn, but only
+   * when every other character of the text is identical. See `CLOCK_FIELD_RE`.
+   */
   healTimestamps?: boolean;
   /** Baseline raw JSON body from the previous turn in this conversation thread. */
   baselineBody?: string;
 }
 
-const VOLATILE_TS_RE =
-  /\b(?:\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?|\d{2}:\d{2}:\d{2}(?:\s*(?:UTC|GMT|Z))?)\b/g;
+/** A date, date-time or clock time value, e.g. `2026-12-17`, `2026-12-17T10:00:00Z`, `10:00:00 UTC`. */
+const CLOCK_VALUE = String.raw`(?:\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?(?: ?(?:UTC|GMT))?)?|\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?: ?(?:UTC|GMT|Z))?)(?![\d:]|\.\d)`;
 
+/** Labels that announce the CURRENT clock, as agent harnesses write it into system prompts. */
+const CLOCK_LABEL = String.raw`(?:current\s+(?:utc\s+|local\s+|system\s+)?(?:date\s*(?:and|&|/)\s*time|date\s*time|datetime|timestamp|date|time|utc)|today(?:'s|’s)?\s+date|today\s+is|the\s+(?:current\s+)?(?:date|time)\s+is)`;
+
+/**
+ * Only values directly after a recognized clock label are volatile. A timestamp anywhere
+ * else (a deadline, a log line, a literal `<TS>`) is ordinary prompt text and must match exactly.
+ */
+const CLOCK_FIELD_RE = new RegExp(String.raw`\b(${CLOCK_LABEL})(\s*(?:is\s+)?[:=]?\s*)(${CLOCK_VALUE})`, "gi");
+
+/** Splits text into literal pieces and clock-field values; literals include the labels. */
+function splitClockFields(text: string): { literals: string[]; values: string[] } {
+  const literals: string[] = [];
+  const values: string[] = [];
+  let last = 0;
+  for (const m of text.matchAll(CLOCK_FIELD_RE)) {
+    const valueStart = (m.index ?? 0) + m[1].length + m[2].length;
+    literals.push(text.slice(last, valueStart));
+    values.push(m[3]);
+    last = valueStart + m[3].length;
+  }
+  literals.push(text.slice(last));
+  return { literals, values };
+}
+
+/**
+ * True when `currText` differs from `prevText` ONLY inside recognized clock-field values,
+ * so substituting the baseline values reproduces `prevText` exactly.
+ */
 function pinVolatileTimestampString(prevText: unknown, currText: unknown): boolean {
   if (typeof prevText !== "string" || typeof currText !== "string" || prevText === currText) {
     return false;
   }
-  const prevSkeleton = prevText.replace(VOLATILE_TS_RE, "<TS>");
-  const currSkeleton = currText.replace(VOLATILE_TS_RE, "<TS>");
-  return prevSkeleton === currSkeleton && prevSkeleton.includes("<TS>");
+  const prev = splitClockFields(prevText);
+  const curr = splitClockFields(currText);
+  if (prev.values.length === 0 || prev.values.length !== curr.values.length) return false;
+  return prev.literals.every((lit, i) => lit === curr.literals[i]);
 }
 
 /** Pairs of [baseline path, current path] for the system-prompt text fields each provider uses. */
