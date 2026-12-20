@@ -930,8 +930,11 @@ export class KvStore {
     const fp =
       fingerprint ??
       extractConversationFingerprint(turn.provider, Buffer.from(turn.rawRequestBody, "utf8"));
+    // Derived counts are recomputed once from the counters, never trusted from the caller (D05); the
+    // same object is priced, persisted, folded into the live aggregate and returned.
+    const storedUsage = withEffectivePrompt(turn.usage);
     // Priced at the request start: a scheduled price change that lands mid-request does not apply.
-    const costBreakdown = estimateCost(turn.model, turn.usage, 0, {
+    const costBreakdown = estimateCost(turn.model, storedUsage, 0, {
       provider: turn.provider,
       ttl1h: options?.ttl1h,
       atMs: turn.requestStartedMs ?? turn.timestampMs,
@@ -939,7 +942,7 @@ export class KvStore {
     // A turn recorded without a generation status is complete only on a 2xx response (N04).
     const generationStatus: GenerationStatus =
       turn.generationStatus ?? (turn.statusCode >= 200 && turn.statusCode < 300 ? "complete" : "provider_error");
-    const measuredStatus = costStatusFor(turn.model, turn.provider, turn.usage);
+    const measuredStatus = costStatusFor(turn.model, turn.provider, storedUsage);
     // A failed or unterminated generation carries preliminary counters, so its price is not known
     // (local inference stays a real $0).
     const costStatus: CostStatus =
@@ -949,7 +952,6 @@ export class KvStore {
     const costUncertainReasons: CostUncertaintyReason[] | undefined =
       costKnown && costBreakdown.uncertainReasons.length > 0 ? [...costBreakdown.uncertainReasons] : undefined;
     const persistBody = options?.storeBody !== false;
-    const storedUsage = withEffectivePrompt(turn.usage);
     const cacheTtl = turn.cacheTtl !== undefined ? turn.cacheTtl : cacheTtlPolicy(turn.provider, parseObject(turn.rawRequestBody));
     const normalized = normalizeDiagnosis(turn.diagnosis, costStatus);
     // Privacy mode: excerpts are cut from request text, so they are never written or returned.
@@ -1018,8 +1020,8 @@ export class KvStore {
     this.foldIntoLiveAggregate(id, turn.sessionId, {
       kind: diagnosis.kind,
       cacheHitRate: diagnosis.cacheHitRate ?? 0,
-      cacheReadTokens: turn.usage.cacheReadTokens ?? 0,
-      totalPromptTokens: effectivePromptTokens(turn.usage),
+      cacheReadTokens: storedUsage.cacheReadTokens ?? 0,
+      totalPromptTokens: effectivePromptTokens(storedUsage),
       costStatus,
       complete: generationStatus === "complete",
       costUsd: costUsd ?? 0,
@@ -1966,8 +1968,9 @@ function costUncertaintyOf(row: RawTurnSummaryRow, status: CostStatus): { costUn
 
 /** The usage with effectivePromptTokens set when the billed size exceeds the reported one. */
 function withEffectivePrompt(u: TokenUsage): TokenUsage {
-  const effective = effectivePromptTokens({ ...u, effectivePromptTokens: undefined });
-  return effective > (u.totalPromptTokens || 0) ? { ...u, effectivePromptTokens: effective } : u;
+  const { effectivePromptTokens: _stale, ...counters } = u;
+  const effective = effectivePromptTokens(counters);
+  return effective > (u.totalPromptTokens || 0) ? { ...counters, effectivePromptTokens: effective } : counters;
 }
 
 /** The stored usage JSON has a non-negative numeric `key`. */
