@@ -131,6 +131,10 @@ export function formatExitSummary(turns: TurnSummary[], uiUrl: string): string {
         (otherUnknown > 0
           ? `${unpricedMisses > 0 ? "" : " known"} + ${otherUnknown} ${otherUnknown === 1 ? "turn" : "turns"} unmeasured or unpriced (partial)`
           : "");
+  // A loss priced on an assumption (e.g. an unreported write premium) is an estimate, as spend is (N06).
+  const estimatedMisses = wasteKnownTurns.filter((t) => (t.diagnosis.wastedUsd ?? 0) > 0 && estimated(t)).length;
+  const wastedEstimateText =
+    estimatedMisses > 0 ? ` (estimated: ${estimatedMisses} ${estimatedMisses === 1 ? "miss rests" : "misses rest"} on an assumption)` : "";
   const lossMeasured = measured.filter((t) => t.diagnosis.kind !== "COMPACTED");
   const totalRereadTokens = lossMeasured.reduce((acc, t) => acc + (t.diagnosis.wastedTokens ?? 0), 0);
   const totalRereadMs = lossMeasured.reduce((acc, t) => acc + (t.diagnosis.wastedMs ?? 0), 0);
@@ -143,7 +147,7 @@ export function formatExitSummary(turns: TurnSummary[], uiUrl: string): string {
 
   const lines = [
     "",
-    `[kvdiff] Session complete: ${count} turns | Weighted Cache Hit: ${hitText} | Spend: ${spendText}${estimateText} | Wasted: ${wastedText}`,
+    `[kvdiff] Session complete: ${count} turns | Weighted Cache Hit: ${hitText} | Spend: ${spendText}${estimateText} | Wasted: ${wastedText}${wastedEstimateText}`,
   ];
 
   if (totalRereadTokens > 0) {
