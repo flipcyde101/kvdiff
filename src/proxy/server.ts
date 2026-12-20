@@ -1053,12 +1053,22 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
     clearTimeout(timer);
     return settled;
   };
-  // Request-start times are strictly increasing within this proxy, so baseline ordering by request
-  // start never ties (two requests in the same millisecond are still ordered as they arrived).
-  let lastStartedAt = 0;
+  // A05: request start is the real wall-clock millisecond. Requests that arrive in the SAME
+  // millisecond get an arrival fraction below 1 ms (x.001, x.002, ...) so baseline ordering by
+  // request start still follows arrival, while the calendar day, the price schedule and latency
+  // stay those of the real clock: the value never reaches the next millisecond. The clock is never
+  // pushed forward, so a burst or a backward clock adjustment cannot move a request into the future.
+  let lastStartMs = Number.NaN;
+  let sameMsArrivals = 0;
   const nextStartedAt = (): number => {
-    lastStartedAt = Math.max(Date.now(), lastStartedAt + 1);
-    return lastStartedAt;
+    const now = Date.now();
+    if (now === lastStartMs) {
+      sameMsArrivals = Math.min(sameMsArrivals + 1, 999);
+    } else {
+      lastStartMs = now;
+      sameMsArrivals = 0;
+    }
+    return sameMsArrivals === 0 ? now : now + sameMsArrivals / 1000;
   };
   let failedRecordings = 0;
   let unreadableResponses = 0;
@@ -1544,7 +1554,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
                     endpoint: pathname,
                     model,
                     statusCode,
-                    latencyMs: nowMs - startedAt,
+                    latencyMs: Math.max(0, Math.round(nowMs - startedAt)),
                     healed,
                     healChanges,
                     usage,
