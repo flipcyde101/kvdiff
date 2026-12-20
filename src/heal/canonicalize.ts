@@ -225,193 +225,321 @@ function defaultOperation(provider: ProviderKind, root: JsonObjectSpans): HealOp
 export const HEAL_SKIPPED_PREFIX = "heal skipped: ";
 
 /*
- * H8: an ALLOWLIST of request shapes. Healing runs only when every field it can touch (the tool
- * list, the system prompt strings, the root object) and the containers around them (messages and
- * their contents, input items, Gemini contents and parts) match the operation's known schema. One
- * unrecognised element anywhere in those containers stops EVERY transformation (tool sorting,
- * timestamp pinning and key injection alike), and the reason is returned so the turn can record
- * it. Reasons name only fixed schema keys and array indexes, never request text.
+ * H8: an ALLOWLIST of request shapes. Healing runs only when the request matches its operation's
+ * schema table (`OPERATION_SCHEMAS` below). One unrecognised element anywhere the table reaches
+ * stops EVERY transformation (tool sorting, timestamp pinning and key injection alike), and the
+ * reason is returned so the turn can record it. Reasons name only fixed schema keys and array
+ * indexes, never request text.
+ *
+ * Round 6: ONE schema table per operation, and the table is the whole rule.
+ * - Each member a table names must have the table's shape, down to the end: every list is checked
+ *   element by element, every object is a table of its own, a discriminated item (a part `type`,
+ *   an input item `type`, a message `role`) must name a variant of the table, and a variant with
+ *   required alternatives (`input_image`: `image_url` or `file_id`) needs one of them.
+ * - The only objects not described further are named payloads healing never looks inside: JSON
+ *   schemas, tool call arguments, computer actions and Gemini built-in tool settings (`OPAQUE`).
+ * - Tool names and call ids are nonempty strings (6A02). Anthropic built-in tools must belong to
+ *   a known family (`bash_20250124`, `web_search_20250305`, ...), not just look versioned.
+ * - Members a table does not name are never read by healing and are forwarded with the rest of
+ *   the bytes (a whole tool definition moves as one unit when tools are sorted).
+ * - The operation must belong to the provider: an OpenAI operation is never healed as Anthropic.
  */
 
-/*
- * Round 5: the allowlist is a STRUCTURAL validator, one table per operation. Every item of every
- * container healing reads or reorders must be a known variant (its discriminator: a part `type`,
- * an input item `type`, a message `role`, a Gemini part's payload key) AND carry that variant's
- * required fields with their JSON types; optional fields, when present, must have their types too.
- * Unknown extra members are allowed (they are forwarded untouched and healing never reads them),
- * but an unknown discriminator, a missing required field or a field of the wrong type is not.
- */
+/** A rule for one JSON value: null when it holds, else the problem (schema keys and indexes only). */
+type Rule = (buf: Buffer, span: JsonSpan, path: string) => string | null;
+/** A rule for an object that has already been read (so each object is read once). */
+type ObjectRule = (buf: Buffer, obj: JsonObjectSpans, path: string) => string | null;
+/** A member rule: required, or `{ opt }` for a member that may be absent. */
+type MemberRule = Rule | { opt: Rule };
 
-type Pred = (buf: Buffer, span: JsonSpan) => boolean;
-/** A field rule: required predicate, or `{ opt }` for a field that may be absent. */
-type FieldRule = Pred | { opt: Pred };
-type Fields = Record<string, FieldRule>;
+type JsonKind = "string" | "array" | "object" | "null" | "boolean" | "number";
+function kindAt(buf: Buffer, span: JsonSpan): JsonKind {
+  switch (buf[span.start]) {
+    case 0x22:
+      return "string";
+    case 0x5b:
+      return "array";
+    case 0x7b:
+      return "object";
+    case 0x6e:
+      return "null";
+    case 0x74:
+    case 0x66:
+      return "boolean";
+    default:
+      return "number";
+  }
+}
 
-const isNullAt = (buf: Buffer, span: JsonSpan): boolean => buf[span.start] === 0x6e; // n(ull)
-const isBoolAt = (buf: Buffer, span: JsonSpan): boolean => buf[span.start] === 0x74 || buf[span.start] === 0x66; // t(rue) / f(alse)
-const STR: Pred = isStringAt;
-const OBJ: Pred = isObjectAt;
-const ARR: Pred = isArrayAt;
-const BOOL: Pred = isBoolAt;
-const anyOf = (...preds: Pred[]): Pred => (buf, span) => preds.some((p) => p(buf, span));
-const opt = (p: Pred): FieldRule => ({ opt: p });
-/** A string member equal to one of `values`. */
-const oneOf = (...values: string[]): Pred => (buf, span) => isStringAt(buf, span) && values.includes(readString(buf, span) ?? "");
-
+const childPath = (path: string, key: string): string => (path === "" ? key : `${path}.${key}`);
+const subject = (path: string): string => (path === "" ? "body" : path);
 const stringAt = (buf: Buffer, span: JsonSpan | undefined): string | undefined =>
   span !== undefined && isStringAt(buf, span) ? readString(buf, span) : undefined;
 const memberOf = (obj: JsonObjectSpans, key: string): JsonSpan | undefined => findMember(obj, key)?.value;
 
-/** Array elements of `span`, or null when it is not an array. */
-function arrayElements(buf: Buffer, span: JsonSpan | undefined): JsonSpan[] | null {
-  return span !== undefined && isArrayAt(buf, span) ? readArray(buf, span.start).elements : null;
-}
+const ok: Rule = () => null;
+/** Dispatch on the value's JSON kind; any other kind is `${path} is not ${label}`. */
+const kinds =
+  (label: string, byKind: Partial<Record<JsonKind, Rule>>): Rule =>
+  (buf, span, path) => {
+    const rule = byKind[kindAt(buf, span)];
+    return rule ? rule(buf, span, path) : `${subject(path)} is not ${label}`;
+  };
+const STR = kinds("a string", { string: ok });
+const BOOL = kinds("a boolean", { boolean: ok });
+/** A nonempty string: tool names, call ids (6A02). */
+const NAME: Rule = (buf, span, path) => (stringAt(buf, span) ? null : `${subject(path)} is not a nonempty string`);
+/** A named payload object healing never looks inside (a JSON schema, call arguments, an action). */
+const OPAQUE = kinds("an object", { object: ok });
+const enumOf =
+  (...values: string[]): Rule =>
+  (buf, span, path) =>
+    values.includes(stringAt(buf, span) ?? "\u0000") ? null : `${subject(path)} has an unsupported value`;
+const orNull = (rule: Rule): Rule => (buf, span, path) => (kindAt(buf, span) === "null" ? null : rule(buf, span, path));
+const opt = (rule: Rule): MemberRule => ({ opt: rule });
 
-/** Null when every rule of `fields` holds on `obj`; else the first problem, naming only the key. */
-function fieldsProblem(buf: Buffer, obj: JsonObjectSpans, fields: Fields, path: string): string | null {
-  for (const [key, rule] of Object.entries(fields)) {
-    const value = memberOf(obj, key);
-    const pred = typeof rule === "function" ? rule : rule.opt;
-    if (value === undefined) {
-      if (typeof rule === "function") return `${path} has no ${key}`;
-      continue;
+/** Every element of a list holds `item`. */
+const listItems =
+  (item: Rule): Rule =>
+  (buf, span, path) => {
+    const elements = readArray(buf, span.start).elements;
+    for (let i = 0; i < elements.length; i++) {
+      const problem = item(buf, elements[i], `${path}[${i}]`);
+      if (problem) return problem;
     }
-    if (!pred(buf, value)) return `${path}.${key} has an unsupported shape`;
-  }
-  return null;
+    return null;
+  };
+const list = (item: Rule): Rule => kinds("a list", { array: listItems(item) });
+
+const object = (rule: ObjectRule): Rule =>
+  kinds("an object", { object: (buf, span, path) => rule(buf, readObject(buf, span.start), path) });
+
+/** The named members hold; `oneOf`: at least one of these keys is present. */
+const members =
+  (spec: Record<string, MemberRule>, oneOf?: readonly string[]): ObjectRule =>
+  (buf, obj, path) => {
+    for (const [key, rule] of Object.entries(spec)) {
+      const value = memberOf(obj, key);
+      if (value === undefined) {
+        if (typeof rule === "function") return `${subject(path)} has no ${key}`;
+        continue;
+      }
+      const problem = (typeof rule === "function" ? rule : rule.opt)(buf, value, childPath(path, key));
+      if (problem) return problem;
+    }
+    if (oneOf && !oneOf.some((key) => memberOf(obj, key) !== undefined)) return `${subject(path)} has none of ${oneOf.join(", ")}`;
+    return null;
+  };
+const record = (spec: Record<string, MemberRule>, oneOf?: readonly string[]): Rule => object(members(spec, oneOf));
+
+/**
+ * A discriminated object: its `key` member (default `type`) names a variant of `variants`; an
+ * object without it is the `absent` variant when one is given.
+ */
+function tagged(
+  variants: Record<string, ObjectRule> | ((tag: string) => ObjectRule | undefined),
+  options: { key?: string; absent?: string } = {}
+): Rule {
+  const key = options.key ?? "type";
+  const variantOf = typeof variants === "function" ? variants : (tag: string) => (Object.hasOwn(variants, tag) ? variants[tag] : undefined);
+  return object((buf, obj, path) => {
+    const tagSpan = memberOf(obj, key);
+    const tag = tagSpan === undefined ? options.absent : stringAt(buf, tagSpan);
+    if (tag === undefined) return `${subject(path)} has no string ${key}`;
+    const variant = variantOf(tag);
+    if (!variant) return `${subject(path)} has an unsupported ${key}`;
+    return variant(buf, obj, path);
+  });
 }
 
-/** Variants keyed by their `type` discriminator. */
-type Variants = Record<string, Fields>;
+/** An object whose EVERY member is in `allowed` (Gemini parts and tool entries); `exactlyOne` of `payloads`. */
+const closed = (allowed: Record<string, Rule>, payloads?: readonly string[]): Rule =>
+  object((buf, obj, path) => {
+    if (obj.members.length === 0) return `${subject(path)} declares nothing`;
+    let payloadCount = 0;
+    for (const m of obj.members) {
+      if (!Object.hasOwn(allowed, m.key)) return `${subject(path)} has an unsupported member`;
+      if (payloads?.includes(m.key)) payloadCount++;
+      const problem = allowed[m.key](buf, m.value, childPath(path, m.key));
+      if (problem) return problem;
+    }
+    if (payloads && payloadCount !== 1) return `${subject(path)} does not carry exactly one supported payload`;
+    return null;
+  });
 
-/** Null when `span` is an object whose string `type` names a variant whose fields all hold. */
-function typedItemProblem(buf: Buffer, span: JsonSpan, variants: Variants, path: string): string | null {
-  if (!isObjectAt(buf, span)) return `${path} is not an object`;
-  const obj = readObject(buf, span.start);
-  const type = stringAt(buf, memberOf(obj, "type"));
-  if (type === undefined) return `${path} has no string type`;
-  if (!Object.hasOwn(variants, type)) return `${path} has an unsupported type`;
-  return fieldsProblem(buf, obj, variants[type], path);
-}
-
-/** Null when `span` is an array whose every element is a supported variant. */
-function typedListProblem(buf: Buffer, span: JsonSpan, variants: Variants, path: string): string | null {
-  const items = arrayElements(buf, span);
-  if (items === null) return `${path} is not a list`;
-  for (let i = 0; i < items.length; i++) {
-    const p = typedItemProblem(buf, items[i], variants, `${path}[${i}]`);
-    if (p) return p;
-  }
-  return null;
-}
-
-/** Predicate form of `typedListProblem`, for a nested list (the problem is reported on its key). */
-const listOf = (variants: () => Variants): Pred => (buf, span) => typedListProblem(buf, span, variants(), "") === null;
-
-/** Content: a string, or a list of supported parts (null where the role allows it). */
-function contentProblem(buf: Buffer, span: JsonSpan | undefined, path: string, parts: Variants, nullable: boolean): string | null {
-  if (span === undefined || isNullAt(buf, span)) return nullable ? null : `${path} is missing`;
-  if (isStringAt(buf, span)) return null;
-  if (!isArrayAt(buf, span)) return `${path} is not a string or a list of typed parts`;
-  return typedListProblem(buf, span, parts, path);
-}
-
-const CACHE = { cache_control: opt(OBJ) };
+/** Content: a string, or a list of the given parts (and null where `nullable`). */
+const content = (parts: Rule, nullable = false): Rule =>
+  kinds("a string or a list of typed parts", { string: ok, array: listItems(parts), ...(nullable ? { null: ok } : {}) });
 
 // ---- Anthropic Messages ----------------------------------------------------------------------
 
+const A_CACHE = { cache_control: opt(record({ type: enumOf("ephemeral"), ttl: opt(STR) })) };
+const A_CITATION = tagged({
+  char_location: members({ cited_text: STR }),
+  page_location: members({ cited_text: STR }),
+  content_block_location: members({ cited_text: STR }),
+  web_search_result_location: members({ cited_text: STR, url: STR }),
+  search_result_location: members({ cited_text: STR }),
+});
+const A_TEXT = members({ text: STR, citations: opt(orNull(list(A_CITATION))), ...A_CACHE });
+const A_IMAGE = members({
+  source: tagged({ base64: members({ media_type: STR, data: STR }), url: members({ url: STR }), file: members({ file_id: STR }) }),
+  ...A_CACHE,
+});
+const A_DOCUMENT = members({
+  source: tagged({
+    base64: members({ media_type: STR, data: STR }),
+    text: members({ media_type: STR, data: STR }),
+    url: members({ url: STR }),
+    file: members({ file_id: STR }),
+    content: members({ content: content(tagged({ text: A_TEXT, image: A_IMAGE })) }),
+  }),
+  ...A_CACHE,
+});
 /** Blocks allowed inside a `tool_result`'s content list. */
-const ANTHROPIC_RESULT_BLOCKS: Variants = {
-  text: { text: STR, citations: opt(anyOf(ARR, isNullAt)), ...CACHE },
-  image: { source: OBJ, ...CACHE },
-  document: { source: OBJ, ...CACHE },
-  search_result: { source: STR, title: STR, content: ARR, ...CACHE },
+const A_RESULT_BLOCKS: Record<string, ObjectRule> = {
+  text: A_TEXT,
+  image: A_IMAGE,
+  document: A_DOCUMENT,
+  search_result: members({ source: STR, title: STR, content: list(tagged({ text: A_TEXT })), ...A_CACHE }),
 };
+const A_BLOCK = tagged({
+  ...A_RESULT_BLOCKS,
+  tool_use: members({ id: NAME, name: NAME, input: OPAQUE, ...A_CACHE }),
+  server_tool_use: members({ id: NAME, name: NAME, input: OPAQUE, ...A_CACHE }),
+  tool_result: members({ tool_use_id: NAME, content: opt(content(tagged(A_RESULT_BLOCKS))), is_error: opt(BOOL), ...A_CACHE }),
+  web_search_tool_result: members({
+    tool_use_id: NAME,
+    content: kinds("a list of results or an error", {
+      array: listItems(tagged({ web_search_result: members({ url: STR, title: STR, encrypted_content: STR }) })),
+      object: tagged({ web_search_tool_result_error: members({ error_code: STR }) }),
+    }),
+    ...A_CACHE,
+  }),
+  thinking: members({ thinking: STR, signature: STR }),
+  redacted_thinking: members({ data: STR }),
+  container_upload: members({ file_id: STR, ...A_CACHE }),
+});
 
-const ANTHROPIC_BLOCKS: Variants = {
-  ...ANTHROPIC_RESULT_BLOCKS,
-  tool_use: { id: STR, name: STR, input: OBJ, ...CACHE },
-  server_tool_use: { id: STR, name: STR, input: OBJ, ...CACHE },
-  tool_result: { tool_use_id: STR, content: opt(anyOf(STR, listOf(() => ANTHROPIC_RESULT_BLOCKS))), is_error: opt(BOOL), ...CACHE },
-  web_search_tool_result: { tool_use_id: STR, content: anyOf(ARR, OBJ), ...CACHE },
-  thinking: { thinking: STR, signature: STR },
-  redacted_thinking: { data: STR },
-  container_upload: { file_id: STR, ...CACHE },
-};
+/** Anthropic server tools: a known family with an 8-digit version (`web_search_20250305`). */
+const ANTHROPIC_BUILTIN_TOOL = /^(?:bash|code_execution|computer|memory|text_editor|web_fetch|web_search)_\d{8}$/;
+const A_CUSTOM_TOOL = members({ name: NAME, input_schema: opt(OPAQUE), description: opt(STR), ...A_CACHE });
+const A_BUILTIN_TOOL = members({ name: NAME, ...A_CACHE });
 
-const ANTHROPIC_SYSTEM_BLOCKS: Variants = { text: ANTHROPIC_RESULT_BLOCKS.text };
-
-/** Anthropic server tools are versioned built-ins (`web_search_20250305`, `bash_20250124`). */
-const ANTHROPIC_BUILTIN_TOOL = /^[a-z][a-z0-9_]*_\d{8}$/;
+const ANTHROPIC_MESSAGES: Rule = record({
+  messages: list(record({ role: enumOf("user", "assistant"), content: content(A_BLOCK) })),
+  system: opt(content(tagged({ text: A_TEXT }))),
+  tools: opt(
+    list(tagged((type) => (type === "custom" ? A_CUSTOM_TOOL : ANTHROPIC_BUILTIN_TOOL.test(type) ? A_BUILTIN_TOOL : undefined), { absent: "custom" }))
+  ),
+});
 
 // ---- OpenAI Chat Completions ------------------------------------------------------------------
 
-const CHAT_PARTS: Variants = {
-  text: { text: STR },
-  image_url: { image_url: OBJ },
-  input_audio: { input_audio: OBJ },
-  file: { file: OBJ },
-  refusal: { refusal: STR },
-};
-const CHAT_TEXT_PARTS: Variants = { text: CHAT_PARTS.text };
-
-const CHAT_TOOL_CALLS: Variants = {
-  function: { id: STR, function: (buf, span) => isObjectAt(buf, span) && fieldsProblem(buf, readObject(buf, span.start), { name: STR, arguments: STR }, "") === null },
-  custom: { id: STR, custom: (buf, span) => isObjectAt(buf, span) && fieldsProblem(buf, readObject(buf, span.start), { name: STR, input: STR }, "") === null },
-};
-
-/** Chat roles: the content parts each takes, whether its content may be null, and its own fields. */
-const CHAT_ROLES: Record<string, { parts: Variants; nullable: boolean; fields: Fields }> = {
-  system: { parts: CHAT_TEXT_PARTS, nullable: false, fields: { name: opt(STR) } },
-  developer: { parts: CHAT_TEXT_PARTS, nullable: false, fields: { name: opt(STR) } },
-  user: { parts: CHAT_PARTS, nullable: false, fields: { name: opt(STR) } },
-  assistant: {
-    parts: CHAT_PARTS,
-    nullable: true,
-    fields: { name: opt(STR), tool_calls: opt(listOf(() => CHAT_TOOL_CALLS)), function_call: opt(anyOf(OBJ, isNullAt)), refusal: opt(anyOf(STR, isNullAt)) },
+const C_TEXT_PART = tagged({ text: members({ text: STR }) });
+const C_PART = tagged({
+  text: members({ text: STR }),
+  image_url: members({ image_url: record({ url: STR, detail: opt(STR) }) }),
+  input_audio: members({ input_audio: record({ data: STR, format: STR }) }),
+  file: members({ file: record({ file_id: opt(STR), file_data: opt(STR), filename: opt(STR) }, ["file_id", "file_data"]) }),
+  refusal: members({ refusal: STR }),
+});
+const C_TOOL_CALL = tagged({
+  function: members({ id: NAME, function: record({ name: NAME, arguments: STR }) }),
+  custom: members({ id: NAME, custom: record({ name: NAME, input: STR }) }),
+});
+const C_MESSAGE = tagged(
+  {
+    system: members({ content: content(C_TEXT_PART), name: opt(STR) }),
+    developer: members({ content: content(C_TEXT_PART), name: opt(STR) }),
+    user: members({ content: content(C_PART), name: opt(STR) }),
+    assistant: members({
+      content: opt(content(C_PART, true)),
+      name: opt(STR),
+      tool_calls: opt(list(C_TOOL_CALL)),
+      function_call: opt(orNull(record({ name: NAME, arguments: STR }))),
+      refusal: opt(orNull(STR)),
+    }),
+    tool: members({ content: content(C_TEXT_PART), tool_call_id: NAME }),
+    function: members({ content: opt(content(C_TEXT_PART, true)), name: NAME }),
   },
-  tool: { parts: CHAT_TEXT_PARTS, nullable: false, fields: { tool_call_id: STR } },
-  function: { parts: CHAT_TEXT_PARTS, nullable: true, fields: { name: STR } },
-};
+  { key: "role" }
+);
+const FUNCTION_DEFINITION = { name: NAME, parameters: opt(OPAQUE), description: opt(STR), strict: opt(orNull(BOOL)) };
+
+const OPENAI_CHAT: Rule = record({
+  messages: list(C_MESSAGE),
+  tools: opt(
+    list(
+      tagged({
+        function: members({ function: record(FUNCTION_DEFINITION) }),
+        custom: members({ custom: record({ name: NAME, description: opt(STR), format: opt(OPAQUE) }) }),
+      })
+    )
+  ),
+  prompt_cache_key: opt(STR),
+});
 
 // ---- OpenAI Responses -------------------------------------------------------------------------
 
-const RESPONSES_PARTS: Variants = {
-  input_text: { text: STR },
-  input_image: { image_url: opt(STR), file_id: opt(STR), detail: opt(STR) },
-  input_file: { file_id: opt(STR), file_data: opt(STR), file_url: opt(STR), filename: opt(STR) },
-  input_audio: { input_audio: OBJ },
-  output_text: { text: STR, annotations: opt(ARR) },
-  refusal: { refusal: STR },
-};
-
-const RESPONSES_ROLES = new Set(["user", "assistant", "system", "developer"]);
-const OUTPUT = anyOf(STR, ARR);
-
-/** Input items other than messages, by `type`, with the fields each requires. */
-const RESPONSES_ITEMS: Variants = {
-  function_call: { call_id: STR, name: STR, arguments: STR, id: opt(STR) },
-  function_call_output: { call_id: STR, output: OUTPUT, id: opt(STR) },
-  custom_tool_call: { call_id: STR, name: STR, input: STR, id: opt(STR) },
-  custom_tool_call_output: { call_id: STR, output: OUTPUT, id: opt(STR) },
-  reasoning: { summary: listOf(() => ({ summary_text: { text: STR } })), id: opt(STR), encrypted_content: opt(anyOf(STR, isNullAt)) },
-  item_reference: { id: STR },
-  local_shell_call: { call_id: STR, action: OBJ, id: opt(STR) },
-  local_shell_call_output: { id: STR, output: STR },
-  computer_call: { call_id: STR, action: OBJ, id: opt(STR) },
-  computer_call_output: { call_id: STR, output: OBJ, id: opt(STR) },
-  web_search_call: { id: STR },
-  file_search_call: { id: STR },
-  image_generation_call: { id: STR },
-  code_interpreter_call: { id: STR },
-  mcp_call: { id: STR, name: STR, server_label: STR, arguments: STR },
-  mcp_list_tools: { id: STR, server_label: STR, tools: ARR },
-  mcp_approval_request: { id: STR, name: STR, server_label: STR, arguments: STR },
-  mcp_approval_response: { approval_request_id: STR, approve: BOOL },
-};
-
+const R_INPUT_TEXT = members({ text: STR });
+const R_INPUT_IMAGE = members({ image_url: opt(STR), file_id: opt(STR), detail: opt(STR) }, ["image_url", "file_id"]);
+const R_INPUT_FILE = members({ file_id: opt(STR), file_data: opt(STR), file_url: opt(STR), filename: opt(STR) }, ["file_id", "file_data", "file_url"]);
+const R_PART = tagged({
+  input_text: R_INPUT_TEXT,
+  input_image: R_INPUT_IMAGE,
+  input_file: R_INPUT_FILE,
+  input_audio: members({ input_audio: record({ data: STR, format: STR }) }),
+  output_text: members({
+    text: STR,
+    annotations: opt(
+      list(
+        tagged({
+          file_citation: members({ file_id: STR }),
+          url_citation: members({ url: STR }),
+          container_file_citation: members({ container_id: STR, file_id: STR }),
+          file_path: members({ file_id: STR }),
+        })
+      )
+    ),
+  }),
+  refusal: members({ refusal: STR }),
+});
+/** A tool call's output: a string, or a list of input parts. */
+const R_TOOL_OUTPUT = content(tagged({ input_text: R_INPUT_TEXT, input_image: R_INPUT_IMAGE, input_file: R_INPUT_FILE }));
+/** An input item that is not a message: it never carries a role. */
+const item = (spec: Record<string, MemberRule>): ObjectRule =>
+  members({ ...spec, role: opt((_buf, _span, path) => `${path} is not allowed on this item`) });
+const R_ITEM = tagged(
+  {
+    message: members({ role: enumOf("user", "assistant", "system", "developer"), content: content(R_PART) }),
+    function_call: item({ call_id: NAME, name: NAME, arguments: STR, id: opt(STR) }),
+    function_call_output: item({ call_id: NAME, output: R_TOOL_OUTPUT, id: opt(STR) }),
+    custom_tool_call: item({ call_id: NAME, name: NAME, input: STR, id: opt(STR) }),
+    custom_tool_call_output: item({ call_id: NAME, output: R_TOOL_OUTPUT, id: opt(STR) }),
+    reasoning: item({ summary: list(tagged({ summary_text: members({ text: STR }) })), id: opt(STR), encrypted_content: opt(orNull(STR)) }),
+    item_reference: item({ id: NAME }),
+    local_shell_call: item({ call_id: NAME, action: tagged({ exec: members({ command: list(STR) }) }), id: opt(STR) }),
+    local_shell_call_output: item({ id: NAME, output: STR }),
+    computer_call: item({ call_id: NAME, action: OPAQUE, id: opt(STR), pending_safety_checks: opt(list(record({ id: STR }))) }),
+    computer_call_output: item({
+      call_id: NAME,
+      output: tagged({ computer_screenshot: members({ image_url: opt(STR), file_id: opt(STR) }, ["image_url", "file_id"]) }),
+      id: opt(STR),
+    }),
+    web_search_call: item({ id: NAME }),
+    file_search_call: item({ id: NAME }),
+    image_generation_call: item({ id: NAME }),
+    code_interpreter_call: item({ id: NAME }),
+    mcp_call: item({ id: NAME, name: NAME, server_label: STR, arguments: STR }),
+    mcp_list_tools: item({ id: NAME, server_label: STR, tools: list(record({ name: NAME, input_schema: opt(OPAQUE) })) }),
+    mcp_approval_request: item({ id: NAME, name: NAME, server_label: STR, arguments: STR }),
+    mcp_approval_response: item({ approval_request_id: NAME, approve: BOOL }),
+  },
+  { absent: "message" }
+);
 /** Responses built-in tools: valid, but the tool list is then kept as sent. */
-const RESPONSES_BUILTIN_TOOLS = new Set([
+const R_BUILTIN_TOOLS = [
   "web_search",
   "web_search_preview",
   "web_search_preview_2025_03_11",
@@ -420,93 +548,61 @@ const RESPONSES_BUILTIN_TOOLS = new Set([
   "computer_use_preview",
   "code_interpreter",
   "image_generation",
-  "mcp",
   "local_shell",
-]);
+];
 
-function responsesInputItemProblem(buf: Buffer, span: JsonSpan, path: string): string | null {
-  if (!isObjectAt(buf, span)) return `${path} is not an object`;
-  const item = readObject(buf, span.start);
-  const typeSpan = memberOf(item, "type");
-  const type = stringAt(buf, typeSpan);
-  if (typeSpan !== undefined && type === undefined) return `${path} has no string type`;
-  if (type === undefined || type === "message") {
-    // A message (the `type` may be omitted): a role it supports and a supported content.
-    const role = stringAt(buf, memberOf(item, "role"));
-    if (role === undefined) return `${path} has no string role`;
-    if (!RESPONSES_ROLES.has(role)) return `${path} has an unsupported role`;
-    return contentProblem(buf, memberOf(item, "content"), `${path}.content`, RESPONSES_PARTS, false);
-  }
-  if (!Object.hasOwn(RESPONSES_ITEMS, type)) return `${path} has an unsupported type`;
-  if (memberOf(item, "role") !== undefined) return `${path} has a role but is not a message`;
-  return fieldsProblem(buf, item, RESPONSES_ITEMS[type], path);
-}
+const OPENAI_RESPONSES: Rule = record({
+  input: kinds("a string or a list", { string: ok, array: listItems(R_ITEM) }),
+  instructions: opt(orNull(STR)),
+  tools: opt(
+    list(
+      tagged({
+        function: members(FUNCTION_DEFINITION),
+        custom: members({ name: NAME, description: opt(STR), format: opt(OPAQUE) }),
+        mcp: members({ server_label: STR }),
+        ...Object.fromEntries(R_BUILTIN_TOOLS.map((type) => [type, members({})])),
+      })
+    )
+  ),
+  prompt_cache_key: opt(STR),
+});
 
 // ---- Gemini generateContent -------------------------------------------------------------------
 
-/** A Gemini part carries exactly ONE payload member (camelCase or snake_case spelling). */
-const GEMINI_PAYLOADS: Record<string, Pred> = {
+const G_FUNCTION_CALL = record({ name: NAME, args: opt(OPAQUE), id: opt(STR) });
+const G_FUNCTION_RESPONSE = record({ name: NAME, response: OPAQUE, id: opt(STR) });
+const G_BLOB = record({ data: STR, mimeType: opt(STR), mime_type: opt(STR) }, ["mimeType", "mime_type"]);
+const G_FILE = record({ fileUri: opt(STR), file_uri: opt(STR), mimeType: opt(STR), mime_type: opt(STR) }, ["fileUri", "file_uri"]);
+/** A part's payloads (camelCase or snake_case spelling): exactly one per part. */
+const G_PAYLOADS: Record<string, Rule> = {
   text: STR,
-  inlineData: OBJ,
-  inline_data: OBJ,
-  fileData: OBJ,
-  file_data: OBJ,
-  functionCall: (buf, span) => isObjectAt(buf, span) && fieldsProblem(buf, readObject(buf, span.start), { name: STR, args: opt(OBJ), id: opt(STR) }, "") === null,
-  function_call: (buf, span) => isObjectAt(buf, span) && fieldsProblem(buf, readObject(buf, span.start), { name: STR, args: opt(OBJ), id: opt(STR) }, "") === null,
-  functionResponse: (buf, span) => isObjectAt(buf, span) && fieldsProblem(buf, readObject(buf, span.start), { name: STR, response: OBJ, id: opt(STR) }, "") === null,
-  function_response: (buf, span) => isObjectAt(buf, span) && fieldsProblem(buf, readObject(buf, span.start), { name: STR, response: OBJ, id: opt(STR) }, "") === null,
-  executableCode: OBJ,
-  executable_code: OBJ,
-  codeExecutionResult: OBJ,
-  code_execution_result: OBJ,
+  inlineData: G_BLOB,
+  inline_data: G_BLOB,
+  fileData: G_FILE,
+  file_data: G_FILE,
+  functionCall: G_FUNCTION_CALL,
+  function_call: G_FUNCTION_CALL,
+  functionResponse: G_FUNCTION_RESPONSE,
+  function_response: G_FUNCTION_RESPONSE,
+  executableCode: record({ code: STR }),
+  executable_code: record({ code: STR }),
+  codeExecutionResult: record({ outcome: STR }),
+  code_execution_result: record({ outcome: STR }),
 };
-/** Members a part may carry beside its payload. */
-const GEMINI_PART_EXTRAS: Fields = {
-  thought: opt(BOOL),
-  thoughtSignature: opt(STR),
-  thought_signature: opt(STR),
-  videoMetadata: opt(OBJ),
-  video_metadata: opt(OBJ),
-};
-const GEMINI_ROLES = new Set(["user", "model", "function"]);
-
-function geminiPartProblem(buf: Buffer, span: JsonSpan, path: string): string | null {
-  if (!isObjectAt(buf, span)) return `${path} is not an object`;
-  const part = readObject(buf, span.start);
-  let payloads = 0;
-  for (const m of part.members) {
-    if (Object.hasOwn(GEMINI_PAYLOADS, m.key)) {
-      payloads++;
-      if (!GEMINI_PAYLOADS[m.key](buf, m.value)) return `${path}.${m.key} has an unsupported shape`;
-    } else if (!Object.hasOwn(GEMINI_PART_EXTRAS, m.key)) {
-      return `${path} has an unsupported member`;
-    }
-  }
-  if (payloads !== 1) return `${path} does not carry exactly one supported payload`;
-  return fieldsProblem(buf, part, GEMINI_PART_EXTRAS, path);
-}
-
-/** A Gemini Content: optional role it knows (any string on a system instruction), `parts` a list of parts. */
-function geminiContentProblem(buf: Buffer, span: JsonSpan, path: string, system: boolean): string | null {
-  if (!isObjectAt(buf, span)) return `${path} is not an object`;
-  const content = readObject(buf, span.start);
-  const role = memberOf(content, "role");
-  if (role !== undefined) {
-    if (!isStringAt(buf, role)) return `${path}.role is not a string`;
-    if (!system && !GEMINI_ROLES.has(readString(buf, role) ?? "")) return `${path} has an unsupported role`;
-  }
-  const parts = arrayElements(buf, memberOf(content, "parts"));
-  if (parts === null) return `${path}.parts is not a list`;
-  for (let i = 0; i < parts.length; i++) {
-    const p = geminiPartProblem(buf, parts[i], `${path}.parts[${i}]`);
-    if (p) return p;
-  }
-  return null;
-}
-
-/** Gemini Tool entry keys: function declaration groups, and built-ins kept as sent. */
-const GEMINI_DECL_KEYS = ["functionDeclarations", "function_declarations"];
-const GEMINI_BUILTIN_TOOL_KEYS = new Set([
+const G_PART = closed(
+  {
+    ...G_PAYLOADS,
+    thought: BOOL,
+    thoughtSignature: STR,
+    thought_signature: STR,
+    videoMetadata: OPAQUE,
+    video_metadata: OPAQUE,
+  },
+  Object.keys(G_PAYLOADS)
+);
+const G_DECLARATIONS = list(record({ name: NAME, description: opt(STR), parameters: opt(OPAQUE) }));
+/** Gemini built-in tools (their settings are opaque); a function declaration group is sorted. */
+const G_BUILTIN_TOOLS = [
   "googleSearch",
   "google_search",
   "googleSearchRetrieval",
@@ -522,168 +618,55 @@ const GEMINI_BUILTIN_TOOL_KEYS = new Set([
   "file_search",
   "googleMaps",
   "google_maps",
-]);
+];
+const G_SYSTEM = record({ role: opt(STR), parts: list(G_PART) });
 
-// ---- Per-operation containers -----------------------------------------------------------------
+const GEMINI_GENERATE_CONTENT: Rule = record({
+  contents: list(record({ role: opt(enumOf("user", "model", "function")), parts: list(G_PART) })),
+  systemInstruction: opt(G_SYSTEM),
+  system_instruction: opt(G_SYSTEM),
+  tools: opt(
+    list(
+      closed({
+        functionDeclarations: G_DECLARATIONS,
+        function_declarations: G_DECLARATIONS,
+        ...Object.fromEntries(G_BUILTIN_TOOLS.map((key) => [key, OPAQUE])),
+      })
+    )
+  ),
+});
 
-/** Null when every element of the operation's conversation containers has a supported shape. */
-function conversationProblem(buf: Buffer, root: JsonObjectSpans, operation: HealOperation): string | null {
-  const member = (key: string) => memberOf(root, key);
-  switch (operation) {
-    case "anthropic.messages": {
-      const messages = arrayElements(buf, member("messages"));
-      if (messages === null) return "messages is not a list";
-      for (let i = 0; i < messages.length; i++) {
-        const path = `messages[${i}]`;
-        if (!isObjectAt(buf, messages[i])) return `${path} is not an object`;
-        const msg = readObject(buf, messages[i].start);
-        const role = stringAt(buf, memberOf(msg, "role"));
-        if (role === undefined) return `${path} has no string role`;
-        if (role !== "user" && role !== "assistant") return `${path} has an unsupported role`;
-        const p = contentProblem(buf, memberOf(msg, "content"), `${path}.content`, ANTHROPIC_BLOCKS, false);
-        if (p) return p;
-      }
-      const system = member("system");
-      if (system !== undefined && !isStringAt(buf, system)) {
-        if (!isArrayAt(buf, system)) return "system is not a string or a list of typed parts";
-        const p = typedListProblem(buf, system, ANTHROPIC_SYSTEM_BLOCKS, "system");
-        if (p) return p;
-      }
-      return null;
-    }
-    case "openai.chat": {
-      const messages = arrayElements(buf, member("messages"));
-      if (messages === null) return "messages is not a list";
-      for (let i = 0; i < messages.length; i++) {
-        const path = `messages[${i}]`;
-        if (!isObjectAt(buf, messages[i])) return `${path} is not an object`;
-        const msg = readObject(buf, messages[i].start);
-        const role = stringAt(buf, memberOf(msg, "role"));
-        if (role === undefined) return `${path} has no string role`;
-        if (!Object.hasOwn(CHAT_ROLES, role)) return `${path} has an unsupported role`;
-        const spec = CHAT_ROLES[role];
-        const p =
-          contentProblem(buf, memberOf(msg, "content"), `${path}.content`, spec.parts, spec.nullable) ?? fieldsProblem(buf, msg, spec.fields, path);
-        if (p) return p;
-      }
-      return null;
-    }
-    case "openai.responses": {
-      const instructions = member("instructions");
-      if (instructions !== undefined && !isNullAt(buf, instructions) && !isStringAt(buf, instructions)) {
-        return "instructions is not a string";
-      }
-      const input = member("input");
-      if (input === undefined) return "input is missing";
-      if (isStringAt(buf, input)) return null;
-      const items = arrayElements(buf, input);
-      if (items === null) return "input is not a string or a list";
-      for (let i = 0; i < items.length; i++) {
-        const p = responsesInputItemProblem(buf, items[i], `input[${i}]`);
-        if (p) return p;
-      }
-      return null;
-    }
-    case "gemini.generateContent": {
-      const contents = arrayElements(buf, member("contents"));
-      if (contents === null) return "contents is not a list";
-      for (let i = 0; i < contents.length; i++) {
-        const p = geminiContentProblem(buf, contents[i], `contents[${i}]`, false);
-        if (p) return p;
-      }
-      for (const key of ["systemInstruction", "system_instruction"]) {
-        const si = member(key);
-        if (si === undefined) continue;
-        const p = geminiContentProblem(buf, si, key, true);
-        if (p) return p;
-      }
-      return null;
-    }
-    default:
-      return "this operation has no supported healing";
-  }
+// ---- The tables -------------------------------------------------------------------------------
+
+/** Each operation's whole request schema, and the providers it belongs to (null: no healing). */
+const OPERATION_SCHEMAS: Record<HealOperation, { providers: readonly ProviderKind[]; schema: Rule } | null> = {
+  "anthropic.messages": { providers: ["anthropic"], schema: ANTHROPIC_MESSAGES },
+  "openai.chat": { providers: ["openai", "local-openai"], schema: OPENAI_CHAT },
+  "openai.responses": { providers: ["openai", "local-openai"], schema: OPENAI_RESPONSES },
+  "gemini.generateContent": { providers: ["gemini"], schema: GEMINI_GENERATE_CONTENT },
+  "openai.completions": null,
+  "llamacpp.completion": null,
+};
+
+/** Null when the request matches its operation's table; else why it is forwarded as sent. */
+function requestProblem(buf: Buffer, rootSpan: JsonSpan, provider: ProviderKind, operation: HealOperation): string | null {
+  const table = OPERATION_SCHEMAS[operation];
+  if (table === null) return "this operation has no supported healing";
+  if (!table.providers.includes(provider)) return "this operation does not belong to the provider";
+  return table.schema(buf, rootSpan, "");
 }
 
-const CHAT_FUNCTION: Fields = { name: STR, parameters: opt(OBJ), description: opt(STR), strict: opt(anyOf(BOOL, isNullAt)) };
-
 /**
- * The tool list's shape: `problem` when any element is not a supported definition for the
- * operation (healing stops entirely), else whether the list may be sorted. A supported built-in
- * tool (`{"type":"web_search"}`) keeps the list as sent without blocking other healing.
+ * Whether a validated tool list may be sorted: Anthropic and Gemini lists always; an OpenAI list
+ * only when every tool is a function (a built-in or freeform tool keeps the list as sent).
  */
-function toolsShape(buf: Buffer, root: JsonObjectSpans, provider: ProviderKind, operation: HealOperation): { problem: string | null; sortable: boolean } {
+function toolsSortable(buf: Buffer, root: JsonObjectSpans, operation: HealOperation): boolean {
   const toolsSpan = memberOf(root, "tools");
-  if (toolsSpan === undefined) return { problem: null, sortable: false };
-  const tools = arrayElements(buf, toolsSpan);
-  if (tools === null) return { problem: "tools is not a list", sortable: false };
-  const fail = (problem: string) => ({ problem, sortable: false });
-  let sortable = tools.length > 0;
-  for (let i = 0; i < tools.length; i++) {
-    const path = `tools[${i}]`;
-    if (!isObjectAt(buf, tools[i])) return fail(`${path} is not an object`);
-    const tool = readObject(buf, tools[i].start);
-    if (provider === "gemini" || operation === "gemini.generateContent") {
-      if (tool.members.length === 0) return fail(`${path} declares nothing`);
-      for (const m of tool.members) {
-        if (GEMINI_DECL_KEYS.includes(m.key)) {
-          const decls = arrayElements(buf, m.value);
-          if (decls === null) return fail(`${path}.${m.key} is not a list`);
-          for (let j = 0; j < decls.length; j++) {
-            if (!isObjectAt(buf, decls[j])) return fail(`${path}.${m.key}[${j}] is not an object`);
-            const p = fieldsProblem(buf, readObject(buf, decls[j].start), { name: STR, description: opt(STR), parameters: opt(OBJ) }, `${path}.${m.key}[${j}]`);
-            if (p) return fail(p);
-          }
-        } else if (!GEMINI_BUILTIN_TOOL_KEYS.has(m.key)) {
-          return fail(`${path} has an unsupported member`);
-        } else if (!isObjectAt(buf, m.value)) {
-          return fail(`${path}.${m.key} has an unsupported shape`);
-        }
-      }
-      continue;
-    }
-    const typeSpan = memberOf(tool, "type");
-    if (typeSpan !== undefined && !isStringAt(buf, typeSpan)) return fail(`${path}.type is not a string`);
-    const type = stringAt(buf, typeSpan);
-    if (operation === "anthropic.messages") {
-      const custom = type === undefined || type === "custom";
-      if (!custom && !ANTHROPIC_BUILTIN_TOOL.test(type)) return fail(`${path} has an unsupported type`);
-      const p = fieldsProblem(buf, tool, custom ? { name: STR, input_schema: opt(OBJ), description: opt(STR), ...CACHE } : { name: STR, ...CACHE }, path);
-      if (p) return fail(p);
-      continue;
-    }
-    // OpenAI Chat Completions and Responses: every tool has a string type.
-    if (type === undefined) return fail(`${path} has no string type`);
-    if (operation === "openai.chat") {
-      if (type === "function") {
-        const fn = memberOf(tool, "function");
-        if (fn === undefined || !isObjectAt(buf, fn)) return fail(`${path} has no function`);
-        const p = fieldsProblem(buf, readObject(buf, fn.start), CHAT_FUNCTION, `${path}.function`);
-        if (p) return fail(p);
-      } else if (type === "custom") {
-        const p = fieldsProblem(buf, tool, { custom: OBJ }, path);
-        if (p) return fail(p);
-        if (!stringAt(buf, memberOf(readObject(buf, memberOf(tool, "custom")!.start), "name"))) return fail(`${path}.custom has no name`);
-        sortable = false;
-      } else {
-        return fail(`${path} has an unsupported type`);
-      }
-      continue;
-    }
-    // Responses
-    if (type === "function") {
-      const p = fieldsProblem(buf, tool, CHAT_FUNCTION, path);
-      if (p) return fail(p);
-    } else if (type === "custom") {
-      const p = fieldsProblem(buf, tool, { name: STR, description: opt(STR), format: opt(OBJ) }, path);
-      if (p) return fail(p);
-      sortable = false; // a valid freeform tool: the list is kept as sent
-    } else if (RESPONSES_BUILTIN_TOOLS.has(type)) {
-      sortable = false; // a built-in tool: valid, but the list is kept as sent
-    } else {
-      return fail(`${path} has an unsupported type`);
-    }
-  }
-  return { problem: null, sortable };
+  if (toolsSpan === undefined || !isArrayAt(buf, toolsSpan)) return false;
+  const tools = readArray(buf, toolsSpan.start).elements;
+  if (tools.length === 0) return false;
+  if (operation === "anthropic.messages" || operation === "gemini.generateContent") return true;
+  return tools.every((t) => stringAt(buf, memberOf(readObject(buf, t.start), "type")) === "function");
 }
 
 export interface HealOptions {
@@ -939,11 +922,9 @@ export function healRequestPayload(
     if (hasDuplicateKeys(root)) return skip("body has duplicate keys");
 
     const operation = options?.operation ?? defaultOperation(provider, root);
-    // H8: validate every relevant element before any mutation is queued.
-    const problem = conversationProblem(rawBody, root, operation);
+    // H8: validate the whole request against its operation's table before any mutation is queued.
+    const problem = requestProblem(rawBody, root, provider, operation);
     if (problem) return skip(problem);
-    const tools = toolsShape(rawBody, root, provider, operation);
-    if (tools.problem) return skip(tools.problem);
 
     const edits: ByteEdit[] = [];
     const changes: string[] = [];
@@ -954,7 +935,7 @@ export function healRequestPayload(
       // Validated above: every tool is a definition of the operation. Gemini groups are sorted one
       // by one; elsewhere the list is sorted only when every tool is a named function (a built-in
       // tool such as `{"type":"web_search"}` keeps the list as sent).
-      if (provider === "gemini" || tools.sortable) {
+      if (toolsSortable(rawBody, root, operation)) {
         if (provider === "gemini") {
           let declCount = 0;
           for (const entry of toolsArr.elements) {
