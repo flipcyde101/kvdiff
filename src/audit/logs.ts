@@ -337,6 +337,8 @@ function mergeModel(
  * Two measured copies of one request, reconciled counter by counter (F03): the prompt counters must
  * agree (null when they contradict each other), an explicit write count beats a missing one, each
  * TTL bucket is taken from whichever copy reported it, and output is the larger (final) count.
+ * Buckets merged from different copies may not account for more writes than either copy did on its
+ * own when that exceeds the write count: that split was measured by no copy (S01).
  */
 function reconcileCopies(a: NormalizedLogRow, b: Omit<NormalizedLogRow, "ordinal">): Omit<NormalizedLogRow, "ordinal"> | null {
   if (a.inputTokens !== b.inputTokens || a.cacheReadTokens !== b.cacheReadTokens) return null;
@@ -348,7 +350,9 @@ function reconcileCopies(a: NormalizedLogRow, b: Omit<NormalizedLogRow, "ordinal
   if (w5 === null || w1 === null) return null;
   const explicit = !a.cacheWriteImplied ? a : b;
   const write = explicit.cacheWriteTokens;
-  const split = w5 !== undefined || w1 !== undefined ? (w5 ?? 0) + (w1 ?? 0) : 0;
+  const splitOf = (x: { cacheWrite5mTokens?: number; cacheWrite1hTokens?: number }) => (x.cacheWrite5mTokens ?? 0) + (x.cacheWrite1hTokens ?? 0);
+  const split = (w5 ?? 0) + (w1 ?? 0);
+  if (split > write && split > Math.max(splitOf(a), splitOf(b))) return null;
   const { cacheWriteImplied: _a, ordinal: _o, ...rest } = a;
   return {
     ...rest,
