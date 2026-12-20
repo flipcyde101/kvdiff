@@ -91,3 +91,114 @@ describe("T02: TTL buckets from several copies reconcile the same way in every o
     }
   });
 });
+
+describe("T03: a sparse copy that contradicts the measured one does not lend it its output", () => {
+  const measured = { input_tokens: 1_000, cache_read_input_tokens: 9_000, cache_creation_input_tokens: 4_000, output_tokens: 10 };
+
+  it("a conflicting positive input count: unmeasured in both orders, no priced output", () => {
+    const sparse = { input_tokens: 20_000, output_tokens: 1_000 };
+    for (const order of permutations([measured, sparse])) {
+      const s = claudeOf(order);
+      expect(s.requests).toBe(0);
+      expect(s.unmeasuredRequests).toBe(1);
+      expect(s.outputTokens).toBe(0);
+      expect(s.totalPromptTokens).toBe(0);
+    }
+  });
+
+  it("a conflicting positive read count, or write count: unmeasured in both orders", () => {
+    const sparseRead = { cache_read_input_tokens: 5_000, output_tokens: 1_000 };
+    const sparseWrite = { input_tokens: 1_000, cache_creation_input_tokens: 7_000, output_tokens: 1_000 };
+    for (const sparse of [sparseRead, sparseWrite]) {
+      for (const order of permutations([measured, sparse])) {
+        const s = claudeOf(order);
+        expect(s.requests).toBe(0);
+        expect(s.unmeasuredRequests).toBe(1);
+        expect(s.outputTokens).toBe(0);
+      }
+    }
+  });
+
+  it("the contradiction is sticky: an agreeing copy does not bring the measurement back, in any order", () => {
+    const sparse = { input_tokens: 20_000, output_tokens: 1_000 };
+    for (const order of permutations([measured, sparse, { ...measured, output_tokens: 12 }])) {
+      const s = claudeOf(order);
+      expect(s.requests).toBe(0);
+      expect(s.unmeasuredRequests).toBe(1);
+    }
+  });
+
+  it("two sparse copies that contradict each other leave the request unmeasured whatever comes later", () => {
+    const one = { input_tokens: 20_000, output_tokens: 1 };
+    const two = { input_tokens: 1_000, output_tokens: 2 };
+    for (const order of permutations([one, two, measured])) {
+      const s = claudeOf(order);
+      expect(s.requests).toBe(0);
+      expect(s.unmeasuredRequests).toBe(1);
+    }
+  });
+
+  it("a sparse copy that agrees on what it reports still carries the final output", () => {
+    const agreeing = [
+      { input_tokens: 1_000, output_tokens: 1_000 },
+      { input_tokens: 1_000, cache_read_input_tokens: 9_000, output_tokens: 1_000 },
+      { cache_creation_input_tokens: 4_000, output_tokens: 1_000 },
+    ];
+    for (const sparse of agreeing) {
+      for (const order of permutations([measured, sparse])) {
+        const s = claudeOf(order);
+        expect(s.requests).toBe(1);
+        expect(s.outputTokens).toBe(1_000);
+        expect(s.totalPromptTokens).toBe(14_000);
+      }
+    }
+  });
+
+  it("output-only copies and zero placeholders are not evidence against the measured copy", () => {
+    const placeholders = [
+      { output_tokens: 1_000 },
+      { input_tokens: 0, output_tokens: 1_000 },
+      { input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 1_000 },
+    ];
+    for (const sparse of placeholders) {
+      for (const order of permutations([measured, sparse])) {
+        const s = claudeOf(order);
+        expect(s.requests).toBe(1);
+        expect(s.outputTokens).toBe(1_000);
+        expect(s.totalPromptTokens).toBe(14_000);
+      }
+    }
+  });
+});
+
+describe("T03: Codex copies without a cache-read count", () => {
+  const codexDir = (lines: string[]) => logDir(lines);
+  const ctx = JSON.stringify({ type: "turn_context", timestamp: at(0), payload: { model: "gpt-5.4" } });
+  const count = (i: number, last: Record<string, unknown>) =>
+    JSON.stringify({
+      type: "event_msg", timestamp: at(i),
+      payload: { type: "token_count", info: { last_token_usage: last, total_token_usage: { input_tokens: 50_000, cached_input_tokens: 40_000, output_tokens: 900, total_tokens: 50_900 } } },
+    });
+  const codexOf = (lines: string[]) => auditLocalLogs({ path: codexDir(lines), minPromptTokens: 1_000 }).sources.find((x) => x.source === "codex")!;
+  const full = { input_tokens: 12_000, cached_input_tokens: 10_000, output_tokens: 30 };
+
+  it("a copy naming another prompt size contradicts the measured one, in both orders", () => {
+    const sparse = { input_tokens: 30_000, output_tokens: 500 };
+    for (const order of permutations([full, sparse])) {
+      const s = codexOf([ctx, ...order.map((u, i) => count(i + 1, u))]);
+      expect(s.requests).toBe(0);
+      expect(s.unmeasuredRequests).toBe(1);
+      expect(s.outputTokens).toBe(0);
+    }
+  });
+
+  it("a copy naming the same prompt size carries the final output", () => {
+    const sparse = { input_tokens: 12_000, output_tokens: 500 };
+    for (const order of permutations([full, sparse])) {
+      const s = codexOf([ctx, ...order.map((u, i) => count(i + 1, u))]);
+      expect(s.requests).toBe(1);
+      expect(s.outputTokens).toBe(500);
+      expect(s.totalPromptTokens).toBe(12_000);
+    }
+  });
+});

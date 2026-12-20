@@ -292,6 +292,34 @@ function optNum(v: unknown): number | undefined {
   return typeof v === "number" && Number.isFinite(v) ? v : undefined;
 }
 
+/**
+ * Prompt counters a copy that could not be measured still reported, positive values only: a zero in
+ * such a copy is a placeholder, not a count. They are checked against the request's other copies
+ * before its output is taken from this one (T03).
+ */
+interface PromptEvidence {
+  inputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  /** Codex: the whole prompt (its input_tokens holds reads and writes too). */
+  totalPromptTokens?: number;
+}
+const EVIDENCE_KEYS = ["inputTokens", "cacheReadTokens", "cacheWriteTokens", "totalPromptTokens"] as const;
+
+function promptEvidence(counters: PromptEvidence): PromptEvidence | undefined {
+  const out: PromptEvidence = {};
+  for (const k of EVIDENCE_KEYS) {
+    const v = counters[k];
+    if (v !== undefined && v > 0) out[k] = v;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/** Two copies of one request name different values for the same prompt counter. */
+function evidenceConflicts(a: PromptEvidence | undefined, b: PromptEvidence | undefined): boolean {
+  return a !== undefined && b !== undefined && EVIDENCE_KEYS.some((k) => a[k] !== undefined && b[k] !== undefined && a[k] !== b[k]);
+}
+
 /** Where a request without enough cache counters sat in its stream (it bounds the comparisons around it). */
 interface UnmeasuredMarker {
   timestampMs: number;
@@ -308,6 +336,8 @@ interface UnmeasuredMarker {
    * final output; it is never reported for an unmeasured request on its own (F03).
    */
   outputTokens?: number;
+  /** What the request's unmeasured copies reported about its prompt (see PromptEvidence). */
+  reported?: PromptEvidence;
 }
 
 /**
@@ -389,24 +419,29 @@ function reconcileCopies(a: NormalizedLogRow, b: Omit<NormalizedLogRow, "ordinal
  */
 function settleSplits(out: SourceRows): void {
   for (const [key, row] of out.rows) {
-    if (!row.splitUnwitnessed) continue;
-    out.rows.delete(key);
-    out.unmeasured.set(key, {
-      timestampMs: row.timestampMs,
-      streamKey: row.streamKey,
-      model: row.model,
-      ordinal: row.ordinal,
-      contradictory: true,
-      outputTokens: row.outputTokens,
-      ...(row.modelConflict ? { modelConflict: true } : {}),
-    });
+    if (row.splitUnwitnessed) markContradictory(out, key, row);
   }
+}
+
+/** Make a measured request unmeasured for good: its copies contradict each other. */
+function markContradictory(out: SourceRows, key: string, row: NormalizedLogRow): void {
+  out.rows.delete(key);
+  out.unmeasured.set(key, {
+    timestampMs: row.timestampMs,
+    streamKey: row.streamKey,
+    model: row.model,
+    ordinal: row.ordinal,
+    contradictory: true,
+    outputTokens: row.outputTokens,
+    ...(row.modelConflict ? { modelConflict: true } : {}),
+  });
 }
 
 /**
  * Record a measured copy of a request. It keeps the time and order the request was first seen with
  * (D04) and the model by mergeModel(). A second measured copy is reconciled with the first counter
- * by counter (reconcileCopies); contradictory copies make the request unmeasured (R12, F03).
+ * by counter (reconcileCopies); contradictory copies make the request unmeasured (R12, F03), and so
+ * does a prompt counter an earlier unmeasured copy reported differently (T03).
  */
 function putMeasured(out: SourceRows, key: string, row: Omit<NormalizedLogRow, "ordinal">, modelFromContext: boolean): void {
   const prev = out.rows.get(key);
@@ -417,8 +452,8 @@ function putMeasured(out: SourceRows, key: string, row: Omit<NormalizedLogRow, "
   const timestampMs = first?.timestampMs ?? row.timestampMs;
   const flags = conflict ? { modelConflict: true } : {};
   const outputTokens = Math.max(row.outputTokens, prev?.outputTokens ?? 0, marker?.outputTokens ?? 0);
-  if (marker?.contradictory) {
-    Object.assign(marker, { model, outputTokens }, flags);
+  if (marker && (marker.contradictory || evidenceConflicts(marker.reported, row))) {
+    Object.assign(marker, { model, outputTokens, contradictory: true }, flags);
     return;
   }
   if (prev) {
@@ -438,8 +473,9 @@ function putMeasured(out: SourceRows, key: string, row: Omit<NormalizedLogRow, "
 /**
  * Record an unmeasured copy of a request, unless some copy of it is already known. Its output count
  * still reaches the known copy: the final output of a measured request (F03). A copy whose own
- * counters contradict each other (marker.contradictory) leaves the request unmeasured whatever
- * its other copies say, in either order (N10).
+ * counters contradict each other (marker.contradictory), or that reports a prompt counter another
+ * copy reported differently (T03), leaves the request unmeasured whatever its other copies say, in
+ * either order (N10).
  */
 function putUnmeasured(out: SourceRows, key: string, marker: Omit<UnmeasuredMarker, "ordinal">, modelFromContext: boolean): void {
   const known = out.rows.get(key) ?? out.unmeasured.get(key);
@@ -451,22 +487,13 @@ function putUnmeasured(out: SourceRows, key: string, marker: Omit<UnmeasuredMark
       known.model = m.model;
       if (m.conflict) known.modelConflict = true;
     }
-    if (marker.contradictory) {
-      const row = out.rows.get(key);
-      if (!row) {
-        (known as UnmeasuredMarker).contradictory = true;
-        return;
-      }
-      out.rows.delete(key);
-      out.unmeasured.set(key, {
-        timestampMs: row.timestampMs,
-        streamKey: row.streamKey,
-        model: row.model,
-        ordinal: row.ordinal,
-        contradictory: true,
-        outputTokens: row.outputTokens,
-        ...(row.modelConflict ? { modelConflict: true } : {}),
-      });
+    const row = out.rows.get(key);
+    const earlier = row ? undefined : (known as UnmeasuredMarker);
+    if (marker.contradictory || evidenceConflicts(marker.reported, row ?? earlier?.reported)) {
+      if (row) markContradictory(out, key, row);
+      else earlier!.contradictory = true;
+    } else if (earlier && marker.reported) {
+      earlier.reported = { ...earlier.reported, ...marker.reported };
     }
     return;
   }
@@ -518,7 +545,14 @@ function parseClaudeFile(out: SourceRows, scan: ScanState, logFile: LogFile): vo
       if (optNum(usage.cache_read_input_tokens) === undefined || !writeMeasured || optNum(usage.input_tokens) === undefined) {
         const any =
           num(usage.input_tokens) + num(usage.cache_read_input_tokens) + num(aggregate) + num(w5) + num(w1) + num(usage.output_tokens);
-        if (any > 0) putUnmeasured(out, dedupeKey, { timestampMs: ts, streamKey, model, outputTokens: num(usage.output_tokens) }, false);
+        if (any > 0) {
+          const reported = promptEvidence({
+            inputTokens: optNum(usage.input_tokens),
+            cacheReadTokens: optNum(usage.cache_read_input_tokens),
+            cacheWriteTokens: aggregate,
+          });
+          putUnmeasured(out, dedupeKey, { timestampMs: ts, streamKey, model, outputTokens: num(usage.output_tokens), reported }, false);
+        }
         continue;
       }
       const cr = num(usage.cache_read_input_tokens);
@@ -599,7 +633,8 @@ function parseCodexFile(out: SourceRows, scan: ScanState, logFile: LogFile): voi
       const dedupeKey = `${file}::${num(tot.input_tokens)}:${num(tot.cached_input_tokens)}:${num(tot.output_tokens)}:${num(tot.total_tokens)}`;
       if (optNum(last.cached_input_tokens) === undefined) {
         // No cache-read counter: the hit rate and any loss are unknown, not 0.
-        putUnmeasured(out, dedupeKey, { timestampMs: ts, streamKey: file, model: currentModel, outputTokens: num(last.output_tokens) }, true);
+        const reported = promptEvidence({ totalPromptTokens: prompt });
+        putUnmeasured(out, dedupeKey, { timestampMs: ts, streamKey: file, model: currentModel, outputTokens: num(last.output_tokens), reported }, true);
         continue;
       }
 
