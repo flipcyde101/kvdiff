@@ -93,6 +93,9 @@ describe("prune CLI (H7)", () => {
         { encoding: "utf8" }
       );
       expect(out).toMatch(/Cleared 5 stored request bodies/);
+      // N6: body removals and excerpt clearing are reported separately
+      expect(out).toMatch(/- \S+: bodies of turns \d/);
+      expect(out).toMatch(/Diagnosis excerpts cleared: \d+ turn\(s\), counting turns that keep their own body/);
       expect(bodyMap(dbPath, "fresh")).toEqual({ 1: true, 2: true, 3: true });
       expect(bodyMap(dbPath, "revived")[3]).toBe(true);
     });
@@ -102,6 +105,7 @@ describe("prune CLI (H7)", () => {
       expect(help).toContain("--dry-run");
       expect(help).toMatch(/--keep.*requires --bodies-only/);
       expect(help).toMatch(/latest turn/i);
+      expect(help).toMatch(/in any turn that used it as its baseline, which can be a turn that KEEPS its own body/);
     });
   });
 });

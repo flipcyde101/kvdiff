@@ -253,6 +253,9 @@ Prune rules:
       Clears stored request bodies; turns, usage and diagnoses stay. A body is cleared only when it
       is outside the newest <n> stored bodies of its session (default 2; turns without a stored
       body are not counted) AND, if --older-than is given, its turn is older than <dur>.
+      For privacy, the diagnosis excerpts cut from a cleared body are cleared too: in that turn and
+      in any turn that used it as its baseline, which can be a turn that KEEPS its own body. The
+      excerpt count is reported separately from the body list (offsets, paths and summaries stay).
   Rejected before the database is opened: --keep without --bodies-only, and --keep, --bodies-only,
   --older-than or --dry-run with any command other than prune.
   Add --dry-run to preview. Every run reports what changed; add --json for a structured result.
@@ -688,12 +691,15 @@ function runPrune(store: KvStore, args: ParsedArgs): void {
     const age = cutoffMs !== undefined ? `, turns before ${new Date(cutoffMs).toISOString()}` : "";
     console.log(
       `${dryRun ? `${prefix} clear` : `${prefix} Cleared`} ${res.bodiesCleared} stored request bodies across ${res.sessions.length} sessions ` +
-        `(keeping the newest ${args.keepRecentBodies} stored per session${age}), and ${res.excerptsCleared} diagnosis excerpts ` +
-        `cut from bodies no longer stored. ${tail}`
+        `(keeping the newest ${args.keepRecentBodies} stored per session${age}). ${tail}`
     );
     for (const s of res.sessions) {
-      console.log(`  - ${s.sessionId}: turns ${s.turnIndexes.join(", ")}`);
+      console.log(`  - ${s.sessionId}: bodies of turns ${s.turnIndexes.join(", ")}`);
     }
+    console.log(
+      `  Diagnosis excerpts ${dryRun ? "to clear" : "cleared"}: ${res.excerptsCleared} turn(s), counting turns that keep their ` +
+        `own body but used a cleared body as their baseline (offsets, paths and summaries stay).`
+    );
     return;
   }
 
