@@ -215,9 +215,10 @@ describe("H4: baseline candidates are constrained by provider, key and history c
       const dbPath = join(dir, "kv.db");
       const store = new KvStore(dbPath);
       seed(store, "inj", 1, "openai", { model: "gpt-5", messages: [{ role: "user", content: "A" }] });
-      seed(store, "inj", 2, "openai", { model: "gpt-5", messages: [{ role: "user", content: "B" }] });
+      seed(store, "inj", 2, "openai", { model: "gpt-5", prompt_cache_key: "client-key", messages: [{ role: "user", content: "B" }] });
       store.close();
-      // Simulate a database written by a build that recorded the injected key as identity.
+      // Simulate a database written by a build that recorded the injected key as identity (the
+      // reopen recomputes every fingerprint from the stored bodies, see SCHEMA_VERSION).
       const raw = new DatabaseSync(dbPath);
       raw.exec("UPDATE turns SET explicit_key = 'kvdiff-inj', healed = 1; PRAGMA user_version = 0;");
       raw.exec("UPDATE turns SET explicit_key = 'client-key' WHERE turn_index = 2;");

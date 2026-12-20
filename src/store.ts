@@ -56,10 +56,16 @@ const ANCESTRY_CANDIDATES = 64;
 /** Pages read before the search is reported as truncated (no reliable comparison). */
 const ANCESTRY_MAX_PAGES = 32;
 /**
- * Schema version this build writes (PRAGMA user_version). 4: per-row cost version (cost_version).
- * 5: indexed excerpt provenance (excerpt_unverified), backfilled once over every row (H5).
+ * Schema version this build writes (PRAGMA user_version): 6, the kvdiff 0.2.0 schema. The released
+ * builds (0.1.0 to 0.1.2) never set it (0). Versions 1 to 5 were written only by unreleased 0.2
+ * development builds, so there is no per-version upgrade chain: a database below 6 has every derived
+ * field (fingerprints and history hashes, prices, losses, hit rates, legacy compaction downgrades,
+ * quarantine, excerpt provenance) recomputed once from its stored bodies, usage and diagnoses, by
+ * the same passes a 0.1.x database gets. Those passes are a fixed point over their own output, so a
+ * development build's settled rows (including what an earlier migration already transformed) end
+ * up exactly as a 0.1.x upgrade leaves them.
  */
-const SCHEMA_VERSION = 5;
+const SCHEMA_VERSION = 6;
 /**
  * Cost and measurement semantics a row was written with (cost_version), versioned apart from the
  * fingerprint: the current dated rate table, failed generations unmeasured, losses only with token
@@ -362,6 +368,7 @@ const UNREADABLE_DIAGNOSIS = {
 interface RepriceRow {
   id: number;
   session_id: string;
+  turn_index: number;
   status_code: number;
   provider: string;
   model: string;
@@ -376,6 +383,8 @@ interface RepriceRow {
 
 /** Kinds that record no loss: a stored $0 on them is an explicit zero. */
 const NO_LOSS_KINDS: ReadonlySet<string> = new Set(["NONE", "FIRST_TURN", "USAGE_UNAVAILABLE", "PREFIX_TOO_SHORT"]);
+/** How the cost pass's downgrade of a legacy compaction opens its summary (also recognized on reopen). */
+const LEGACY_COMPACTION_SUMMARY = "Recorded by an earlier kvdiff build as a context compaction";
 
 export interface KvStoreOptions {
   /**
@@ -560,17 +569,19 @@ export class KvStore {
         WHERE length(raw_request_body) = 0 AND COALESCE(length(raw_request_body_gz), 0) = 0;
     `);
     const version = Number((this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version);
-    if (version < 1) {
+    if (version < SCHEMA_VERSION) {
       // Older builds stored the key --heal-cache-key injected (kvdiff-<session>) as the conversation's
       // explicit key, which made every turn of the session one "conversation". Only client-supplied
       // keys identify a conversation.
       this.db.exec("UPDATE turns SET explicit_key = NULL WHERE healed = 1 AND explicit_key = 'kvdiff-' || session_id;");
+      // Collapsed chain (see SCHEMA_VERSION): every row a development build settled is re-evaluated
+      // from its stored data by the passes below, like a 0.1.x row.
+      this.db.exec("UPDATE turns SET fp_version = NULL, cost_version = NULL WHERE fp_version IS NOT NULL OR cost_version IS NOT NULL;");
     }
     this.quarantineUnreadableRows();
-    // Once per database (H5): rows any earlier build settled (fp_version set, no provenance marker,
-    // e.g. by the previous 0.2 build) get their excerpt provenance too, and lose excerpts whose
-    // possible source body is already gone.
-    if (version < 5) this.backfillExcerptProvenance();
+    // Once per database (H5): rows any earlier build settled get their excerpt provenance too, and
+    // lose excerpts whose possible source body is already gone.
+    if (version < SCHEMA_VERSION) this.backfillExcerptProvenance();
     this.scrubOlderRowsExcerpts();
     // Every open, not once: an older build can keep writing rows with its own algorithm into a
     // migrated database, and those rows must be comparable with the ones this build writes.
@@ -680,7 +691,7 @@ export class KvStore {
    */
   private repriceOlderRows(): void {
     const select = this.db.prepare(`
-      SELECT id, session_id, provider, model, status_code, usage_json, diagnosis_json, timestamp_ms, request_started_ms, generation_status,
+      SELECT id, session_id, turn_index, provider, model, status_code, usage_json, diagnosis_json, timestamp_ms, request_started_ms, generation_status,
         cost_status, cache_ttl_max_ms
       FROM turns WHERE cost_version IS NULL AND id > ? ORDER BY id LIMIT ${MIGRATION_BATCH}
     `);
@@ -747,8 +758,14 @@ export class KvStore {
     }
     const known = isCostAvailable(status);
 
-    // A compaction recorded under the earlier rule (no confidence) is an ordinary miss now.
-    const downgrade = diagnosis.kind === "COMPACTED" && diagnosis.compaction?.confidence === undefined;
+    // A compaction recorded under the earlier rule (no confidence) is an ordinary miss now. One an
+    // earlier pass already downgraded (its summary says so) is rebuilt the same way, so the pass is a
+    // fixed point and a development build's unbounded downgrade loss is bounded too (D02).
+    const downgrade =
+      (diagnosis.kind === "COMPACTED" && diagnosis.compaction?.confidence === undefined) ||
+      (diagnosis.kind === "HISTORY_MUTATED" &&
+        typeof diagnosis.summary === "string" &&
+        diagnosis.summary.startsWith(LEGACY_COMPACTION_SUMMARY));
     const kind = downgrade ? "HISTORY_MUTATED" : (diagnosis.kind ?? "UNKNOWN");
     // Only a measurement backs a loss figure, a zero included (N02): an unmeasured turn's $0 is unknown.
     const measuredUsage = usage !== null && complete && cacheMeasured(usage) && kind !== "USAGE_UNAVAILABLE";
@@ -783,20 +800,24 @@ export class KvStore {
     // Persist a prompt total rebuilt from the four counters (R08), the effective size (N05) and an
     // inferred unreported write (N06). The row was read inside this transaction and usage is never
     // pruned, so the rewrite loses nothing.
+    // The effective size is recomputed from the counters: a stale one an earlier build stored is replaced.
     const effective = usage ? withEffectivePrompt(usage).effectivePromptTokens : undefined;
-    const usagePatch =
-      usage && (totalSynthesized || effective !== undefined || writeInferred)
-        ? JSON.stringify({
-            ...parseObject(r.usage_json),
-            ...(totalSynthesized ? { totalPromptTokens: usage.totalPromptTokens } : {}),
-            ...(effective !== undefined ? { effectivePromptTokens: effective } : {}),
-            ...(writeInferred ? { cacheWriteImplied: true } : {}),
-          })
-        : null;
-    // The hit rate is the share of the effective prompt read from cache: a larger reconciled prompt
-    // lowers the stored per-turn rate (N05).
+    let usagePatch: string | null = null;
+    if (usage) {
+      const { effectivePromptTokens: _stale, ...storedUsage } = parseObject(r.usage_json) ?? {};
+      const patched = JSON.stringify({
+        ...storedUsage,
+        ...(totalSynthesized ? { totalPromptTokens: usage.totalPromptTokens } : {}),
+        ...(effective !== undefined ? { effectivePromptTokens: effective } : {}),
+        ...(writeInferred ? { cacheWriteImplied: true } : {}),
+      });
+      if (patched !== r.usage_json) usagePatch = patched;
+    }
+    // The hit rate is the share of the effective (billed) prompt read from cache, recomputed for every
+    // measured row, so a reconciled prompt or a rate an earlier build stored never survives (N05).
+    const billedPrompt = usage ? effectivePromptTokens({ ...usage, effectivePromptTokens: undefined }) : 0;
     const hitRate =
-      usage && effective !== undefined && cacheMeasured(usage) ? Math.min(1, usage.cacheReadTokens / effective) : null;
+      usage && cacheMeasured(usage) && billedPrompt > 0 ? Math.min(1, Math.max(0, usage.cacheReadTokens / billedPrompt)) : null;
     const sets: string[] = ["'$.wastedUsd', ?"];
     const params: Array<string | number | null> = [wastedUsd];
     if (hitRate !== null) {
@@ -817,7 +838,7 @@ export class KvStore {
       // The old explanation (its advice and dollar figures) is replaced, not appended to.
       const prevIndex = diagnosis.prevTurnIndex;
       params.push(
-        "Recorded by an earlier kvdiff build as a context compaction under a rule that also matched ordinary edits, " +
+        `${LEGACY_COMPACTION_SUMMARY} under a rule that also matched ordinary edits, ` +
           "so it is counted as an ordinary history change. " +
           (lost !== null && lost !== undefined && baseline !== null
             ? `Re-read ${Math.round(lost).toLocaleString("en-US")} of ${Math.round(baseline.promptTokens).toLocaleString("en-US")} ` +
@@ -1632,23 +1653,30 @@ export class KvStore {
       .run(JSON.stringify(UNREADABLE_DIAGNOSIS));
     // Unreadable usage is no measurement (D03): the turn is USAGE_UNAVAILABLE everywhere (indexed kind,
     // diagnosis, money, hit rate), so it is never a break or a comparison baseline. What the older build
-    // diagnosed is kept beside it for reference.
+    // diagnosed is kept beside it for reference. Usage that says it is unavailable (an earlier
+    // quarantine, or a build that kept the old kind) gets the same treatment, so the pass is a fixed point.
+    const unavailable = `(CASE WHEN json_valid(usage_json) AND json_type(usage_json) = 'object'
+      THEN json_extract(usage_json, '$.usageAvailable') END) = 0`;
     this.db
       .prepare(`
-        UPDATE turns SET usage_json = '{"usageAvailable":false}', cost_status = 'unmeasured', cost_usd = 0,
+        UPDATE turns SET usage_json = CASE WHEN ${notObject("usage_json")} THEN '{"usageAvailable":false}' ELSE usage_json END,
+          cost_status = 'unmeasured', cost_usd = 0,
           break_kind = 'USAGE_UNAVAILABLE', wasted_usd = 0, cache_hit_rate = 0,
           diagnosis_json = json_remove(
             json_set(diagnosis_json,
               '$.quarantinedKind', COALESCE(json_extract(diagnosis_json, '$.quarantinedKind'), json_extract(diagnosis_json, '$.kind')),
               '$.quarantinedSummary', COALESCE(json_extract(diagnosis_json, '$.quarantinedSummary'), json_extract(diagnosis_json, '$.summary'), ''),
               '$.kind', 'USAGE_UNAVAILABLE',
-              '$.summary', ?,
+              '$.summary', CASE WHEN ${notObject("usage_json")} THEN ? ELSE ? END,
               '$.wastedUsd', json('null'),
               '$.cacheHitRate', json('null')),
             '$.wastedTokens', '$.wastedMs', '$.compaction')
-        WHERE cost_version IS NULL AND ${notObject("usage_json")}
+        WHERE cost_version IS NULL AND (${notObject("usage_json")} OR (${unavailable} AND break_kind != 'USAGE_UNAVAILABLE'))
       `)
-      .run("The usage an earlier kvdiff build stored for this turn could not be read, so its cache use and cost are unmeasured.");
+      .run(
+        "The usage an earlier kvdiff build stored for this turn could not be read, so its cache use and cost are unmeasured.",
+        "No usage was measured for this turn, so its cache use and cost are unmeasured."
+      );
   }
 
   /** Excerpts cut from a body that is no longer stored: the turn's own, its baseline's, or (no baseline recorded) any in the session. */
@@ -1667,7 +1695,7 @@ export class KvStore {
   )`;
 
   /**
-   * One pass over every row, once per database (user_version < 5): excerpts whose source body is
+   * One pass over every row, once per database (user_version below SCHEMA_VERSION): excerpts whose source body is
    * already gone are cleared, and the remaining diagnoses without a recorded baseline are marked
    * unverified (JSON marker and indexed column), whichever build settled them (H5).
    */
