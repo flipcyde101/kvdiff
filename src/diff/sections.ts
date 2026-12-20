@@ -103,6 +103,11 @@ function leadingSystemCount(arr: unknown): number {
   return count;
 }
 
+/** A Responses API continuation: a non-empty previous_response_id. */
+function continuesResponse(obj: Record<string, unknown>): boolean {
+  return typeof obj.previous_response_id === "string" && obj.previous_response_id.length > 0;
+}
+
 function cacheSections(
   provider: ProviderKind,
   prevObj: Record<string, unknown>,
@@ -140,15 +145,20 @@ function cacheSections(
 
   if ("input" in currObj || "instructions" in currObj || "input" in prevObj || "instructions" in prevObj) {
     const sections: Section[] = [{ type: "fixed", section: "system", path: ["instructions"] }];
+    // With previous_response_id the server keeps the earlier input items, leading system and
+    // developer items included, and the body carries only new ones: when either request is such a
+    // continuation their `input` arrays are not two versions of one history, so only
+    // `instructions` and `tools`, which every request sends in full, are compared (N11).
+    if (continuesResponse(prevObj) || continuesResponse(currObj)) {
+      sections.push({ type: "fixed", section: "tools", path: ["tools"] });
+      return sections;
+    }
     const sysCount = Math.max(leadingSystemCount(prevObj.input), leadingSystemCount(currObj.input));
     for (let i = 0; i < sysCount; i++) {
       sections.push({ type: "fixed", section: "system", path: ["input", i] });
     }
     sections.push({ type: "fixed", section: "tools", path: ["tools"] });
-    // With previous_response_id the server keeps the history; the body only carries the new turn.
-    if (typeof currObj.previous_response_id !== "string") {
-      sections.push({ type: "history", path: ["input"], startIndex: sysCount });
-    }
+    sections.push({ type: "history", path: ["input"], startIndex: sysCount });
     return sections;
   }
 
