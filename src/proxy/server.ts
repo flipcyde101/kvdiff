@@ -24,7 +24,6 @@ import { extractGeminiModel } from "../providers/gemini.js";
 import { cacheTtlMs, cacheTtlPolicy, diagnoseCacheBreak } from "../diff/diagnose.js";
 import { extractConversationFingerprint } from "../diff/thread.js";
 import { acceptsPromptCacheKey, healOperationForRoute, healRequestPayload } from "../heal/canonicalize.js";
-import { estimateCost } from "../pricing.js";
 import { createUsageAccumulator, StreamingUsageSseParser } from "./sse.js";
 import { extractResponseId } from "../providers/response-id.js";
 import {
@@ -1495,10 +1494,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
                     currRequestStartMs: startedAt,
                     prevBodyUnavailable,
                   });
-                  const { costUsd } = estimateCost(model, usage, prevTurn?.usage.totalPromptTokens ?? 0, {
-                    provider,
-                    ttl1h,
-                  });
+                  // No cost here: the store prices the turn at requestStartedMs (see NewTurn).
                   return {
                     sessionId,
                     turnIndex,
@@ -1514,7 +1510,6 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
                     healed,
                     healChanges,
                     usage,
-                    costUsd,
                     diagnosis,
                     generationStatus,
                     rawRequestBody: rawBodyStr,

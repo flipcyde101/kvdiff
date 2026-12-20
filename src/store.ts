@@ -189,6 +189,15 @@ interface RawSessionAggRow {
   uncached_input_cost_usd: number | null;
 }
 
+/**
+ * A turn to record. The store prices it: cost, cost status and uncertainty flags all come from one
+ * estimate at the request start, so the proxy, the store and `report` agree. `costUsd` is only an
+ * override for synthetic data (tests); live recording and the demo leave it unset.
+ */
+export type NewTurn = Omit<TurnRecord, "id" | "costUsd" | "costStatus" | "costUncertainReasons"> & {
+  costUsd?: number | null;
+};
+
 export interface PruneSessionsResult {
   dryRun: boolean;
   sessionsDeleted: number;
@@ -702,7 +711,7 @@ export class KvStore {
   }
 
   recordTurn(
-    turn: Omit<TurnRecord, "id">,
+    turn: NewTurn,
     fingerprint?: ConversationFingerprint,
     options?: { storeBody?: boolean; ttl1h?: boolean }
   ): TurnRecord {
@@ -827,7 +836,7 @@ export class KvStore {
     sessionId: string,
     provider: ProviderKind,
     fingerprint: ConversationFingerprint,
-    buildTurn: (prevTurn: TurnRecord | null, turnIndex: number) => Omit<TurnRecord, "id">,
+    buildTurn: (prevTurn: TurnRecord | null, turnIndex: number) => NewTurn,
     options?: { storeBody?: boolean; ttl1h?: boolean; requestStartedMs?: number }
   ): TurnRecord {
     this.db.exec("BEGIN IMMEDIATE");

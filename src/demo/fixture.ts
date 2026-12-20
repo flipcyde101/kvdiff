@@ -2,7 +2,6 @@ import type { KvStore } from "../store.js";
 import type { TokenUsage } from "../types.js";
 import { diagnoseCacheBreak } from "../diff/diagnose.js";
 import { healRequestPayload } from "../heal/canonicalize.js";
-import { estimateCost } from "../pricing.js";
 
 function buildMcpTools(shuffled: boolean): Array<Record<string, unknown>> {
   const baseTools = [
@@ -161,7 +160,6 @@ export function seedDemoSession(store: KvStore): string {
       currTimestampMs: ts,
       currUsage: usage,
     });
-    const { costUsd } = estimateCost(model, usage, prevTurn?.usage.totalPromptTokens ?? 0);
 
     store.recordTurn({
       sessionId,
@@ -175,7 +173,6 @@ export function seedDemoSession(store: KvStore): string {
       healed,
       healChanges,
       usage,
-      costUsd,
       diagnosis,
       rawRequestBody: effectiveBody.toString("utf8"),
     });
@@ -232,7 +229,6 @@ export function seedDemoSession(store: KvStore): string {
       currTimestampMs: ts,
       currUsage: usage,
     });
-    const { costUsd } = estimateCost(gModel, usage, prevTurn?.usage.totalPromptTokens ?? 0);
 
     store.recordTurn({
       sessionId: geminiSessionId,
@@ -246,7 +242,6 @@ export function seedDemoSession(store: KvStore): string {
       healed: false,
       healChanges: [],
       usage,
-      costUsd,
       diagnosis,
       rawRequestBody: gBody.toString("utf8"),
     });
