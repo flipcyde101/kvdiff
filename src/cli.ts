@@ -599,7 +599,9 @@ export function formatSessionSpend(
 export function formatSessionWasted(s: Pick<SessionSummary, "knownWastedUsd" | "unpricedWasteTurnCount">): string {
   const unknown = s.unpricedWasteTurnCount;
   if (s.knownWastedUsd === null) return unknown > 0 ? `price unknown (${plural(unknown, "miss", "misses")})` : "n/a";
-  const known = `-$${s.knownWastedUsd.toFixed(4)}`;
+  // A loss is shown as negative; nothing lost (or less than four places show) has no sign.
+  const shown = s.knownWastedUsd.toFixed(4);
+  const known = Number(shown) === 0 ? `$${shown.replace(/^-/, "")}` : `-$${shown}`;
   return unknown > 0 ? `${known} known + ${plural(unknown, "unpriced miss", "unpriced misses")}` : known;
 }
 
