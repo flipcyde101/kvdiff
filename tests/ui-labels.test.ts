@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
   KIND_LABEL,
+  compactionCountLabel,
   costBreakdownLabel,
   costLabel,
   generationLabel,
@@ -255,5 +256,13 @@ describe("N5: incomplete generations", () => {
     expect(costLabel(failed("provider_error"))).toBe("~$0.0100 lost");
     expect(turnCostLabel(failed("unterminated"))).toEqual({ text: "$0.0200", note: "partial usage, generation incomplete" });
     expect(hitLabel(failed("complete"))).toEqual({ text: "40%", tone: "hot" });
+  });
+});
+
+describe("COMPACTED in the session header", () => {
+  it("counts compactions apart from breaks, in neutral words", () => {
+    expect(compactionCountLabel(0)).toBeNull();
+    expect(compactionCountLabel(1)).toBe("1 context compaction (expected)");
+    expect(compactionCountLabel(3)).toBe("3 context compactions (expected)");
   });
 });

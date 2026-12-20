@@ -20,6 +20,7 @@ import {
 } from "./sessionTurns.js";
 import {
   KIND_LABEL,
+  compactionCountLabel,
   costBreakdownLabel,
   costLabel,
   formatSeconds,
@@ -280,6 +281,7 @@ export function App() {
   const wasted = activeSession ? sessionWastedLabel(activeSession) : null;
   const spend = activeSession ? sessionSpendLabel(activeSession) : null;
   const breakdown = activeSession ? costBreakdownLabel(activeSession) : null;
+  const compactions = activeSession ? compactionCountLabel(activeSession.compactionCount ?? 0) : null;
 
   return (
     <div class="shell">
@@ -324,6 +326,7 @@ export function App() {
               ) : (
                 "no cache breaks"
               )}
+              {compactions && <> · {compactions}</>}
               {(activeSession.knownWastedUsd ?? 0) > 0 && (
                 <>
                   {" "}
@@ -409,6 +412,7 @@ export function App() {
             <span class="stat-label">Cache breaks</span>
             <span class="stat-value">{activeSession.breakCount}</span>
             <span class="stat-note">Turns that re-sent a cached prefix</span>
+            {compactions && <span class="stat-note">Not counted: {compactions}</span>}
           </div>
           <div class="stat">
             <span class="stat-label">Session spend</span>

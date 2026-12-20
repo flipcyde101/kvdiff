@@ -59,6 +59,12 @@ export function isIncompleteTurn(t: TurnSummary): boolean {
   return generationLabel(t) !== null;
 }
 
+/** Session compactions, counted apart from breaks: an expected one-time re-cache each. */
+export function compactionCountLabel(count: number): string | null {
+  if (count <= 0) return null;
+  return `${count} context ${count === 1 ? "compaction" : "compactions"} (expected)`;
+}
+
 export function formatUsd(n: number): string {
   return `$${n.toFixed(n >= 1 ? 2 : 4)}`;
 }
