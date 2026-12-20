@@ -2,17 +2,21 @@ import { useState } from "preact/hooks";
 import type { TurnSummary } from "./api.js";
 import { highlightSnippetAt } from "../../src/diff/highlight.js";
 import {
+  compactionFigures,
   diagnosisLabel,
-  formatTokens,
   generationLabel,
   hitLabel,
   inspectorHitText,
   inspectorLocation,
   isBreakTurn,
+  possibleCompactionFacts,
+  possibleCompactionNote,
   promptCountersLabel,
   snippetDiffs,
+  snippetSourceLabel,
   turnCostLabel,
   turnLossLabel,
+  usageConflictNote,
 } from "./labels.js";
 
 export { highlightSnippetAt };
@@ -35,12 +39,16 @@ export function DiffInspector({ turn }: Props) {
   const d = turn.diagnosis;
   const isBreak = isBreakTurn(turn);
   const { prev: prevDiff, curr: currDiff } = snippetDiffs(d);
-  const prevTurnLabel = typeof d.prevTurnIndex === "number" ? `Turn ${d.prevTurnIndex}` : `Turn ${turn.turnIndex - 1}`;
+  const prevTurnLabel = snippetSourceLabel(turn);
   const gen = generationLabel(turn);
   const hitCell = hitLabel(turn);
   const hit = inspectorHitText(turn);
   const cost = turnCostLabel(turn);
   const compaction = d.kind === "COMPACTED" ? d.compaction : undefined;
+  // An ordinary miss shaped like a compaction, with partial evidence: a note, not an expected re-cache.
+  const possible = possibleCompactionNote(d);
+  const possibleFacts = possibleCompactionFacts(d);
+  const conflict = usageConflictNote(turn.usage);
   const loss = turnLossLabel(turn);
   // A11: an unavailable location (or unreliable baseline) hides stray stored coordinates too.
   const where = inspectorLocation(d);
@@ -104,7 +112,10 @@ export function DiffInspector({ turn }: Props) {
         </div>
         <div class="figure">
           <dt>JSONPath</dt>
-          <dd class={where.showCoordinates && d.jsonPath !== null ? "" : "muted"}>{where.jsonPath}</dd>
+          <dd class={where.showCoordinates && d.jsonPath !== null ? "" : "muted"}>
+            {where.jsonPath}
+            {where.inferred && <span class="figure-note figure-flag">{where.inferred}</span>}
+          </dd>
         </div>
         <div class="figure">
           <dt>Byte offset</dt>
@@ -128,33 +139,43 @@ export function DiffInspector({ turn }: Props) {
             One miss per compaction is normal; only repeated misses on the turns after it are a problem.
           </p>
           <dl class="figures compaction-figures">
-            <div class="figure">
-              <dt>Messages</dt>
-              <dd>
-                {formatTokens(compaction.messagesBefore)} → {formatTokens(compaction.messagesAfter)}
-              </dd>
-            </div>
-            <div class="figure">
-              <dt>Replaced</dt>
-              <dd>
-                {formatTokens(compaction.replacedMessages)}
-                {compaction.keptMessages > 0 ? ` · ${formatTokens(compaction.keptMessages)} kept` : ""}
-              </dd>
-            </div>
-            <div class="figure">
-              <dt>Still cached</dt>
-              <dd>{formatTokens(compaction.keptPrefixTokens)} tok</dd>
-            </div>
-            <div class="figure">
-              <dt>Rewritten</dt>
-              <dd>{formatTokens(compaction.rewrittenTokens)} tok</dd>
-            </div>
-            <div class="figure">
-              <dt>One-time cost</dt>
-              <dd>{compaction.recacheUsd === null ? "Price unknown" : `$${compaction.recacheUsd.toFixed(4)}`}</dd>
-            </div>
+            {compactionFigures(compaction).map((f) => (
+              <div class="figure" key={f.label}>
+                <dt>{f.label}</dt>
+                <dd>{f.value}</dd>
+              </div>
+            ))}
           </dl>
         </section>
+      )}
+
+      {possible && possibleFacts && (
+        <section class="compaction possible" aria-label="Possible context compaction">
+          <p class="compaction-note" role="note">
+            <strong>{possible.title}:</strong> {possible.detail}
+          </p>
+          <dl class="figures compaction-figures">
+            {compactionFigures(possibleFacts).map((f) => (
+              <div class="figure" key={f.label}>
+                <dt>{f.label}</dt>
+                <dd>{f.value}</dd>
+              </div>
+            ))}
+          </dl>
+        </section>
+      )}
+
+      {conflict && (
+        <div class="gen-note conflict-note" role="note">
+          <p>
+            <strong>{conflict.title}:</strong> {conflict.detail}
+          </p>
+          <ul>
+            {conflict.rows.map((r) => (
+              <li key={r}>{r}</li>
+            ))}
+          </ul>
+        </div>
       )}
 
       {turn.healChanges.length > 0 && (

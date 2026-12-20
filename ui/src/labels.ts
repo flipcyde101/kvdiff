@@ -1,16 +1,21 @@
 import type { SessionSummary, TurnSummary } from "./api.js";
 import { highlightSnippetAt } from "../../src/diff/highlight.js";
-import type { LocationUnavailableReason, UsageCounters } from "../../src/types.js";
+import type { CompactionFacts, LocationUnavailableReason, UsageCounters } from "../../src/types.js";
 import {
+  BASELINE_INFERRED_LABEL,
   COST_UNCERTAIN_LABEL,
   costUncertainNote,
+  evidenceGapsText,
   formatTokens,
   formatUsd,
+  messageCountsText,
+  possibleCompactionFacts,
   sessionWastedLabel,
+  usageConflictLines,
 } from "../../src/report/measure-labels.js";
 
 // One formatter per figure, shared with the share reports (src/report/measure-labels.ts).
-export { COST_UNCERTAIN_LABEL, formatTokens, formatUsd, sessionWastedLabel };
+export { BASELINE_INFERRED_LABEL, COST_UNCERTAIN_LABEL, formatTokens, formatUsd, possibleCompactionFacts, sessionWastedLabel };
 
 type Kind = TurnSummary["diagnosis"]["kind"];
 
@@ -62,7 +67,85 @@ export function turnTags(t: TurnSummary): Array<{ text: string; tone: TurnTagTon
   if (t.diagnosis.kind !== "NONE") {
     tags.push({ text: diagnosisLabel(t), tone: isBreakTurn(t) ? "hot" : isCompactedTurn(t) ? "expected" : "plain" });
   }
+  if (possibleCompactionFacts(t.diagnosis)) tags.push({ text: POSSIBLE_COMPACTION_LABEL, tone: "plain" });
+  if (usageConflictLines(t.usage).length > 0) tags.push({ text: "Counters disagree", tone: "plain" });
   return tags;
+}
+
+export const POSSIBLE_COMPACTION_LABEL = "Possible compaction";
+
+/**
+ * An ordinary turn whose history is shaped like a compaction but whose evidence is partial. The
+ * turn keeps its miss accounting; a confirmed compaction (COMPACTED) has no such note.
+ */
+export function possibleCompactionNote(d: TurnSummary["diagnosis"]): { title: string; detail: string } | null {
+  const c = possibleCompactionFacts(d);
+  if (!c) return null;
+  const counts = messageCountsText(c);
+  const gaps = evidenceGapsText(c.evidenceGaps);
+  return {
+    title: POSSIBLE_COMPACTION_LABEL,
+    detail:
+      `The history is shaped like a context compaction${counts ? ` (${counts})` : ""}, but the evidence is partial` +
+      `${gaps ? `: ${gaps}` : ""}. kvdiff counts it as an ordinary miss, not an expected re-cache.`,
+  };
+}
+
+/**
+ * The inspector's compaction figures. Not cached is observed (prompt tokens not read from cache);
+ * the summary's share of it is a byte-share estimate, and the rest is new content any turn adds.
+ * Rows from before kvdiff 0.2.0 have no uncachedTokens and keep the single Rewritten figure.
+ */
+export function compactionFigures(c: CompactionFacts): Array<{ label: string; value: string }> {
+  const tok = (n: number) => `${formatTokens(n)} tok`;
+  const est = (n: number) => `~${formatTokens(n)} tok (est.)`;
+  const confirmed = c.confidence !== "possible" && c.expected !== false;
+  const figs = [
+    { label: "Messages", value: `${formatTokens(c.messagesBefore)} → ${formatTokens(c.messagesAfter)}` },
+    {
+      label: "Replaced",
+      value: `${formatTokens(c.replacedMessages)}${c.keptMessages > 0 ? ` · ${formatTokens(c.keptMessages)} kept` : ""}`,
+    },
+    { label: "Still cached", value: tok(c.keptPrefixTokens) },
+  ];
+  if (typeof c.uncachedTokens === "number") {
+    figs.push({ label: "Not cached", value: tok(c.uncachedTokens) });
+    figs.push({ label: confirmed ? "Summary re-cache" : "Summary share", value: est(c.rewrittenTokens) });
+  } else {
+    figs.push({ label: "Rewritten", value: tok(c.rewrittenTokens) });
+  }
+  if (confirmed) {
+    figs.push({ label: "One-time cost", value: c.recacheUsd === null ? "Price unknown" : `$${c.recacheUsd.toFixed(4)}` });
+  } else if (typeof c.newContentTokens === "number") {
+    figs.push({ label: "New content", value: est(c.newContentTokens) });
+  }
+  return figs;
+}
+
+/**
+ * Provider counters that contradict each other: the turn is unmeasured (no exact price or hit
+ * rate). Lists each reported and used value; null when the usage has no conflicts.
+ */
+export function usageConflictNote(u: TurnSummary["usage"]): { title: string; detail: string; rows: string[] } | null {
+  const rows = usageConflictLines(u);
+  if (rows.length === 0) return null;
+  return {
+    title: "Provider counters disagree",
+    detail:
+      "The provider's usage counters contradict each other, so this turn is unmeasured: kvdiff states no exact price or cache hit rate for it. Reported values:",
+    rows,
+  };
+}
+
+/**
+ * Where the before excerpt came from. Excerpts an older build saved without recording their
+ * baseline (excerptProvenance "unverified") are not given a guessed turn number.
+ */
+export function snippetSourceLabel(t: Pick<TurnSummary, "turnIndex" | "diagnosis">): string {
+  const d = t.diagnosis;
+  if (typeof d.prevTurnIndex === "number") return `Turn ${d.prevTurnIndex}`;
+  if (d.excerptProvenance === "unverified") return "Earlier turn (source not recorded)";
+  return `Turn ${t.turnIndex - 1}`;
 }
 
 /**
@@ -91,7 +174,10 @@ export function inspectorLocation(d: TurnSummary["diagnosis"]): {
   byteOffset: string;
   showCoordinates: boolean;
   showSnippets: boolean;
+  /** BASELINE_INFERRED_LABEL when the comparison turn is not a proven ancestor; else null. */
+  inferred: string | null;
 } {
+  const inferred = d.baselineInferred ? BASELINE_INFERRED_LABEL : null;
   const note = d.locationUnavailable
     ? locationUnavailableNote(d.locationUnavailable)
     : d.baselineUnreliable
@@ -101,9 +187,10 @@ export function inspectorLocation(d: TurnSummary["diagnosis"]): {
             "Earlier requests look like this one, but none is proven to be the turn it continues, so kvdiff did not compare bytes or treat this as a cache warm-up.",
         }
       : null;
-  if (note) return { note, jsonPath: "not comparable", byteOffset: "not comparable", showCoordinates: false, showSnippets: false };
+  if (note) return { note, jsonPath: "not comparable", byteOffset: "not comparable", showCoordinates: false, showSnippets: false, inferred };
   return {
     note: null,
+    inferred,
     jsonPath: d.jsonPath ?? "n/a",
     byteOffset: d.byteOffset !== null ? d.byteOffset.toLocaleString("en-US") : "n/a",
     showCoordinates: d.byteOffset !== null,

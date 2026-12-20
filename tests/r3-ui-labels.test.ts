@@ -76,7 +76,7 @@ describe("A11: an unavailable location hides stray stored coordinates", () => {
 
   it("an ordinary located break still shows its coordinates and excerpt", () => {
     const where = inspectorLocation(turn({}, stray).diagnosis);
-    expect(where).toEqual({ note: null, jsonPath: "$.input[3]", byteOffset: "812", showCoordinates: true, showSnippets: true });
+    expect(where).toEqual({ note: null, jsonPath: "$.input[3]", byteOffset: "812", showCoordinates: true, showSnippets: true, inferred: null });
   });
 });
 
