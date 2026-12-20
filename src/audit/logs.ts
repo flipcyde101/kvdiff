@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { estimateCost, PRICING_AS_OF } from "../pricing.js";
 import type { TokenUsage } from "../types.js";
+import { effectivePromptTokens } from "../usage.js";
 
 export type LogSourceKind = "claude" | "codex";
 
@@ -21,6 +22,8 @@ interface NormalizedLogRow {
   totalPromptTokens: number;
   /** The record has no cache-write count (Codex): writes are billed inside input, any premium is unreported. */
   cacheWriteImplied?: boolean;
+  /** Order in which the request was first seen in its source (breaks timestamp ties, R05). */
+  ordinal: number;
 }
 
 export interface LogAuditCauseSummary {
@@ -285,6 +288,9 @@ function optNum(v: unknown): number | undefined {
 interface UnmeasuredMarker {
   timestampMs: number;
   streamKey: string;
+  /** The model the request was made with, as far as its first copy says ("" when unknown, D04). */
+  model: string;
+  ordinal: number;
 }
 
 /**
@@ -295,24 +301,55 @@ interface UnmeasuredMarker {
 interface SourceRows {
   rows: Map<string, NormalizedLogRow>;
   unmeasured: Map<string, UnmeasuredMarker>;
+  /** Next first-seen ordinal. */
+  seen: number;
 }
 
 function newSourceRows(): SourceRows {
-  return { rows: new Map(), unmeasured: new Map() };
+  return { rows: new Map(), unmeasured: new Map(), seen: 0 };
 }
 
-/** Record a measured copy of a request; it keeps the time the request was first seen. */
-function putMeasured(out: SourceRows, key: string, row: NormalizedLogRow): void {
-  const firstSeen = out.rows.get(key)?.timestampMs ?? out.unmeasured.get(key)?.timestampMs;
-  if (firstSeen !== undefined) row.timestampMs = firstSeen;
+/** How many of a measured copy's counters were reported (R12): a richer copy is never replaced by a poorer one. */
+function richness(r: NormalizedLogRow): number {
+  return (r.cacheWriteImplied ? 0 : 1) + (r.cacheWrite5mTokens !== undefined ? 1 : 0) + (r.cacheWrite1hTokens !== undefined ? 1 : 0);
+}
+
+/**
+ * Record a measured copy of a request. It keeps the time, order and model the request was first
+ * seen with (D04): a model taken from the surrounding context (Codex turn_context) never overrides
+ * the first copy's, and two copies that name different models leave the model unknown. A poorer copy
+ * never replaces a richer one; of two equally rich copies the one with more output wins (R12).
+ */
+function putMeasured(out: SourceRows, key: string, row: Omit<NormalizedLogRow, "ordinal">, modelFromContext: boolean): void {
+  const prev = out.rows.get(key);
+  const first = prev ?? out.unmeasured.get(key);
+  const next: NormalizedLogRow = { ...row, ordinal: first?.ordinal ?? out.seen++ };
+  if (first) {
+    next.timestampMs = first.timestampMs;
+    if (modelFromContext) next.model = first.model;
+    else if (first.model && next.model && first.model !== next.model) next.model = "";
+    else next.model ||= first.model;
+  }
+  if (prev) {
+    const better = richness(next) > richness(prev) || (richness(next) === richness(prev) && next.outputTokens >= prev.outputTokens);
+    if (!better) {
+      prev.model = next.model;
+      return;
+    }
+  }
   out.unmeasured.delete(key);
-  out.rows.set(key, row);
+  out.rows.set(key, next);
 }
 
 /** Record an unmeasured copy of a request, unless some copy of it is already known. */
-function putUnmeasured(out: SourceRows, key: string, marker: UnmeasuredMarker): void {
-  if (out.rows.has(key) || out.unmeasured.has(key)) return;
-  out.unmeasured.set(key, marker);
+function putUnmeasured(out: SourceRows, key: string, marker: Omit<UnmeasuredMarker, "ordinal">, modelFromContext: boolean): void {
+  const known = out.rows.get(key) ?? out.unmeasured.get(key);
+  if (known) {
+    // Conflicting model evidence from the request itself leaves the model unknown (D04).
+    if (!modelFromContext && known.model && marker.model && known.model !== marker.model) known.model = "";
+    return;
+  }
+  out.unmeasured.set(key, { ...marker, ordinal: out.seen++ });
 }
 
 function parseClaudeFile(out: SourceRows, scan: ScanState, logFile: LogFile): void {
@@ -356,18 +393,24 @@ function parseClaudeFile(out: SourceRows, scan: ScanState, logFile: LogFile): vo
       const writeMeasured = aggregate !== undefined || (w5 !== undefined && w1 !== undefined);
       // Without both cache counters the hit rate and any loss are unknown, not 0. Any record with a
       // token in it counts (zero ordinary input with many reads is still a request).
-      if (optNum(usage.cache_read_input_tokens) === undefined || !writeMeasured) {
-        const any = num(usage.input_tokens) + num(usage.cache_read_input_tokens) + num(aggregate) + num(w5) + num(w1);
-        if (any > 0) putUnmeasured(out, dedupeKey, { timestampMs: ts, streamKey });
+      // Missing ordinary input is not a zero either (M4).
+      if (optNum(usage.cache_read_input_tokens) === undefined || !writeMeasured || optNum(usage.input_tokens) === undefined) {
+        const any =
+          num(usage.input_tokens) + num(usage.cache_read_input_tokens) + num(aggregate) + num(w5) + num(w1) + num(usage.output_tokens);
+        if (any > 0) putUnmeasured(out, dedupeKey, { timestampMs: ts, streamKey, model }, false);
         continue;
       }
       const cr = num(usage.cache_read_input_tokens);
       const cw = aggregate ?? (w5 ?? 0) + (w1 ?? 0);
       const inp = num(usage.input_tokens);
-      const total = cr + cw + inp;
+      // The billed prompt: a write split larger than the aggregate counts in full (N05, as live).
+      const total = effectivePromptTokens({
+        inputTokens: inp, cacheReadTokens: cr, cacheWriteTokens: cw, cacheWrite5mTokens: w5, cacheWrite1hTokens: w1,
+        outputTokens: 0, totalPromptTokens: cr + cw + inp,
+      });
       if (total === 0) continue;
 
-      const row: NormalizedLogRow = {
+      const row: Omit<NormalizedLogRow, "ordinal"> = {
         timestampMs: ts,
         model,
         streamKey,
@@ -380,7 +423,7 @@ function parseClaudeFile(out: SourceRows, scan: ScanState, logFile: LogFile): vo
         totalPromptTokens: total,
       };
 
-      putMeasured(out, dedupeKey, row);
+      putMeasured(out, dedupeKey, row, false);
     }
   }
 }
@@ -428,10 +471,9 @@ function parseCodexFile(out: SourceRows, scan: ScanState, logFile: LogFile): voi
       if (prompt === 0) continue;
 
       const dedupeKey = `${file}::${num(tot.input_tokens)}:${num(tot.cached_input_tokens)}:${num(tot.output_tokens)}:${num(tot.total_tokens)}`;
-      if (out.rows.has(dedupeKey)) continue;
       if (optNum(last.cached_input_tokens) === undefined) {
         // No cache-read counter: the hit rate and any loss are unknown, not 0.
-        putUnmeasured(out, dedupeKey, { timestampMs: ts, streamKey: file });
+        putUnmeasured(out, dedupeKey, { timestampMs: ts, streamKey: file, model: currentModel }, true);
         continue;
       }
 
@@ -449,7 +491,7 @@ function parseCodexFile(out: SourceRows, scan: ScanState, logFile: LogFile): voi
         outputTokens: num(last.output_tokens),
         totalPromptTokens: prompt,
         ...(writeImplied ? { cacheWriteImplied: true } : {}),
-      });
+      }, true);
     }
   }
 }
@@ -539,7 +581,8 @@ function summarizeSource(
   const measured = (e: NormalizedLogRow | UnmeasuredMarker): e is NormalizedLogRow => "totalPromptTokens" in e;
 
   for (const list of sequences.values()) {
-    list.sort((a, b) => a.timestampMs - b.timestampMs);
+    // Ties keep the order the requests were first seen in (R05).
+    list.sort((a, b) => a.timestampMs - b.timestampMs || a.ordinal - b.ordinal);
     for (let i = 1; i < list.length; i++) {
       const prevEntry = list[i - 1];
       const currEntry = list[i];
