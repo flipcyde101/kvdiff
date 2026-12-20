@@ -279,7 +279,8 @@ describe("Phase 3: Agentic CLI, CI Gates, Expanded --heal, and Offline Log Audit
     writeFileSync(join(claudeDir, "session.jsonl"), claudeLines, "utf8");
 
     const codexLines = [
-      JSON.stringify({ type: "turn_context", timestamp: "2026-12-17T10:00:00Z", payload: { model: "gpt-5.1-codex" } }),
+      // gpt-5.3-codex: $1.75 input, $0.175 cached input, $14 output (OpenAI Standard, 2026-12-20)
+      JSON.stringify({ type: "turn_context", timestamp: "2026-12-17T10:00:00Z", payload: { model: "gpt-5.3-codex" } }),
       JSON.stringify({
         type: "event_msg",
         timestamp: "2026-12-17T10:00:05Z",
@@ -311,15 +312,44 @@ describe("Phase 3: Agentic CLI, CI Gates, Expanded --heal, and Offline Log Audit
 
     const claude = report.sources.find((s) => s.source === "claude")!;
     expect(claude.requests).toBe(4);
+    expect(claude.followupsChecked).toBe(3);
     expect(claude.lostEvents).toBe(2);
     expect(claude.byCause.MODEL_CHANGED.events).toBe(1);
     expect(claude.byCause.IDLE_OVER_1H.events).toBe(1);
-    expect(claude.estimatedCacheWriteCostUsd).toBeGreaterThan(0);
+    // Lost prefix = min(previous prompt, current prompt) - cache reads: 51,000 + 52,000.
+    expect(claude.byCause.MODEL_CHANGED.lostTokens).toBe(51_000);
+    expect(claude.byCause.IDLE_OVER_1H.lostTokens).toBe(52_000);
+    expect(claude.lostTokens).toBe(103_000);
+    // Total uncached input on those turns, new content included: 52,000 + 53,000.
+    expect(claude.lostEventUncachedInputTokens).toBe(105_000);
+    expect(claude.worstLosses.map((l) => [l.lostPrefixTokens, l.uncachedTokens])).toEqual([
+      [52_000, 53_000],
+      [51_000, 52_000],
+    ]);
+    // Sonnet 4.5 ($3 / $0.30 read / $3.75 5m / $6 1h) and Opus 4.5 ($5 / $0.50 / $6.25 5m)
+    expect(claude.estimatedCacheReadCostUsd).toBeCloseTo(0.015, 10);
+    expect(claude.estimatedCacheWriteCostUsd).toBeCloseTo(0.939625, 10);
+    expect(claude.estimatedUncachedInputCostUsd).toBeCloseTo(0.0145, 10);
+    expect(claude.estimatedInputCostUsd).toBeCloseTo(0.969125, 10);
+    // 51,000 and 52,000 lost tokens rewritten at $6.25 instead of read at $0.50
+    expect(claude.byCause.MODEL_CHANGED.estimatedWastedUsd).toBeCloseTo(0.29325, 10);
+    expect(claude.byCause.IDLE_OVER_1H.estimatedWastedUsd).toBeCloseTo(0.299, 10);
+    expect(claude.estimatedWastedUsd).toBeCloseTo(0.59225, 10);
+    expect(claude.weightedCacheHitRate).toBeCloseTo(50_000 / 206_000, 10);
 
     const codex = report.sources.find((s) => s.source === "codex")!;
     expect(codex.requests).toBe(2);
     expect(codex.lostEvents).toBe(1);
     expect(codex.byCause.RAPID_SAME_MODEL_MISS.events).toBe(1);
+    // 30,000 -> 31,000 prompt with 1,000 cached: min(30,000, 31,000) - 1,000 = 29,000 lost, 30,000 uncached.
+    expect(codex.lostTokens).toBe(29_000);
+    expect(codex.byCause.RAPID_SAME_MODEL_MISS.lostTokens).toBe(29_000);
+    expect(codex.lostEventUncachedInputTokens).toBe(30_000);
+    expect(codex.estimatedCacheReadCostUsd).toBeCloseTo(0.005075, 10);
+    expect(codex.estimatedUncachedInputCostUsd).toBeCloseTo(0.056, 10);
+    expect(codex.estimatedCacheWriteCostUsd).toBe(0);
+    // 29,000 x ($1.75 - $0.175) / 1M
+    expect(codex.estimatedWastedUsd).toBeCloseTo(0.045675, 10);
 
     const formatted = formatLogAuditReport(report);
     expect(formatted).toContain("CLAUDE");

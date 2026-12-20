@@ -23,11 +23,15 @@ interface NormalizedLogRow {
 
 export interface LogAuditCauseSummary {
   events: number;
+  /** Previously cached prefix tokens that were not read back: max(0, min(prev, curr) - cacheReads). */
   lostTokens: number;
   estimatedWastedUsd: number;
 }
 
 export interface LogAuditLossExample {
+  /** Prefix tokens the previous request had cached that this one did not read. */
+  lostPrefixTokens: number;
+  /** All uncached prompt tokens of this request, including content new since the previous one. */
   uncachedTokens: number;
   idleSeconds: number;
   fromModel: string;
@@ -61,7 +65,10 @@ export interface LogAuditSourceReport {
   costUncertainRequests: number;
   followupsChecked: number;
   lostEvents: number;
+  /** Sum of lost prefix tokens: max(0, min(previousPrompt, currentPrompt) - cacheReads) per loss. */
   lostTokens: number;
+  /** Total uncached prompt tokens on the loss events, new content included (reported separately). */
+  lostEventUncachedInputTokens: number;
   estimatedWastedUsd: number;
   byCause: Record<string, LogAuditCauseSummary>;
   worstLosses: LogAuditLossExample[];
@@ -309,6 +316,7 @@ function summarizeSource(
   let followupsChecked = 0;
   let lostEvents = 0;
   let lostTokens = 0;
+  let lostEventUncachedInputTokens = 0;
   let estimatedWastedUsd = 0;
   const byCause: Record<string, LogAuditCauseSummary> = {};
   const examples: LogAuditLossExample[] = [];
@@ -325,7 +333,9 @@ function summarizeSource(
       followupsChecked++;
       if (curr.cacheReadTokens < 0.5 * prev.totalPromptTokens) {
         const gapSec = Math.max(0, (curr.timestampMs - prev.timestampMs) / 1000);
-        const lost = Math.max(0, curr.totalPromptTokens - curr.cacheReadTokens);
+        // Only the prefix the previous request could have cached is lost; growth is new content.
+        const lost = Math.max(0, Math.min(prev.totalPromptTokens, curr.totalPromptTokens) - curr.cacheReadTokens);
+        const uncached = Math.max(0, curr.totalPromptTokens - curr.cacheReadTokens);
         const cause =
           prev.model !== curr.model
             ? "MODEL_CHANGED"
@@ -342,6 +352,7 @@ function summarizeSource(
 
         lostEvents++;
         lostTokens += lost;
+        lostEventUncachedInputTokens += uncached;
         estimatedWastedUsd += lossEst.wastedUsd;
         const entry = byCause[cause] ?? { events: 0, lostTokens: 0, estimatedWastedUsd: 0 };
         entry.events += 1;
@@ -350,7 +361,8 @@ function summarizeSource(
         byCause[cause] = entry;
 
         examples.push({
-          uncachedTokens: lost,
+          lostPrefixTokens: lost,
+          uncachedTokens: uncached,
           idleSeconds: Math.round(gapSec),
           fromModel: prev.model,
           toModel: curr.model,
@@ -363,7 +375,7 @@ function summarizeSource(
     }
   }
 
-  examples.sort((a, b) => b.uncachedTokens - a.uncachedTokens);
+  examples.sort((a, b) => b.lostPrefixTokens - a.lostPrefixTokens);
 
   return {
     source,
@@ -386,6 +398,7 @@ function summarizeSource(
     followupsChecked,
     lostEvents,
     lostTokens,
+    lostEventUncachedInputTokens,
     estimatedWastedUsd,
     byCause,
     worstLosses: examples.slice(0, 5),
@@ -460,7 +473,7 @@ export function formatLogAuditReport(report: LogAuditReport): string {
       `  Est. input spend: $${s.estimatedInputCostUsd.toFixed(2)} (read $${s.estimatedCacheReadCostUsd.toFixed(2)}, write $${s.estimatedCacheWriteCostUsd.toFixed(2)}, uncached $${s.estimatedUncachedInputCostUsd.toFixed(2)})`
     );
     lines.push(
-      `  Prefix losses: ${s.lostEvents} of ${s.followupsChecked} follow-ups (${s.lostTokens.toLocaleString("en-US")} uncached tok, est. -$${s.estimatedWastedUsd.toFixed(2)})`
+      `  Prefix losses: ${s.lostEvents} of ${s.followupsChecked} follow-ups (${s.lostTokens.toLocaleString("en-US")} lost prefix tok, ${s.lostEventUncachedInputTokens.toLocaleString("en-US")} uncached input tok, est. -$${s.estimatedWastedUsd.toFixed(2)})`
     );
     const causeEntries = Object.entries(s.byCause).sort((a, b) => b[1].lostTokens - a[1].lostTokens);
     for (const [cause, info] of causeEntries) {
