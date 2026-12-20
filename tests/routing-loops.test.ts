@@ -5,7 +5,7 @@ import { hostname, networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createProxyServer, findSelfTargetUpstream, type SelfTargetProbe } from "../src/proxy/server.js";
 import { KvStore } from "../src/store.js";
-import { main } from "../src/cli.js";
+import { main, parseArgs } from "../src/cli.js";
 
 const PORT = 4318;
 const fakeProbe = (over: Partial<SelfTargetProbe> = {}): SelfTargetProbe => ({
@@ -160,11 +160,17 @@ describe("M1: self-target and occupied ports through the real serve and wrap con
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
     return dir;
   }
-  const run = (argv: string[], env: NodeJS.ProcessEnv, dir: string) =>
-    main([...argv, "--db", join(dir, "kv.db")], { ...process.env, KVDIFF_HOME: dir, ANTHROPIC_BASE_URL: "", OPENAI_BASE_URL: "", OPENAI_API_BASE: "", ...env }, {
-      log: () => {},
-      untilShutdown: async () => {},
-    });
+  /** Runs kvdiff with its own --db placed before any `--` wrapper separator, so it is kvdiff's option. */
+  const run = (argv: string[], env: NodeJS.ProcessEnv, dir: string) => {
+    const dbPath = join(dir, "kv.db");
+    const sep = argv.indexOf("--");
+    const args = sep >= 0 ? [...argv.slice(0, sep), "--db", dbPath, ...argv.slice(sep)] : [...argv, "--db", dbPath];
+    const fullEnv = { ...process.env, KVDIFF_HOME: dir, ANTHROPIC_BASE_URL: "", OPENAI_BASE_URL: "", OPENAI_API_BASE: "", ...env };
+    const parsed = parseArgs(args, fullEnv);
+    expect(parsed.dbPath).toBe(dbPath);
+    if (sep >= 0) expect(parsed.wrappedCommand).not.toContain(dbPath);
+    return main(args, fullEnv, { log: () => {}, untilShutdown: async () => {} });
+  };
 
   const lan = lanIpv4();
 
