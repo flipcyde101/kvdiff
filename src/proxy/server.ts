@@ -1694,7 +1694,18 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
           // reject it and compare with another turn), so it never supplies the live clock: such a
           // request is forwarded as sent.
           const selection = opts.store.selectBaseline(sessionId, provider, preFp, { startedAtMs: startedAt });
-          const baselineTurn = selection.compactionCandidate ? null : selection.turn;
+          const candidate = selection.compactionCandidate ? null : selection.turn;
+          // N03: the clock comes only from this request's own past: a proven ancestor (not an
+          // inferred "edited" or "unproven" comparison, which a concurrent branch sharing the
+          // opener also gets), recorded on the same operation, so the baseline's system text is
+          // read from the fields that operation defines. Anything else forwards the clock as sent.
+          const baselineTurn =
+            candidate !== null &&
+            candidate.baselineRelation === "ancestor" &&
+            operation !== null &&
+            healOperationForRoute(provider, generationPath(candidate.endpoint, opts.routePrefix)) === operation
+              ? candidate
+              : null;
           // A08: the message follows the baseline actually selected, not the wait alone.
           if (!parentReady && !baselineTurn) {
             logParentWait(pathname, PARENT_HEAL_WAIT_MS, "timestamps are not pinned for this request");
