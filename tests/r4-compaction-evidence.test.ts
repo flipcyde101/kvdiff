@@ -104,3 +104,33 @@ describe("R02: a summary request after a rewind is never a confirmed compaction"
     expect(shape!.gaps).toEqual([]);
   });
 });
+
+describe("R04: an independent prefix loss is never folded into the compaction exemption", () => {
+  // Tools and system prompt carry most of the bytes, so the kept prefix is about 94% of the prompt.
+  const bigTools = [{ name: "bash_exec", description: "Execute a shell command. " + "x".repeat(15_000), input_schema: { type: "object" } }];
+
+  it("78,000-token stable prefix, 45,000 reads and a 4,800-token summary: loss stays visible", () => {
+    const p = prev("anthropic", model, { model, system, tools: bigTools, messages: history(20) }, {
+      inputTokens: 100, cacheReadTokens: 120_000, cacheWriteTokens: 1_900, outputTokens: 50, totalPromptTokens: 122_000,
+    });
+    const curr = { model, system, tools: bigTools, messages: [{ role: "user", content: CC_SUMMARY + " " + "y".repeat(600) }] };
+    const d = diagnose("anthropic", model, p, curr, {
+      inputTokens: 800, cacheReadTokens: 45_000, cacheWriteTokens: 37_000, outputTokens: 50, totalPromptTokens: 82_800,
+    });
+    expect(d.kind).not.toBe("COMPACTED");
+    expect(d.compaction?.evidenceGaps).toContain("prefix_not_served");
+    // Ordinary accounting: every uncached token of the shrunken prompt is a counted loss.
+    expect(d.wastedTokens).toBe(82_800 - 45_000);
+  });
+
+  it("the same compaction with the whole prefix served is confirmed", () => {
+    const p = prev("anthropic", model, { model, system, tools: bigTools, messages: history(20) }, {
+      inputTokens: 100, cacheReadTokens: 120_000, cacheWriteTokens: 1_900, outputTokens: 50, totalPromptTokens: 122_000,
+    });
+    const curr = { model, system, tools: bigTools, messages: [{ role: "user", content: CC_SUMMARY + " " + "y".repeat(600) }] };
+    const d = diagnose("anthropic", model, p, curr, {
+      inputTokens: 800, cacheReadTokens: 78_000, cacheWriteTokens: 4_000, outputTokens: 50, totalPromptTokens: 82_800,
+    });
+    expect(d.kind).toBe("COMPACTED");
+  });
+});

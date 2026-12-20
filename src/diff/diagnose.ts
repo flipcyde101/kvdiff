@@ -33,6 +33,8 @@ const LOSS_FLOOR_TOKENS: Record<ProviderKind, number> = {
   "local-openai": 64,
 };
 const LOSS_FRACTION = 0.05;
+/** Share of a compaction's estimated kept prefix that may go unread before part of the miss is not the compaction's. */
+const PREFIX_ESTIMATE_MARGIN = 0.05;
 
 /** Below this share of the previous prompt, a turn counts as a full miss (local: "the whole cache was dropped"). */
 const LOCAL_DROPPED_FRACTION = 0.1;
@@ -537,7 +539,12 @@ export function diagnoseCacheBreak(params: {
     // The prefix in front of the rewrite (tools, system, kept items) was cached before; when it is
     // not served now, that loss is not the compaction's. Its size is estimated from its byte share.
     const keptPrefixEstimate = currBody.length > 0 ? (totalPrompt * located.stablePrefixBytes) / currBody.length : 0;
-    if (currUsage.cacheReadTokens === 0 || currUsage.cacheReadTokens < keptPrefixEstimate * 0.5) gaps.push("prefix_not_served");
+    // Any material shortfall against that estimate is a loss the compaction does not explain (R04):
+    // the exemption is withheld and the turn keeps ordinary accounting. The estimate is a byte share,
+    // so the healthy-hit margin applies on top of the provider floor.
+    const prefixShortfall = Math.max(0, keptPrefixEstimate - currUsage.cacheReadTokens);
+    const prefixMargin = Math.max(LOSS_FLOOR_TOKENS[provider], keptPrefixEstimate * PREFIX_ESTIMATE_MARGIN);
+    if (currUsage.cacheReadTokens === 0 || prefixShortfall > prefixMargin) gaps.push("prefix_not_served");
     const uncachedTokens = Math.max(0, totalPrompt - currUsage.cacheReadTokens);
     const share =
       compactionShape.rewrittenBytes > 0 ? Math.min(1, compactionShape.summaryBytes / compactionShape.rewrittenBytes) : 1;
