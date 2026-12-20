@@ -180,7 +180,7 @@ export function App() {
   const filtered = breaksOnly || modelFilter !== "all";
   const selectedTurn = turns.find((t) => t.id === selectedTurnId) ?? null;
   const maxPrompt = Math.max(1, ...visibleTurns.map((t) => t.usage.totalPromptTokens));
-  const hitRate = activeSession ? (activeSession.weightedCacheHitRate ?? activeSession.avgCacheHitRate) : 0;
+  const hitRate = activeSession ? activeSession.weightedCacheHitRate : null;
   const stale = Boolean(errorMsg) || streamDisconnected;
   const liveText = !loaded
     ? "Connecting"
@@ -303,11 +303,19 @@ export function App() {
         <section class="stats" aria-label="Session summary">
           <div class="stat">
             <span class="stat-label">Cache hit</span>
-            <span class="stat-value">{Math.round(hitRate * 100)}%</span>
+            <span class="stat-value">{hitRate === null ? "–" : `${Math.round(hitRate * 100)}%`}</span>
             <span class="stat-note">
-              Token-weighted
-              {Math.round(hitRate * 100) !== Math.round(activeSession.avgCacheHitRate * 100) &&
-                ` · turn average ${Math.round(activeSession.avgCacheHitRate * 100)}%`}
+              {hitRate === null ? (
+                "No measured turns after warm-up yet"
+              ) : (
+                <>
+                  Token-weighted over {activeSession.hitRateTurnCount}{" "}
+                  {activeSession.hitRateTurnCount === 1 ? "turn" : "turns"}
+                  {activeSession.avgCacheHitRate !== null &&
+                    Math.round(hitRate * 100) !== Math.round(activeSession.avgCacheHitRate * 100) &&
+                    ` · turn average ${Math.round(activeSession.avgCacheHitRate * 100)}%`}
+                </>
+              )}
             </span>
           </div>
           <div class={`stat ${activeSession.breakCount > 0 ? "hot" : ""}`}>

@@ -126,7 +126,8 @@ Options:
   --no-store-body                 Privacy mode: no request text in SQLite, the API or reports
                                   (bodies and diff excerpts stay in memory; offsets/paths kept)
   --fail-on-break                 Wrap mode CI gate: exit 2 if any cache break occurs
-  --min-hit-rate <pct>            Wrap mode CI gate: exit 2 if weighted hit rate < pct (0-100)
+  --min-hit-rate <pct>            Wrap mode CI gate: exit 2 if weighted hit rate < pct (0-100);
+                                  exit 3 (insufficient data) if no turn after warm-up had measured usage
   --json                          Machine-readable JSON output (sessions, report, prune, audit-logs)
   --older-than <dur>              For prune: age limit, e.g. 14d, 24h (sessions: by latest turn; default 14d)
   --bodies-only                   For prune: keep sessions/metadata/metrics, clear stored raw request bodies only
@@ -162,7 +163,14 @@ Prune rules:
       body are not counted) AND, if --older-than is given, its turn is older than <dur>.
   Rejected before the database is opened: --keep without --bodies-only, and --keep, --bodies-only,
   --older-than or --dry-run with any command other than prune.
-  Add --dry-run to preview. Every run reports what changed; add --json for a structured result.`);
+  Add --dry-run to preview. Every run reports what changed; add --json for a structured result.
+
+CI gate exit codes (wrap mode, when the wrapped command exits 0):
+  0  every requested gate passed
+  2  a gate failed: a cache break under --fail-on-break, or a measured hit rate below --min-hit-rate
+  3  insufficient data: --min-hit-rate had no turn to judge (only warm-ups, or no usage reported)
+  The hit rate is token-weighted over every turn except warm-ups (FIRST_TURN) and turns without
+  measured usage. A failure outranks insufficient data; a non-zero command exit is passed through.`);
 }
 
 export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env): ParsedArgs {
@@ -380,23 +388,50 @@ export function buildSessionReport(store: KvStore, sessionId?: string): SessionR
   };
 }
 
+/** "90%", or "n/a" when no turn after warm-up had measured usage. */
+export function formatHitRate(s: Pick<SessionSummary, "weightedCacheHitRate">): string {
+  return s.weightedCacheHitRate === null ? "n/a" : `${Math.round(s.weightedCacheHitRate * 100)}%`;
+}
+
+export type CiGateStatus = "passed" | "failed" | "insufficient_data";
+
+/**
+ * Wrap-mode exit codes when a gate does not pass (the wrapped command exited 0):
+ * 2 = a gate failed on measured data; 3 = --min-hit-rate had no measured turns to judge.
+ * A failure outranks missing data. A non-zero exit from the wrapped command is passed through.
+ */
+export const CI_GATE_EXIT_CODES = { failed: 2, insufficient_data: 3 } as const;
+
+export interface CiGateResult {
+  status: CiGateStatus;
+  /** True only for status "passed". */
+  passed: boolean;
+  reasons: string[];
+}
+
 export function evaluateCiGates(
   summary: SessionSummary | null,
   opts: { failOnBreak: boolean; minHitRate?: number }
-): { passed: boolean; reasons: string[] } {
-  const reasons: string[] = [];
-  if (!summary) return { passed: true, reasons };
+): CiGateResult {
+  const failures: string[] = [];
+  const insufficient: string[] = [];
 
-  if (opts.failOnBreak && summary.breakCount > 0) {
-    reasons.push(`cache breaks detected (${summary.breakCount} > 0)`);
+  if (opts.failOnBreak && summary && summary.breakCount > 0) {
+    failures.push(`cache breaks detected (${summary.breakCount} > 0)`);
   }
-  if (opts.minHitRate !== undefined && summary.turnCount > 1) {
-    const hitPct = (summary.weightedCacheHitRate ?? summary.avgCacheHitRate) * 100;
-    if (hitPct < opts.minHitRate) {
-      reasons.push(`weighted cache hit rate ${hitPct.toFixed(1)}% is below --min-hit-rate ${opts.minHitRate}%`);
+  if (opts.minHitRate !== undefined) {
+    const rate = summary?.weightedCacheHitRate ?? null;
+    if (rate === null) {
+      insufficient.push(
+        `--min-hit-rate ${opts.minHitRate}% cannot be checked: no turns with measured cache usage after warm-up ` +
+          `(${summary?.turnCount ?? 0} recorded turns)`
+      );
+    } else if (rate * 100 < opts.minHitRate) {
+      failures.push(`weighted cache hit rate ${(rate * 100).toFixed(1)}% is below --min-hit-rate ${opts.minHitRate}%`);
     }
   }
-  return { passed: reasons.length === 0, reasons };
+  const status: CiGateStatus = failures.length > 0 ? "failed" : insufficient.length > 0 ? "insufficient_data" : "passed";
+  return { status, passed: status === "passed", reasons: [...failures, ...insufficient] };
 }
 
 function runPrune(store: KvStore, args: ParsedArgs): void {
@@ -574,9 +609,9 @@ export async function main(
         console.log(`[kvdiff] No sessions found in ${args.dbPath}.`);
       } else {
         for (const s of sessions) {
-          const hitPct = Math.round((s.weightedCacheHitRate ?? s.avgCacheHitRate) * 100);
+          const hitPct = formatHitRate(s);
           console.log(
-            `${s.id} | ${s.turnCount} turns | hit ${hitPct}% | breaks ${s.breakCount} | spend $${s.totalCostUsd.toFixed(4)} | wasted -$${s.totalWastedUsd.toFixed(4)} | ${s.label}`
+            `${s.id} | ${s.turnCount} turns | hit ${hitPct} | breaks ${s.breakCount} | spend $${s.totalCostUsd.toFixed(4)} | wasted -$${s.totalWastedUsd.toFixed(4)} | ${s.label}`
           );
         }
       }
@@ -598,10 +633,10 @@ export async function main(
         console.log(JSON.stringify(report, null, 2));
       } else {
         const s = report.session;
-        const hitPct = Math.round((s.weightedCacheHitRate ?? s.avgCacheHitRate) * 100);
+        const hitPct = formatHitRate(s);
         console.log(`[kvdiff] Session ${s.id} (${s.label})`);
         console.log(
-          `  Turns: ${s.turnCount} | Weighted Hit: ${hitPct}% | Breaks: ${s.breakCount} | Spend: $${s.totalCostUsd.toFixed(4)} | Wasted: -$${s.totalWastedUsd.toFixed(4)}`
+          `  Turns: ${s.turnCount} | Weighted Hit: ${hitPct} | Breaks: ${s.breakCount} | Spend: $${s.totalCostUsd.toFixed(4)} | Wasted: -$${s.totalWastedUsd.toFixed(4)}`
         );
         for (const [kind, info] of Object.entries(report.breaksByKind)) {
           console.log(`  - ${kind}: ${info.count}x (-$${info.wastedUsd.toFixed(4)}, ${info.wastedTokens.toLocaleString("en-US")} tok)`);
@@ -725,9 +760,12 @@ export async function main(
           failOnBreak: args.failOnBreak,
           minHitRate: args.minHitRate,
         });
-        if (!gate.passed) {
+        if (gate.status === "failed") {
           process.stderr.write(`[kvdiff] CI gate failed: ${gate.reasons.join("; ")}\n`);
-          exitCode = 2;
+          exitCode = CI_GATE_EXIT_CODES.failed;
+        } else if (gate.status === "insufficient_data") {
+          process.stderr.write(`[kvdiff] CI gate: insufficient data: ${gate.reasons.join("; ")}\n`);
+          exitCode = CI_GATE_EXIT_CODES.insufficient_data;
         }
       }
 

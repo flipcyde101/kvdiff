@@ -47,11 +47,12 @@ export function formatExitSummary(turns: TurnRecord[], uiUrl: string): string {
     ].join("\n");
   }
 
-  const nonFirst = turns.filter((t) => t.turnIndex > 1);
-  const avgHit =
-    nonFirst.length > 0
-      ? nonFirst.reduce((acc, t) => acc + (t.diagnosis.cacheHitRate ?? 0), 0) / nonFirst.length
-      : (turns[0].diagnosis.cacheHitRate ?? 0);
+  // Same rule as the session summary: warm-ups and unmeasured turns are not part of the hit rate.
+  const hitRateTurns = turns.filter((t) => t.diagnosis.kind !== "FIRST_TURN" && t.diagnosis.kind !== "USAGE_UNAVAILABLE");
+  const hitPrompt = hitRateTurns.reduce((acc, t) => acc + t.usage.totalPromptTokens, 0);
+  const hitRead = hitRateTurns.reduce((acc, t) => acc + t.usage.cacheReadTokens, 0);
+  const hitText =
+    hitRateTurns.length === 0 ? "n/a" : `${Math.round((hitPrompt > 0 ? hitRead / hitPrompt : 0) * 100)}%`;
   const totalCost = turns.reduce((acc, t) => acc + t.costUsd, 0);
   const totalWasted = turns.reduce((acc, t) => acc + (t.diagnosis.wastedUsd ?? 0), 0);
   const totalRereadTokens = turns.reduce((acc, t) => acc + (t.diagnosis.wastedTokens ?? 0), 0);
@@ -65,7 +66,7 @@ export function formatExitSummary(turns: TurnRecord[], uiUrl: string): string {
 
   const lines = [
     "",
-    `[kvdiff] Session complete: ${count} turns | Avg Cache Hit: ${Math.round(avgHit * 100)}% | Spend: $${totalCost.toFixed(4)} | Wasted: $${totalWasted.toFixed(2)}`,
+    `[kvdiff] Session complete: ${count} turns | Weighted Cache Hit: ${hitText} | Spend: $${totalCost.toFixed(4)} | Wasted: $${totalWasted.toFixed(2)}`,
   ];
 
   if (totalRereadTokens > 0) {

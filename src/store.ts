@@ -32,6 +32,20 @@ interface RawTurnRow extends RawTurnSummaryRow {
   raw_request_body_gz?: Uint8Array | null;
 }
 
+/**
+ * Hit-rate turns: every turn except warm-ups (any FIRST_TURN, not only session turn 1, so a cold
+ * helper conversation does not count as a miss) and turns without measured usage.
+ */
+const HIT_RATE_TURN = "t.break_kind NOT IN ('FIRST_TURN', 'USAGE_UNAVAILABLE')";
+
+/** Per-session aggregates over the joined `turns t`, shared by getSessionSummary and listSessions. */
+const TURN_AGGREGATE_COLUMNS = `
+          COUNT(t.id) AS turn_count,
+          SUM(CASE WHEN ${HIT_RATE_TURN} THEN 1 ELSE 0 END) AS hit_rate_turn_count,
+          AVG(CASE WHEN ${HIT_RATE_TURN} THEN t.cache_hit_rate END) AS avg_cache_hit_rate,
+          SUM(CASE WHEN ${HIT_RATE_TURN} THEN COALESCE(json_extract(t.usage_json, '$.cacheReadTokens'), 0) ELSE 0 END) AS weighted_cache_read_tokens,
+          SUM(CASE WHEN ${HIT_RATE_TURN} THEN COALESCE(json_extract(t.usage_json, '$.totalPromptTokens'), 0) ELSE 0 END) AS weighted_total_prompt_tokens`;
+
 interface RawSessionAggRow {
   id: string;
   label: string;
@@ -39,6 +53,7 @@ interface RawSessionAggRow {
   healed: number;
   created_at_ms: number;
   turn_count: number;
+  hit_rate_turn_count: number | null;
   avg_cache_hit_rate: number | null;
   weighted_cache_read_tokens: number | null;
   weighted_total_prompt_tokens: number | null;
@@ -190,7 +205,9 @@ export class KvStore {
       healed: meta.healed,
       createdAtMs,
       turnCount: 0,
-      avgCacheHitRate: 0,
+      avgCacheHitRate: null,
+      weightedCacheHitRate: null,
+      hitRateTurnCount: 0,
       totalCostUsd: 0,
       totalWastedUsd: 0,
       totalWastedTokens: 0,
@@ -367,10 +384,7 @@ export class KvStore {
           s.command,
           s.healed,
           s.created_at_ms,
-          COUNT(t.id) AS turn_count,
-          AVG(CASE WHEN t.turn_index > 1 AND t.break_kind != 'USAGE_UNAVAILABLE' THEN t.cache_hit_rate END) AS avg_cache_hit_rate,
-          SUM(CASE WHEN t.turn_index > 1 AND t.break_kind != 'USAGE_UNAVAILABLE' THEN COALESCE(json_extract(t.usage_json, '$.cacheReadTokens'), 0) ELSE 0 END) AS weighted_cache_read_tokens,
-          SUM(CASE WHEN t.turn_index > 1 AND t.break_kind != 'USAGE_UNAVAILABLE' THEN COALESCE(json_extract(t.usage_json, '$.totalPromptTokens'), 0) ELSE 0 END) AS weighted_total_prompt_tokens,
+          ${TURN_AGGREGATE_COLUMNS},
           SUM(t.cost_usd) AS total_cost_usd,
           SUM(t.wasted_usd) AS total_wasted_usd,
           SUM(COALESCE(json_extract(t.diagnosis_json, '$.wastedTokens'), 0)) AS total_wasted_tokens,
@@ -399,10 +413,7 @@ export class KvStore {
           s.command,
           s.healed,
           s.created_at_ms,
-          COUNT(t.id) AS turn_count,
-          AVG(CASE WHEN t.turn_index > 1 AND t.break_kind != 'USAGE_UNAVAILABLE' THEN t.cache_hit_rate END) AS avg_cache_hit_rate,
-          SUM(CASE WHEN t.turn_index > 1 AND t.break_kind != 'USAGE_UNAVAILABLE' THEN COALESCE(json_extract(t.usage_json, '$.cacheReadTokens'), 0) ELSE 0 END) AS weighted_cache_read_tokens,
-          SUM(CASE WHEN t.turn_index > 1 AND t.break_kind != 'USAGE_UNAVAILABLE' THEN COALESCE(json_extract(t.usage_json, '$.totalPromptTokens'), 0) ELSE 0 END) AS weighted_total_prompt_tokens,
+          ${TURN_AGGREGATE_COLUMNS},
           SUM(t.cost_usd) AS total_cost_usd,
           SUM(t.wasted_usd) AS total_wasted_usd,
           SUM(COALESCE(json_extract(t.diagnosis_json, '$.wastedTokens'), 0)) AS total_wasted_tokens,
@@ -661,10 +672,12 @@ export function redactDiagnosisExcerpts(d: CacheDiagnosis, reason: "privacy" | "
 }
 
 function hydrateSessionSummary(r: RawSessionAggRow): SessionSummary {
-  const avgHit = Number(r.avg_cache_hit_rate ?? 0);
+  const hitRateTurnCount = Number(r.hit_rate_turn_count ?? 0);
+  const avgHit = hitRateTurnCount > 0 && r.avg_cache_hit_rate !== null ? Number(r.avg_cache_hit_rate) : null;
   const wRead = Number(r.weighted_cache_read_tokens ?? 0);
   const wTotal = Number(r.weighted_total_prompt_tokens ?? 0);
-  const weightedCacheHitRate = wTotal > 0 ? Math.min(1, Math.max(0, wRead / wTotal)) : avgHit;
+  const weightedCacheHitRate =
+    hitRateTurnCount === 0 ? null : wTotal > 0 ? Math.min(1, Math.max(0, wRead / wTotal)) : avgHit;
 
   return {
     id: r.id,
@@ -675,6 +688,7 @@ function hydrateSessionSummary(r: RawSessionAggRow): SessionSummary {
     turnCount: Number(r.turn_count ?? 0),
     avgCacheHitRate: avgHit,
     weightedCacheHitRate,
+    hitRateTurnCount,
     totalCostUsd: Number(r.total_cost_usd ?? 0),
     totalWastedUsd: Number(r.total_wasted_usd ?? 0),
     totalWastedTokens: Number(r.total_wasted_tokens ?? 0),

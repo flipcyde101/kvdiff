@@ -117,9 +117,16 @@ export interface SessionSummary {
   healed: boolean;
   createdAtMs: number;
   turnCount: number;
-  avgCacheHitRate: number;
-  /** Token-weighted cache hit rate across non-first turns with measured usage (SUM(read)/SUM(prompt)). */
-  weightedCacheHitRate?: number;
+  /** Mean per-turn hit rate over the hit-rate turns (see hitRateTurnCount); null when there are none. */
+  avgCacheHitRate: number | null;
+  /**
+   * Token-weighted cache hit rate, SUM(cache read) / SUM(prompt), over the hit-rate turns; null when
+   * there are none. Every warm-up (FIRST_TURN, including a helper conversation's first call) and every
+   * turn without measured usage (USAGE_UNAVAILABLE) is left out.
+   */
+  weightedCacheHitRate: number | null;
+  /** Turns the hit rates are computed from. */
+  hitRateTurnCount: number;
   totalCostUsd: number;
   totalWastedUsd: number;
   totalWastedTokens: number;
