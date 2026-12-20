@@ -135,3 +135,46 @@ describe("N02: a dollar loss without a recorded token loss is not known waste", 
   });
 });
 
+
+describe("R06: the SQL known-waste predicate is two-valued", () => {
+  it("an unpriced zero-dollar miss without a token count is an unknown loss in SQL and in the fold", () => {
+    const store = memStore();
+    store.createSession({ id: "m", label: "m", healed: false });
+    store.recordTurn(turn("m", 1));
+    // A priced miss with a known loss.
+    store.recordTurn(turn("m", 2, { kind: "HISTORY_MUTATED", wastedUsd: 0.002, wastedTokens: 800 }));
+    // An unpriced miss that stored $0 but no token count: neither known waste nor provably zero.
+    store.recordTurn(turn("m", 3, { model: "mystery-model", kind: "HISTORY_MUTATED", wastedUsd: 0, diagnosis: { wastedTokens: undefined } }));
+    const s = store.getSessionSummary("m")!;
+    expect(s.knownWastedUsd).toBeCloseTo(0.002, 12);
+    expect(s.totalWastedUsd).toBeNull();
+    const t3 = store.getSessionTurnSummaries("m")[2];
+    expect(t3.diagnosis.wastedUsd).toBeNull();
+    const live = store.getLiveSessionSummary("m")!;
+    expect(live.knownWastedUsd).toBeCloseTo(s.knownWastedUsd!, 12);
+    expect(live.totalWastedUsd).toBeNull();
+  });
+});
+
+describe("R06: stored rows the writer would not produce", () => {
+  it("a stored unpriced $0 without a token count counts as unknown in SQL as in hydration", () => {
+    const dir = mkdtempSync(join(tmpdir(), "kvdiff-r06-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const dbPath = join(dir, "r06.db");
+    const first = new KvStore(dbPath);
+    first.createSession({ id: "r", label: "r", healed: false });
+    first.recordTurn(turn("r", 1));
+    first.recordTurn(turn("r", 2, { kind: "HISTORY_MUTATED", wastedUsd: 0.002, wastedTokens: 800 }));
+    first.recordTurn(turn("r", 3, { model: "mystery-model", kind: "HISTORY_MUTATED", wastedUsd: null, diagnosis: { wastedTokens: undefined } }));
+    first.close();
+    const db = new DatabaseSync(dbPath);
+    db.exec("UPDATE turns SET diagnosis_json = json_set(diagnosis_json, '$.wastedUsd', 0) WHERE turn_index = 3");
+    db.close();
+    const store = new KvStore(dbPath);
+    cleanups.push(() => store.close());
+    expect(store.getSessionTurnSummaries("r")[2].diagnosis.wastedUsd).toBeNull();
+    const s = store.getSessionSummary("r")!;
+    expect(s.totalWastedUsd).toBeNull();
+    expect(s.knownWastedUsd).toBeCloseTo(0.002, 12);
+  });
+});

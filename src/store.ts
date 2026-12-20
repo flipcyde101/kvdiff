@@ -138,13 +138,16 @@ const WASTED_TOKENS = "COALESCE(json_extract(t.diagnosis_json, '$.wastedTokens')
  * A recorded zero loss: the diagnosis says, explicitly, zero tokens and zero dollars were lost. A
  * missing wastedTokens (older diagnoses) is not evidence of no loss.
  */
-const ZERO_LOSS = `(json_type(t.diagnosis_json, '$.wastedTokens') IN ('integer', 'real')
-  AND json_extract(t.diagnosis_json, '$.wastedTokens') = 0 AND json_extract(t.diagnosis_json, '$.wastedUsd') = 0)`;
+const ZERO_LOSS = `(CASE WHEN json_type(t.diagnosis_json, '$.wastedTokens') IN ('integer', 'real')
+  AND json_extract(t.diagnosis_json, '$.wastedTokens') = 0 AND json_extract(t.diagnosis_json, '$.wastedUsd') = 0 THEN 1 ELSE 0 END)`;
 /**
  * The turn's wasted dollars are known: the diagnosis has a figure, and either the turn is priced or it
  * recorded a zero loss (a real $0 at any price). Must match wastedUsdKnown() below.
  */
-const WASTE_KNOWN = `(json_extract(t.diagnosis_json, '$.wastedUsd') IS NOT NULL AND (${COST_KNOWN} OR ${ZERO_LOSS}))`;
+// Both are CASE expressions so they are never SQL NULL: a NULL here would fail both WHEN WASTE_KNOWN
+// and WHEN NOT WASTE_KNOWN and drop the row from the known and the unknown counts alike (R06).
+const WASTE_KNOWN = `(CASE WHEN json_extract(t.diagnosis_json, '$.wastedUsd') IS NOT NULL
+  AND (COALESCE(${COST_KNOWN}, 0) OR ${ZERO_LOSS} = 1) THEN 1 ELSE 0 END)`;
 
 /**
  * A loss to a miss: every turn but a context compaction, whose one-time re-cache is expected and
