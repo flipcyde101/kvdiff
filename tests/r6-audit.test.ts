@@ -58,3 +58,24 @@ describe("S01: complementary TTL buckets that together exceed the aggregate", ()
     expect(s.totalPromptTokens).toBe(16_000);
   });
 });
+
+describe("F03: a later output-only copy carries the final output", () => {
+  const measured = { input_tokens: 1_000, cache_read_input_tokens: 9_000, cache_creation_input_tokens: 4_000, output_tokens: 10 };
+  const outputOnly = { output_tokens: 1_000 };
+
+  it("both orders keep the 1,000 output tokens", () => {
+    for (const order of [[measured, outputOnly], [outputOnly, measured]]) {
+      const s = claudeOf(logDir(order.map((u, i) => claudeRaw(at(i), "r1", u))));
+      expect(s.requests).toBe(1);
+      expect(s.outputTokens).toBe(1_000);
+      expect(s.totalPromptTokens).toBe(14_000);
+    }
+  });
+
+  it("an output-only request on its own stays unmeasured", () => {
+    const s = claudeOf(logDir([claudeRaw(at(0), "r1", outputOnly), claudeRaw(at(1), "r1", { output_tokens: 2_000 })]));
+    expect(s.requests).toBe(0);
+    expect(s.unmeasuredRequests).toBe(1);
+    expect(s.outputTokens).toBe(0);
+  });
+});

@@ -297,6 +297,11 @@ interface UnmeasuredMarker {
   modelConflict?: boolean;
   /** Measured copies of this request contradicted each other: it stays unmeasured (F03). */
   contradictory?: boolean;
+  /**
+   * The largest output count any copy reported. Kept so a measured copy, in either order, gets the
+   * final output; it is never reported for an unmeasured request on its own (F03).
+   */
+  outputTokens?: number;
 }
 
 /**
@@ -378,28 +383,33 @@ function putMeasured(out: SourceRows, key: string, row: Omit<NormalizedLogRow, "
   const ordinal = first?.ordinal ?? out.seen++;
   const timestampMs = first?.timestampMs ?? row.timestampMs;
   const flags = conflict ? { modelConflict: true } : {};
+  const outputTokens = Math.max(row.outputTokens, prev?.outputTokens ?? 0, marker?.outputTokens ?? 0);
   if (marker?.contradictory) {
-    Object.assign(marker, { model }, flags);
+    Object.assign(marker, { model, outputTokens }, flags);
     return;
   }
   if (prev) {
     const merged = reconcileCopies(prev, row);
     out.rows.delete(key);
     if (merged === null) {
-      out.unmeasured.set(key, { timestampMs, streamKey: prev.streamKey, model, ordinal, contradictory: true, ...flags });
+      out.unmeasured.set(key, { timestampMs, streamKey: prev.streamKey, model, ordinal, contradictory: true, outputTokens, ...flags });
       return;
     }
     out.rows.set(key, { ...merged, timestampMs, model, ordinal, ...flags });
     return;
   }
   out.unmeasured.delete(key);
-  out.rows.set(key, { ...row, timestampMs, model, ordinal, ...flags });
+  out.rows.set(key, { ...row, outputTokens, timestampMs, model, ordinal, ...flags });
 }
 
-/** Record an unmeasured copy of a request, unless some copy of it is already known. */
+/**
+ * Record an unmeasured copy of a request, unless some copy of it is already known. Its output count
+ * still reaches the known copy: the final output of a measured request (F03).
+ */
 function putUnmeasured(out: SourceRows, key: string, marker: Omit<UnmeasuredMarker, "ordinal">, modelFromContext: boolean): void {
   const known = out.rows.get(key) ?? out.unmeasured.get(key);
   if (known) {
+    known.outputTokens = Math.max(known.outputTokens ?? 0, marker.outputTokens ?? 0);
     // Conflicting model evidence from the request itself leaves the model unknown (D04, F02).
     if (!modelFromContext) {
       const m = mergeModel(known, marker.model, false);
@@ -456,7 +466,7 @@ function parseClaudeFile(out: SourceRows, scan: ScanState, logFile: LogFile): vo
       if (optNum(usage.cache_read_input_tokens) === undefined || !writeMeasured || optNum(usage.input_tokens) === undefined) {
         const any =
           num(usage.input_tokens) + num(usage.cache_read_input_tokens) + num(aggregate) + num(w5) + num(w1) + num(usage.output_tokens);
-        if (any > 0) putUnmeasured(out, dedupeKey, { timestampMs: ts, streamKey, model }, false);
+        if (any > 0) putUnmeasured(out, dedupeKey, { timestampMs: ts, streamKey, model, outputTokens: num(usage.output_tokens) }, false);
         continue;
       }
       const cr = num(usage.cache_read_input_tokens);
@@ -470,7 +480,7 @@ function parseClaudeFile(out: SourceRows, scan: ScanState, logFile: LogFile): vo
       // A request always has a prompt: zero prompt counters beside output are no measurement, and the
       // request still happened, so it interrupts the comparison around it (M4).
       if (total === 0) {
-        if (num(usage.output_tokens) > 0) putUnmeasured(out, dedupeKey, { timestampMs: ts, streamKey, model }, false);
+        if (num(usage.output_tokens) > 0) putUnmeasured(out, dedupeKey, { timestampMs: ts, streamKey, model, outputTokens: num(usage.output_tokens) }, false);
         continue;
       }
 
@@ -537,7 +547,7 @@ function parseCodexFile(out: SourceRows, scan: ScanState, logFile: LogFile): voi
       const dedupeKey = `${file}::${num(tot.input_tokens)}:${num(tot.cached_input_tokens)}:${num(tot.output_tokens)}:${num(tot.total_tokens)}`;
       if (optNum(last.cached_input_tokens) === undefined) {
         // No cache-read counter: the hit rate and any loss are unknown, not 0.
-        putUnmeasured(out, dedupeKey, { timestampMs: ts, streamKey: file, model: currentModel }, true);
+        putUnmeasured(out, dedupeKey, { timestampMs: ts, streamKey: file, model: currentModel, outputTokens: num(last.output_tokens) }, true);
         continue;
       }
 
