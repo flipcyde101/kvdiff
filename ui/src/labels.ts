@@ -1,4 +1,4 @@
-import type { TurnSummary } from "./api.js";
+import type { SessionSummary, TurnSummary } from "./api.js";
 
 type Kind = TurnSummary["diagnosis"]["kind"];
 
@@ -44,7 +44,7 @@ export function hitLabel(t: TurnSummary): { text: string; tone: "muted" | "hot" 
   return { text: `${Math.round(t.diagnosis.cacheHitRate * 100)}%`, tone: isBreakTurn(t) ? "hot" : "plain" };
 }
 
-/** Cost cell: wasted dollars for paid APIs, re-read tokens and time for local servers, else latency. */
+/** Cost cell: wasted dollars when the price is known, else re-read tokens and time, else latency. */
 export function costLabel(t: TurnSummary): string {
   const d = t.diagnosis;
   if (d.wastedUsd !== null && d.wastedUsd > 0) return `${formatUsd(d.wastedUsd)} lost`;
@@ -54,4 +54,67 @@ export function costLabel(t: TurnSummary): string {
     return `${formatTokens(tokens)} tok${time}`;
   }
   return `${t.latencyMs} ms`;
+}
+
+function plural(n: number, one: string, many = `${one}s`): string {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
+const UNPRICED_REASON: Record<string, string> = {
+  unpriced: "no verified rate for this model",
+  unmeasured: "usage counters incomplete",
+  legacy: "recorded before kvdiff 0.2 pricing",
+};
+
+/** One turn's cost: dollars, a labelled local $0, or "Price unknown" with the reason. Never a fake $0. */
+export function turnCostLabel(t: TurnSummary): { text: string; note: string | null } {
+  if (t.costUsd === null) {
+    return { text: "Price unknown", note: UNPRICED_REASON[t.costStatus ?? "legacy"] ?? null };
+  }
+  if (t.costStatus === "local") return { text: "$0 · local", note: null };
+  return { text: `$${t.costUsd.toFixed(4)}`, note: null };
+}
+
+/**
+ * Session spend: "$X known + N unpriced turns", "Price unknown", "$0 · local" or "$X".
+ * `value` and `note` fill the stat tile; `text` is the one-line form.
+ */
+export function sessionSpendLabel(
+  s: Pick<SessionSummary, "turnCount" | "knownCostUsd" | "localTurnCount" | "unpricedTurnCount" | "priceCoverage">
+): { value: string; note: string | null; text: string } {
+  if (s.knownCostUsd === null) {
+    const note = s.turnCount > 0 ? `${plural(s.unpricedTurnCount, "turn")} without a known price` : null;
+    return { value: s.turnCount > 0 ? "Price unknown" : "$0", note, text: s.turnCount > 0 ? "Price unknown" : "$0" };
+  }
+  if (s.unpricedTurnCount > 0) {
+    const value = `${formatUsd(s.knownCostUsd)} known`;
+    const unpriced = `+ ${plural(s.unpricedTurnCount, "unpriced turn")}`;
+    const coverage = s.priceCoverage === null ? "" : ` · ${Math.round(s.priceCoverage * 100)}% of turns priced`;
+    return { value, note: unpriced + coverage, text: `${value} ${unpriced}` };
+  }
+  if (s.localTurnCount === s.turnCount && s.knownCostUsd === 0) {
+    return { value: "$0 · local", note: "Local inference", text: "$0 · local" };
+  }
+  const value = formatUsd(s.knownCostUsd);
+  return { value, note: null, text: value };
+}
+
+/** Lost to misses: known dollars (plus unpriced misses), or re-read tokens when no dollar figure exists. */
+export function sessionWastedLabel(
+  s: Pick<SessionSummary, "knownWastedUsd" | "unpricedWasteTurnCount" | "totalWastedTokens">
+): { value: string; unpricedNote: string | null } {
+  const unknown = s.unpricedWasteTurnCount;
+  const known = s.knownWastedUsd ?? 0;
+  if (known > 0) {
+    return unknown > 0
+      ? { value: `${formatUsd(known)} known`, unpricedNote: `+ ${plural(unknown, "unpriced miss", "unpriced misses")}` }
+      : { value: formatUsd(known), unpricedNote: null };
+  }
+  if ((s.totalWastedTokens ?? 0) > 0) {
+    return {
+      value: `${formatTokens(s.totalWastedTokens)} tok`,
+      unpricedNote: unknown > 0 ? `price unknown for ${plural(unknown, "miss", "misses")}` : null,
+    };
+  }
+  return { value: "$0", unpricedNote: null };
 }

@@ -9,7 +9,17 @@ import {
   type TurnSummary,
 } from "./api.js";
 import { DiffInspector } from "./DiffInspector.js";
-import { KIND_LABEL, costLabel, formatSeconds, formatTokens, formatUsd, hitLabel, isBreakTurn } from "./labels.js";
+import {
+  KIND_LABEL,
+  costLabel,
+  formatSeconds,
+  formatTokens,
+  formatUsd,
+  hitLabel,
+  isBreakTurn,
+  sessionSpendLabel,
+  sessionWastedLabel,
+} from "./labels.js";
 
 export { formatSeconds, formatTokens };
 
@@ -192,13 +202,8 @@ export function App() {
         ? `Live · ${ago(lastUpdate)}`
         : "Live";
 
-  const wasted = activeSession
-    ? (activeSession.knownWastedUsd ?? 0) > 0
-      ? formatUsd((activeSession.knownWastedUsd ?? 0))
-      : (activeSession.totalWastedTokens ?? 0) > 0
-        ? `${formatTokens(activeSession.totalWastedTokens)} tok`
-        : "$0"
-    : "$0";
+  const wasted = activeSession ? sessionWastedLabel(activeSession) : { value: "$0", unpricedNote: null };
+  const spend = activeSession ? sessionSpendLabel(activeSession) : null;
 
   return (
     <div class="shell">
@@ -243,7 +248,13 @@ export function App() {
               ) : (
                 "no cache breaks"
               )}
-              {(activeSession.knownWastedUsd ?? 0) > 0 && <> · {formatUsd((activeSession.knownWastedUsd ?? 0))} re-paid on misses</>}
+              {(activeSession.knownWastedUsd ?? 0) > 0 && (
+                <>
+                  {" "}
+                  · {formatUsd(activeSession.knownWastedUsd ?? 0)}
+                  {activeSession.unpricedWasteTurnCount > 0 ? " known" : ""} re-paid on misses
+                </>
+              )}
             </>
           ) : authNeeded ? (
             "This browser has not been signed in to this kvdiff run."
@@ -325,7 +336,8 @@ export function App() {
           </div>
           <div class="stat">
             <span class="stat-label">Session spend</span>
-            <span class="stat-value">{formatUsd(activeSession.knownCostUsd ?? 0)}</span>
+            <span class="stat-value">{spend?.value}</span>
+            {spend?.note && <span class="stat-note">{spend.note}</span>}
             {((activeSession.cacheReadCostUsd ?? 0) > 0 || (activeSession.cacheWriteCostUsd ?? 0) > 0) && (
               <span class="stat-note">
                 Read {formatUsd(activeSession.cacheReadCostUsd ?? 0)} · Write{" "}
@@ -336,7 +348,8 @@ export function App() {
           </div>
           <div class={`stat ${(activeSession.knownWastedUsd ?? 0) > 0 || (activeSession.totalWastedTokens ?? 0) > 0 ? "hot" : ""}`}>
             <span class="stat-label">Lost to misses</span>
-            <span class="stat-value">{wasted}</span>
+            <span class="stat-value">{wasted.value}</span>
+            {wasted.unpricedNote && <span class="stat-note">{wasted.unpricedNote}</span>}
             {(activeSession.totalWastedTokens ?? 0) > 0 && (
               <span class="stat-note">
                 {formatTokens(activeSession.totalWastedTokens)} tokens re-read

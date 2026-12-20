@@ -1,7 +1,7 @@
 import { useState } from "preact/hooks";
 import type { TurnSummary } from "./api.js";
 import { highlightSnippetAt } from "../../src/diff/highlight.js";
-import { KIND_LABEL, formatSeconds, formatTokens, isBreakTurn } from "./labels.js";
+import { KIND_LABEL, formatSeconds, formatTokens, isBreakTurn, turnCostLabel } from "./labels.js";
 
 export { highlightSnippetAt };
 
@@ -32,6 +32,7 @@ export function DiffInspector({ turn }: Props) {
         ? "warm-up"
         : `${Math.round(d.cacheHitRate * 100)}%`;
   const wastedUsd = d.wastedUsd ?? 0;
+  const cost = turnCostLabel(turn);
 
   const copyJsonReport = async () => {
     try {
@@ -70,8 +71,8 @@ export function DiffInspector({ turn }: Props) {
         <div class="figure">
           <dt>Turn cost</dt>
           <dd>
-            ${(turn.costUsd ?? 0).toFixed(4)}
-            {d.pricingKnown === false ? " (rate unknown)" : ""}
+            {cost.text}
+            {cost.note ? ` (${cost.note})` : ""}
           </dd>
         </div>
         <div class="figure">
