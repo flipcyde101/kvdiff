@@ -6,6 +6,7 @@ import {
   createGunzip,
   createInflate,
   gunzipSync,
+  inflateRawSync,
   inflateSync,
 } from "node:zlib";
 import type { Transform } from "node:stream";
@@ -404,21 +405,79 @@ async function listenAndVerifyProxyServer(
   return addr.port;
 }
 
-function decompressIfNeeded(
+/**
+ * Outcome of decoding a body by its Content-Encoding. Only `identity` and `decoded` carry text
+ * kvdiff may inspect; for the others the body is forwarded unchanged and never read as prompt text.
+ * `reason` is a stable code for logs (callers prefix it with `request_` or `response_`).
+ */
+export type DecodeResult =
+  | { status: "identity"; body: Buffer }
+  | { status: "decoded"; body: Buffer }
+  | { status: "unsupported"; reason: "encoding_unsupported"; encoding: string }
+  | { status: "corrupt"; reason: "decode_corrupt"; encoding: string }
+  | { status: "too_large"; reason: "decoded_too_large"; encoding: string; limit: number };
+
+const DECODERS: Record<string, (buf: Buffer, maxOutputLength: number) => Buffer> = {
+  gzip: (b, max) => gunzipSync(b, { maxOutputLength: max }),
+  "x-gzip": (b, max) => gunzipSync(b, { maxOutputLength: max }),
+  br: (b, max) => brotliDecompressSync(b, { maxOutputLength: max }),
+  deflate: (b, max) => {
+    try {
+      return inflateSync(b, { maxOutputLength: max });
+    } catch (err) {
+      // Some clients send raw DEFLATE without the zlib wrapper.
+      if ((err as NodeJS.ErrnoException).code !== "Z_DATA_ERROR") throw err;
+      return inflateRawSync(b, { maxOutputLength: max });
+    }
+  },
+};
+
+function parseContentEncodings(encodingHeader: string | string[] | undefined): string[] {
+  const raw = Array.isArray(encodingHeader) ? encodingHeader.join(",") : encodingHeader ?? "";
+  return raw
+    .split(",")
+    .map((e) => e.trim().toLowerCase())
+    .filter((e) => e && e !== "identity");
+}
+
+/** Decode a body by its Content-Encoding list (applied in order, so decoded in reverse). */
+export function decodeBody(
   buf: Buffer,
   encodingHeader: string | string[] | undefined,
   maxOutputLength = DEFAULT_MAX_REQUEST_BYTES
-): Buffer {
-  const enc = (Array.isArray(encodingHeader) ? encodingHeader[0] : encodingHeader ?? "").toLowerCase().trim();
-  if (!enc || buf.length === 0) return buf;
-  try {
-    if (enc.includes("gzip")) return gunzipSync(buf, { maxOutputLength });
-    if (enc.includes("br")) return brotliDecompressSync(buf, { maxOutputLength });
-    if (enc.includes("deflate")) return inflateSync(buf, { maxOutputLength });
-  } catch {
-    return buf;
+): DecodeResult {
+  const encodings = parseContentEncodings(encodingHeader);
+  if (encodings.length === 0 || buf.length === 0) return { status: "identity", body: buf };
+  const encoding = encodings.join(", ");
+  if (encodings.some((e) => !DECODERS[e])) {
+    return { status: "unsupported", reason: "encoding_unsupported", encoding };
   }
-  return buf;
+  let body = buf;
+  try {
+    for (const enc of [...encodings].reverse()) {
+      body = DECODERS[enc](body, maxOutputLength);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ERR_BUFFER_TOO_LARGE") {
+      return { status: "too_large", reason: "decoded_too_large", encoding, limit: maxOutputLength };
+    }
+    return { status: "corrupt", reason: "decode_corrupt", encoding };
+  }
+  return { status: "decoded", body };
+}
+
+function logSkippedInspection(what: string, code: string, detail: string): void {
+  try {
+    process.stderr.write(`[kvdiff] ${what}: inspection skipped (${code}; ${detail}). Forwarded unchanged.\n`);
+  } catch {
+    // stderr may already be closed during shutdown
+  }
+}
+
+function describeDecodeFailure(r: Exclude<DecodeResult, { status: "identity" | "decoded" }>): string {
+  if (r.status === "too_large") return `content-encoding ${r.encoding} decodes past ${r.limit} bytes`;
+  if (r.status === "corrupt") return `content-encoding ${r.encoding} did not decode`;
+  return `content-encoding ${r.encoding} is not supported`;
 }
 
 function createStreamingDecompressor(
@@ -686,7 +745,13 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
         );
         return;
       }
-      const inspectReqBuf = decompressIfNeeded(rawReqBuf, req.headers["content-encoding"], maxRequestBytes);
+      const reqDecoded = decodeBody(rawReqBuf, req.headers["content-encoding"], maxRequestBytes);
+      // An undecodable body is never read as prompt text: forward it unchanged and skip inspection.
+      const inspectable = reqDecoded.status === "identity" || reqDecoded.status === "decoded";
+      const inspectReqBuf = inspectable ? reqDecoded.body : Buffer.alloc(0);
+      if (!inspectable) {
+        logSkippedInspection(`${req.method} ${pathname}`, `request_${reqDecoded.reason}`, describeDecodeFailure(reqDecoded));
+      }
       const provider = detectProvider(normalized, req.headers, Boolean(opts.upstreamLocal));
       const upstreamBase = resolveUpstreamBase(provider, opts);
       const upstreamUrl = buildUpstreamUrl(
@@ -837,16 +902,21 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
                 usage = sseParser.finishUsage();
                 responseId = sseParser.responseId;
               } else {
-                const rawResp = decompressIfNeeded(
+                const respDecoded = decodeBody(
                   Buffer.concat(respChunks),
                   upstreamRes.headers["content-encoding"],
                   maxRequestBytes
                 );
                 let parsedPayload: unknown = null;
-                try {
-                  parsedPayload = JSON.parse(rawResp.toString("utf8"));
-                } catch {
-                  parsedPayload = null;
+                if (respDecoded.status === "identity" || respDecoded.status === "decoded") {
+                  try {
+                    parsedPayload = JSON.parse(respDecoded.body.toString("utf8"));
+                  } catch {
+                    parsedPayload = null;
+                  }
+                } else {
+                  // Usage stays unavailable; compressed bytes are never parsed as JSON.
+                  logSkippedInspection(`response to ${req.method} ${pathname}`, `response_${respDecoded.reason}`, describeDecodeFailure(respDecoded));
                 }
                 usage = parseProviderUsage(provider, parsedPayload);
                 responseId = extractResponseId(parsedPayload);
