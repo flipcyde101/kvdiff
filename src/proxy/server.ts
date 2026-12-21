@@ -132,11 +132,12 @@ const GENERATION_ROUTES: Record<ProviderKind, RegExp> = {
  * Paths only Google's APIs have, whatever the method: anything under an API version of Google's
  * own (`/v1beta`, `/v1beta1`, `/v1alpha`: model methods, cached contents, files, model lists,
  * Gemini's OpenAI-compatible surface), and a Vertex AI resource on `/v1`
- * (`/v1/projects/<p>/locations/<l>/...`, whoever the publisher). OpenAI, Anthropic and the local
- * servers have neither. R01: matching only model methods here sent a Google OAuth client's other
- * calls, Bearer token included, to the OpenAI upstream.
+ * (`/v1/projects/<p>/locations/...`, whoever the publisher; S15: the location list and a bare
+ * location `/v1/projects/<p>/locations/<l>` included). OpenAI, Anthropic and the local servers
+ * have neither. R01: matching only model methods here sent a Google OAuth client's other calls,
+ * Bearer token included, to the OpenAI upstream.
  */
-const GOOGLE_ONLY_ROUTE = /^\/v1(?:beta1?|alpha)(?:\/|$)|^\/v1\/projects\/[^/]+\/locations\/[^/]+\//;
+const GOOGLE_ONLY_ROUTE = /^\/v1(?:beta1?|alpha)(?:\/|$)|^\/v1\/projects\/[^/]+\/locations(?:\/|$)/;
 
 /**
  * A model method call on `/v1/`, the version Google shares with the OpenAI-compatible APIs. There
