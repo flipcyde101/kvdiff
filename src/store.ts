@@ -1168,7 +1168,9 @@ export class KvStore {
    * `buildTurn` is called exactly once (F06), with the final baseline (S02). A provisional
    * compaction comparison is resolved before the build with `options.diagnose`, a side-effect free
    * diagnosis of this request against a given baseline (see resolveBaseline). Without it the store
-   * cannot judge the candidate, so it uses the ordinary selection: no compaction comparison.
+   * cannot judge the candidate, so it uses the ordinary selection: no compaction comparison. A
+   * request left without any comparison that way is recorded as not compared (baselineUnreliable,
+   * unknown loss), naming the turn it may continue (F01).
    * A possible predecessor (no conversation identity links it, H4) is never the baseline: when the
    * request is structured as an agent's own compaction of it, the built turn gets a note and nothing
    * else (see possiblePredecessorNote).
@@ -1221,6 +1223,24 @@ export class KvStore {
         };
       }
       if (note) built = withPossiblePredecessor(built, note);
+      // Without the caller's pure diagnosis the store could not judge the provisional comparison
+      // (F01). A request with no other comparison is then recorded as not compared, with the turn it
+      // may continue named and an unknown loss: never as a first turn with a measured $0.
+      const unjudged = options?.diagnose || openerSentBefore(selection) ? null : selection.compactionCandidate;
+      if (unjudged && prevTurn === null && built.diagnosis.kind === "FIRST_TURN") {
+        built = {
+          ...built,
+          diagnosis: {
+            ...built.diagnosis,
+            baselineUnreliable: true,
+            wastedUsd: null,
+            summary:
+              `No reliable comparison: this request may continue turn #${unjudged.turnIndex} after a context compaction, but it was ` +
+              "recorded without a diagnosis that could judge that (recordTurnAtomic without options.diagnose), so it is not " +
+              "compared with that turn and no loss is counted: a loss, if there was one, is unmeasured.",
+          },
+        };
+      }
       const saved = this.recordTurn(built, fingerprint, options);
       this.db.exec("COMMIT");
       return saved;
