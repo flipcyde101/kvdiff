@@ -40,7 +40,7 @@ describe("UI: compaction figures are measured token counts", () => {
       { label: "Messages", value: "12 → 4" },
       { label: "Replaced", value: "10 · 1 kept" },
       { label: "Still cached", value: "3,000 tok" },
-      { label: "Uncached after compaction", value: "9,000 tok" },
+      { label: "Not cached", value: "9,000 tok" },
       { label: "One-time cost", value: "$0.0123" },
     ]);
   });
