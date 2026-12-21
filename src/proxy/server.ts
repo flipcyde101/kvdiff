@@ -189,10 +189,22 @@ export function requestProvider(
     if (method === "POST") return "gemini";
     // R01: not a method call, so the path says nothing about whose it is (`GET` of a model id
     // like `tuned:generateContent`); only the credential headers decide.
-    return detectProvider("/", headers, Boolean(opts.upstreamLocal));
+    return detectByMethod("/", headers, Boolean(opts.upstreamLocal), method);
   }
-  return detectProvider(route, headers, Boolean(opts.upstreamLocal));
+  // R01 part 3: the method goes along, so only a POST counts as a Gemini generation.
+  return detectByMethod(route, headers, Boolean(opts.upstreamLocal), method);
 }
+
+/**
+ * detectProvider with the request method as its fourth argument (R01 part 3). Typed here so the
+ * call also compiles against a detectProvider that does not take the method yet.
+ */
+const detectByMethod: (
+  urlPath: string,
+  headers: Record<string, string | string[] | undefined>,
+  isLocalUpstream: boolean,
+  method?: string
+) => ProviderKind = detectProvider;
 
 function normalizeIncomingUrl(rawUrl: string): { pathname: string; search: string; normalized: string } {
   const qIdx = rawUrl.indexOf("?");
