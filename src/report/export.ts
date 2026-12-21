@@ -257,6 +257,10 @@ export function exportShareReport(
     content,
   };
 
+  if (opts.outPath !== undefined && opts.outPath.trim() === "") {
+    // Resolved, "" is the current directory itself (Neon U15): nothing is written.
+    throw new ShareReportError("write_failed", "Could not write the report: the output path is empty. Nothing was written.", { path: opts.outPath, errno: null });
+  }
   const target =
     opts.outPath !== undefined
       ? resolve(opts.cwd ?? process.cwd(), opts.outPath)

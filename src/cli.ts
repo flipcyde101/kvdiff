@@ -494,6 +494,8 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env):
       formatProvided = true;
     } else if (arg === "--out") {
       parsed.outPath = requireValue("--out", ++i);
+      // Neon U15: "" (an unset `--out "$OUT"`) resolves to the current directory itself.
+      if (parsed.outPath.trim() === "") throw new Error(`Invalid --out "${parsed.outPath}": expected a file path`);
     } else if (arg === "--force") {
       parsed.force = true;
     } else if (arg === "--include-excerpts") {
