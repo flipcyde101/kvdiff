@@ -919,6 +919,11 @@ export class KvStore {
       }
       // No timing is rebuilt for the ordinary miss; an unknown loss has no token count either.
       diagnosisExpr = typeof lost === "number" ? "json_remove(diagnosis_json, '$.wastedMs')" : "json_remove(diagnosis_json, '$.wastedMs', '$.wastedTokens')";
+    } else if (typeof diagnosis.compaction === "object" && diagnosis.compaction !== null && !Array.isArray(diagnosis.compaction)) {
+      // A compaction's one-time re-cache cost is the same figure as its wasted dollars, so the two
+      // are repriced together (N35). Only a confirmed compaction has one.
+      sets.push("'$.compaction.recacheUsd', ?");
+      params.push(kind === "COMPACTED" ? wastedUsd : null);
     }
     this.db
       .prepare(`

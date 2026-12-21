@@ -133,7 +133,8 @@ function canonical(value: unknown, ignore: ReadonlySet<string>): string {
   const strip = (v: unknown): unknown => {
     if (Array.isArray(v)) return v.map(strip);
     if (isRecord(v)) {
-      const out: Record<string, unknown> = {};
+      // No prototype: on a plain object, assigning a "__proto__" key sets the prototype, not a property (N35).
+      const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
       for (const k of Object.keys(v)) if (!ignore.has(k)) out[k] = strip(v[k]);
       return out;
     }
