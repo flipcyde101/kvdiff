@@ -333,27 +333,39 @@ function keptPrefixService(
 }
 
 /**
- * Whether this build's rule still confirms a compaction an earlier build recorded as confirmed, from
- * the two stored requests and the counts (Astra R04, historical part): the request is structured
- * like a compaction of the earlier one with no structural gap, and the kept part's service is shown
- * (see keptPrefixService). The continuity link is not rechecked: the earlier build's store chose the
- * baseline. False when a body is missing, so a confirmation nothing backs is withdrawn.
+ * What this build's rule makes of a compaction an earlier build recorded as confirmed, from the two
+ * stored requests and the counts (Astra R04, historical part; B11-01):
+ * - "confirmed": structured like a compaction of the earlier request with no structural gap, and
+ *   the kept part's service is shown (see keptPrefixService);
+ * - "unproven": the structure holds but the service is not shown, or a body is missing or
+ *   unreadable, so nothing shows what the structure is: a confirmation nothing backs is withdrawn;
+ * - "not_compaction": both requests are read and are not structured as a compaction: `gaps` lists the
+ *   structural checks that failed, empty when there is no compaction shape at all.
+ * The continuity link is not rechecked: the earlier build's store chose the baseline.
  */
-export function compactionStillConfirmed(
+export type CompactionRecheck =
+  | { outcome: "confirmed" }
+  | { outcome: "unproven" }
+  | { outcome: "not_compaction"; gaps: CompactionEvidenceGap[] };
+
+export function recheckConfirmedCompaction(
   provider: ProviderKind,
   prevBody: string | null,
   currBody: string | null,
   baselineUsage: TokenUsage,
   currUsage: TokenUsage
-): boolean {
-  if (!prevBody || !currBody) return false;
+): CompactionRecheck {
+  if (!prevBody || !currBody) return { outcome: "unproven" };
   const prevObj = safeJsonParse(prevBody);
   const currObj = safeJsonParse(currBody);
-  if (!prevObj || !currObj) return false;
+  if (!prevObj || !currObj) return { outcome: "unproven" };
   const shape = detectCompaction(provider, prevObj, currObj);
-  if (!shape || shape.gaps.length > 0) return false;
+  if (!shape) return { outcome: "not_compaction", gaps: [] };
+  if (shape.gaps.length > 0) return { outcome: "not_compaction", gaps: [...shape.gaps] };
   const totalPrompt = effectivePromptTokens(currUsage);
-  return keptPrefixService(shape, effectivePromptTokens(baselineUsage), currUsage.cacheReadTokens, totalPrompt) === "served";
+  return keptPrefixService(shape, effectivePromptTokens(baselineUsage), currUsage.cacheReadTokens, totalPrompt) === "served"
+    ? { outcome: "confirmed" }
+    : { outcome: "unproven" };
 }
 
 /** Provider-specific advice for keeping the prefix in front of the history cached across compaction. */
