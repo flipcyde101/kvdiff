@@ -42,6 +42,18 @@ const LOCAL_DROPPED_FRACTION = 0.1;
 /** Unchanged prompt bytes before a break that should have survived on a dense-attention model (~64 tokens). */
 const HYBRID_MIN_STABLE_BYTES = 256;
 
+/**
+ * The healthy-hit rule: the turn read from cache and lost no more than the tolerated margin of what
+ * it could have read (the smaller of the baseline's prompt and its own). Also used when the store
+ * re-evaluates an older row against its baseline (Astra B11-01).
+ */
+export function healthyHit(provider: ProviderKind, expectedCacheable: number, totalPrompt: number, cacheReadTokens: number): boolean {
+  const comparableTokens = Math.min(expectedCacheable, totalPrompt);
+  const lostTokens = expectedCacheable > 0 ? Math.max(0, comparableTokens - cacheReadTokens) : 0;
+  const allowedLoss = Math.max(LOSS_FLOOR_TOKENS[provider], Math.round(comparableTokens * LOSS_FRACTION));
+  return cacheReadTokens > 0 && (expectedCacheable === 0 || lostTokens <= allowedLoss);
+}
+
 function safeJsonParse(raw: string): Record<string, unknown> | null {
   try {
     const parsed = JSON.parse(raw);
@@ -647,10 +659,7 @@ export function diagnoseCacheBreak(params: {
   // scaled by the previous prompt alone, a prompt that shrank would be allowed to lose all of itself.
   const comparableTokens = Math.min(expectedCacheable, totalPrompt);
   const lostTokens = expectedCacheable > 0 ? Math.max(0, comparableTokens - currUsage.cacheReadTokens) : 0;
-  const allowedLoss = Math.max(LOSS_FLOOR_TOKENS[provider], Math.round(comparableTokens * LOSS_FRACTION));
-
-  const isHealthyHit =
-    currUsage.cacheReadTokens > 0 && (expectedCacheable === 0 || lostTokens <= allowedLoss);
+  const isHealthyHit = healthyHit(provider, expectedCacheable, totalPrompt, currUsage.cacheReadTokens);
 
   const base = {
     byteOffset: located.byteOffset,

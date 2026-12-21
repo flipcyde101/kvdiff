@@ -31,7 +31,7 @@ import {
 } from "./diff/thread.js";
 import { costStatusFor, estimateCost, isCostAvailable } from "./pricing.js";
 import { cacheMeasured, effectivePromptTokens } from "./usage.js";
-import { cacheTtlMs, cacheTtlPolicy, diagnoseCacheBreak, recheckConfirmedCompaction, type CompactionRecheck } from "./diff/diagnose.js";
+import { cacheTtlMs, cacheTtlPolicy, diagnoseCacheBreak, healthyHit, recheckConfirmedCompaction, type CompactionRecheck } from "./diff/diagnose.js";
 
 const GZIP_MIN_BYTES = 256;
 /** A diagnosis that still carries a prompt excerpt. */
@@ -990,15 +990,24 @@ export class KvStore {
     // no compaction shape) is an ordinary history change, rebuilt like a downgrade with the gaps found.
     const recheck = downgrade ? null : this.recheckConfirmation(r, diagnosis);
     const reclassified = recheck?.outcome === "not_compaction" ? recheck.gaps : null;
-    const ordinaryMiss = downgrade || reclassified !== null;
-    const unmeasuredCompaction = !ordinaryMiss && (retiredCompactionLoss(diagnosis) || recheck?.outcome === "unproven");
-    const kind = ordinaryMiss ? "HISTORY_MUTATED" : unmeasuredCompaction ? "NONE" : (diagnosis.kind ?? "UNKNOWN");
+    // Round 12: a reclassified turn follows the ordinary rules, so a healthy hit against the baseline
+    // is no break (kind NONE, measured $0); a 0.1.x downgrade keeps its own rule (D02).
+    const rebuilt = downgrade || reclassified !== null;
+    const baseline = rebuilt ? this.legacyBaselinePrompt(r, diagnosis.prevTurnIndex) : null;
+    const billedNow = usage ? effectivePromptTokens({ ...usage, effectivePromptTokens: undefined }) : 0;
+    const healthyRecheck =
+      reclassified !== null &&
+      baseline !== null &&
+      measurementEligible(usage, complete, "NONE") &&
+      healthyHit(provider, baseline.promptTokens, billedNow, usage!.cacheReadTokens);
+    const ordinaryMiss = rebuilt && !healthyRecheck;
+    const unmeasuredCompaction = !rebuilt && (retiredCompactionLoss(diagnosis) || recheck?.outcome === "unproven");
+    const kind = ordinaryMiss ? "HISTORY_MUTATED" : healthyRecheck || unmeasuredCompaction ? "NONE" : (diagnosis.kind ?? "UNKNOWN");
     // Only a measurement backs a loss figure, a zero included (N02): an unmeasured turn's $0 is unknown.
     const measuredUsage = measurementEligible(usage, complete, kind);
     // The earlier compaction rule counted every uncached token as re-cache; as an ordinary miss only
     // the baseline's prompt could have been lost, so the loss is rebuilt from it, or unknown (D02).
-    const baseline = ordinaryMiss ? this.legacyBaselinePrompt(r, diagnosis.prevTurnIndex) : null;
-    let lost: number | null | undefined = diagnosis.wastedTokens;
+    let lost: number | null | undefined = healthyRecheck ? 0 : diagnosis.wastedTokens;
     if (ordinaryMiss) {
       lost =
         measuredUsage && baseline !== null
@@ -1034,7 +1043,7 @@ export class KvStore {
         const expected = ordinaryMiss && baseline ? baseline.promptTokens : usage!.cacheReadTokens + lost;
         wastedUsd = known && est ? estimateCost(model, usage!, expected, { provider, ttl1h, atMs }).wastedUsd : null;
       } else {
-        wastedUsd = ordinaryMiss || (diagnosis.wastedUsd !== null && diagnosis.wastedUsd !== undefined) ? 0 : null;
+        wastedUsd = rebuilt || (diagnosis.wastedUsd !== null && diagnosis.wastedUsd !== undefined) ? 0 : null;
       }
     } else if (!ordinaryMiss && NO_LOSS_KINDS.has(kind) && diagnosis.wastedUsd === 0) {
       wastedUsd = 0;
@@ -1073,7 +1082,7 @@ export class KvStore {
       params.push(openerReplayed ? OPENER_SEEN_SUMMARY : this.recordedParent(r) ? UNCOMPARED_PARENT_SUMMARY : PARENT_MISSING_SUMMARY);
     }
     let diagnosisExpr = "diagnosis_json";
-    if (ordinaryMiss) {
+    if (rebuilt) {
       // The compaction note it keeps: a 0.1.x one gets the continuity gap it always lacked (D02); one
       // whose structural gaps were found (B11-01, here or on an earlier pass) keeps those, without a
       // service claim; one with no compaction shape has no note at all.
@@ -1090,9 +1099,13 @@ export class KvStore {
       const prevIndex = diagnosis.prevTurnIndex;
       // The baseline's prompt bounds the loss; it does not show the provider had cached all of it (F05).
       const fmt = (n: number) => Math.round(n).toLocaleString("en-US");
-      sets.push("'$.kind', 'HISTORY_MUTATED'", "'$.summary', ?");
+      sets.push(`'$.kind', '${kind}'`, "'$.summary', ?");
       params.push(
-        `${LEGACY_COMPACTION_SUMMARY} under a rule that also matched ordinary edits, ` +
+        healthyRecheck
+          ? `${LEGACY_COMPACTION_SUMMARY}, but its requests are not structured as one. It is a healthy cache hit: ` +
+            `${fmt(usage!.cacheReadTokens)} of its ${fmt(billedNow)} prompt tokens were read from cache, within the ` +
+            `tolerated margin of baseline turn #${prevIndex}'s ${fmt(baseline!.promptTokens)}-token prompt, so no loss is counted.`
+          : `${LEGACY_COMPACTION_SUMMARY} under a rule that also matched ordinary edits, ` +
           "so it is counted as an ordinary history change. " +
           (typeof lost === "number" && baseline !== null
             ? `Estimated ordinary loss: ${fmt(lost)} prompt tokens not read from cache, bounded by baseline turn ` +
@@ -1170,7 +1183,7 @@ export class KvStore {
         known && est ? est.inputCostUsd : 0,
         known ? (wastedUsd ?? 0) : 0,
         known && est && est.uncertainReasons.length > 0 ? JSON.stringify(est.uncertainReasons) : null,
-        ordinaryMiss ? "HISTORY_MUTATED" : unmeasuredCompaction ? "NONE" : null,
+        ordinaryMiss ? "HISTORY_MUTATED" : healthyRecheck || unmeasuredCompaction ? "NONE" : null,
         hitRate,
         usagePatch,
         ...params,
