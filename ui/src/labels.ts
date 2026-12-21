@@ -17,11 +17,8 @@ import {
   sessionWastedLabel,
   splitHealNotes,
   UPPER_BOUND_PREFIX,
-  LOWER_BOUND_PREFIX,
   ceilFixed,
-  formatUsdLowerBound,
   formatUsdUpperBound,
-  lossIsLowerBound,
   usageConflictLines,
 } from "../../src/report/measure-labels.js";
 
@@ -330,8 +327,6 @@ export function hitLabel(t: TurnSummary): { text: string; tone: "muted" | "hot" 
 
 /** The cost cell's short form of "at most" (the row is one line; see UPPER_BOUND_PREFIX). */
 const CELL_UPPER_BOUND = "≤ ";
-/** The cost cell's short form of "at least" (see LOWER_BOUND_PREFIX). */
-const CELL_LOWER_BOUND = "≥ ";
 
 /**
  * Cost cell: wasted dollars when the price is known, else re-read tokens and time, else latency.
@@ -345,7 +340,7 @@ export function costLabel(t: TurnSummary): string {
 
 /** The cost cell in words, for the turn's accessible name: "about" for "~", "at most" for "≤". */
 export function costLabelSpoken(t: TurnSummary): string {
-  return costLabel(t).replace("~", "about ").replace(CELL_UPPER_BOUND, UPPER_BOUND_PREFIX).replace(CELL_LOWER_BOUND, LOWER_BOUND_PREFIX);
+  return costLabel(t).replace("~", "about ").replace(CELL_UPPER_BOUND, UPPER_BOUND_PREFIX);
 }
 
 function costFigure(t: TurnSummary): string | null {
@@ -356,13 +351,11 @@ function costFigure(t: TurnSummary): string | null {
     const rewritten = d.compaction?.rewrittenTokens ?? d.wastedTokens ?? 0;
     if (rewritten > 0) return `${bound}${formatTokens(rewritten)} tok re-cache`;
   }
-  // A proven kept-prefix shortfall is a minimum: "≥", rounded down.
-  const atLeast = lossIsLowerBound(d) ? CELL_LOWER_BOUND : "";
-  if (d.wastedUsd !== null && d.wastedUsd > 0) return `${atLeast}${atLeast ? formatUsdLowerBound(d.wastedUsd) : formatUsd(d.wastedUsd)} lost`;
+  if (d.wastedUsd !== null && d.wastedUsd > 0) return `${formatUsd(d.wastedUsd)} lost`;
   const tokens = d.wastedTokens ?? 0;
   if (tokens > 0) {
     const time = typeof d.wastedMs === "number" && d.wastedMs > 0 ? ` · ${formatSeconds(d.wastedMs)}` : "";
-    return `${atLeast}${formatTokens(tokens)} tok${time}`;
+    return `${formatTokens(tokens)} tok${time}`;
   }
   return null;
 }
@@ -409,7 +402,7 @@ export function compactionRecacheLabel(
   const figure =
     usd === null || usd === undefined
       ? "unknown"
-      : `${bound}${usd > 0 || tokens <= 0 ? formatUsd(usd) : `${formatTokens(tokens)} tok`}`;
+      : `${bound}${usd > 0 || tokens <= 0 ? (bound ? formatUsdUpperBound(usd) : formatUsd(usd)) : `${formatTokens(tokens)} tok`}`;
   return `+ ${figure} compaction re-cache (expected)`;
 }
 
@@ -506,15 +499,13 @@ function lossFigure(t: TurnSummary): string {
   const d = t.diagnosis;
   // A compaction's figure is its one-time re-cache: an upper bound when new items follow the summary.
   const bound = d.kind === "COMPACTED" && recacheIsUpperBound(d.compaction) ? UPPER_BOUND_PREFIX : "";
-  // A proven kept-prefix shortfall is a minimum: "at least", rounded down.
-  const atLeast = !bound && lossIsLowerBound(d) ? LOWER_BOUND_PREFIX : "";
-  const usd = (n: number) => (bound ? formatUsdUpperBound(n) : atLeast ? formatUsdLowerBound(n) : formatUsd(n));
-  if (d.wastedUsd !== null && d.wastedUsd > 0) return `${bound}${atLeast}${usd(d.wastedUsd)}`;
+  const usd = (n: number) => (bound ? formatUsdUpperBound(n) : formatUsd(n));
+  if (d.wastedUsd !== null && d.wastedUsd > 0) return `${bound}${usd(d.wastedUsd)}`;
   const tokens = d.wastedTokens ?? 0;
   if (tokens > 0) {
     const price = d.wastedUsd === null && t.costStatus !== "local" ? " · price unknown" : "";
     const time = typeof d.wastedMs === "number" && d.wastedMs > 0 ? ` · ${formatSeconds(d.wastedMs)}` : "";
-    return `${bound}${atLeast}${formatTokens(tokens)} tok${price}${time}`;
+    return `${bound}${formatTokens(tokens)} tok${price}${time}`;
   }
   // H3: "none" only for a loss that was measured as zero (dollars or re-read tokens recorded as 0).
   // Complete prompt counters alone do not say a loss was measured: an absent figure is unknown.

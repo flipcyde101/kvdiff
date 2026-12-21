@@ -8,10 +8,7 @@ import {
   splitHealNotes,
   turnList,
   UPPER_BOUND_PREFIX,
-  LOWER_BOUND_PREFIX,
   ceilFixed,
-  floorFixed,
-  lossIsLowerBound,
 } from "../report/measure-labels.js";
 import { effectivePromptTokens } from "../usage.js";
 
@@ -66,7 +63,7 @@ export function formatReread(d: CacheDiagnosis): string {
   const tokens = d.wastedTokens ?? 0;
   if (tokens <= 0) return "";
   const time = typeof d.wastedMs === "number" && d.wastedMs > 0 ? ` (${fmtSec(d.wastedMs)})` : "";
-  return `re-read ${lossIsLowerBound(d) ? LOWER_BOUND_PREFIX : ""}${fmtInt(tokens)} tok${time}`;
+  return `re-read ${fmtInt(tokens)} tok${time}`;
 }
 
 /**
@@ -147,10 +144,7 @@ export function formatTurnLine(turn: TurnSummary): string {
     // Expected: say what the compaction cost once instead of flagging it as waste.
     return `${parts.join(" | ")} | ${formatCompaction(d)}${notHealed ? ` | ${notHealed}` : ""}`;
   }
-  if (d.wastedUsd !== null && d.wastedUsd > 0) {
-    // A proven kept-prefix shortfall is a minimum: "at least", rounded down.
-    parts.push(lossIsLowerBound(d) ? `wasted ${LOWER_BOUND_PREFIX}-$${floorFixed(d.wastedUsd, 4)}` : `wasted -$${d.wastedUsd.toFixed(4)}`);
-  }
+  if (d.wastedUsd !== null && d.wastedUsd > 0) parts.push(`wasted -$${d.wastedUsd.toFixed(4)}`);
   else if (d.wastedUsd === null && (d.wastedTokens ?? 0) > 0) parts.push("wasted price unknown");
   const reread = formatReread(d);
   if (reread) parts.push(reread);

@@ -21,38 +21,15 @@ export function formatUsd(n: number): string {
 }
 
 /**
- * `n` at `places` decimals, rounded up (8A06): a figure shown after "at most" must not fall below
- * the bound it stands for. toFixed rounds to the nearest; one rounded down is raised by one unit.
+ * `n` (nonnegative) at `places` decimals, rounded up (8A06): a figure shown after "at most" must
+ * not fall below the bound it stands for, by any margin (Astra r9 8A06: no tolerance). The nearest
+ * figure is kept only when it is not below `n`; otherwise the next step up is shown.
  */
 export function ceilFixed(n: number, places: number): string {
-  const unit = 10 ** -places;
-  const nearest = Number(n.toFixed(places));
-  return (nearest < n - unit * 1e-6 ? nearest + unit : nearest).toFixed(places);
-}
-
-/** `n` at `places` decimals, rounded down: a figure shown after "at least" must not exceed it. */
-export function floorFixed(n: number, places: number): string {
-  const unit = 10 ** -places;
-  const nearest = Number(n.toFixed(places));
-  return (nearest > n + unit * 1e-6 ? nearest - unit : nearest).toFixed(places);
-}
-
-/** formatUsd for a figure that bounds a value from below: rounded down at the shown precision. */
-export function formatUsdLowerBound(n: number): string {
-  return `$${floorFixed(n, n >= 1 ? 2 : 4)}`;
-}
-
-/** In front of a loss that is a minimum (see lossIsLowerBound). */
-export const LOWER_BOUND_PREFIX = "at least ";
-
-/**
- * Whether a turn's loss (wastedTokens, wastedUsd) is a minimum: the counts prove part of a
- * compaction's kept prefix was missed (compaction.keptShortfallTokens), and only that proven part
- * is counted. Read structurally: rows and builds without the field are not minimums.
- */
-export function lossIsLowerBound(d: { compaction?: object }): boolean {
-  const c = d.compaction;
-  return c !== undefined && "keptShortfallTokens" in c && typeof c.keptShortfallTokens === "number";
+  const nearest = n.toFixed(places);
+  if (Number(nearest) >= n) return nearest;
+  const scale = 10 ** places;
+  return ((Math.round(Number(nearest) * scale) + 1) / scale).toFixed(places);
 }
 
 /** formatUsd for a figure that bounds a value from above: rounded up at the shown precision. */
