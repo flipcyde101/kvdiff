@@ -108,6 +108,7 @@ All notable changes to kvdiff are recorded here. The format follows [Keep a Chan
 - An invalid optional token counter (NaN, infinite or negative), such as one cache-write TTL bucket, is treated as not reported rather than as 0, so the other bucket is no longer inferred as the whole write and priced at the opposite lifetime. The prompt size every rate uses is always a finite number.
 - `--heal-timestamps` no longer pins a clock where it cannot save a cache prefix: not across a model switch (a Gemini model named in the URL included), and on Anthropic not when the tools, which render in front of the system prompt, differ from the baseline's (per-tool breakpoints aside, in sorted order when `--heal` sorts them). The clock is forwarded as sent.
 - A Gemini request that spells a container both ways is read in full: a `generationConfig` without a schema no longer hides a `generation_config` response schema, nor an empty `cachedContent` a `cached_content` context cache. A Claude Code request with no tools whose only system block is its billing line keeps nothing in front of the summary, so its compaction is not confirmed on the line's bytes.
+- Healing refuses an OpenAI Chat request whose deprecated `functions` entries carry `strict`, which only tool definitions accept, and the clock pin reads a list of system text parts only up to the first part without text, so a malformed later part no longer costs the pin on an earlier one.
 
 ### Known limitations
 
