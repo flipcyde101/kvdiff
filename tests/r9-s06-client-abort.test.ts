@@ -148,7 +148,10 @@ describe("S06: a client that leaves while the reply is paused for backpressure",
     sock.write(
       `POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(json)}\r\n\r\n${json}`
     );
-    await sent.promise; // the whole reply has left the upstream
+    // The proxy stops reading the upstream while this client is paused, so the upstream finishes
+    // sending only if the OS socket buffers hold the whole reply (Linux, Windows); macOS's smaller
+    // loopback buffers do not. Either way the reply is paused for backpressure when the client leaves.
+    await Promise.race([sent.promise, new Promise((r) => setTimeout(r, 1000))]);
     await new Promise((r) => setTimeout(r, 200));
     sock.destroy();
     await closed;
