@@ -1554,7 +1554,9 @@ export async function main(
 
       process.exitCode = exitCode;
     } finally {
-      if (tokenFile) withdrawAccessToken(env, args.host, proxy.port, proxy.accessToken);
+      // Unconditional, as in serve and demo: publishing can fail after its first file (Neon V16).
+      // Only files still holding this run's token are removed.
+      withdrawAccessToken(env, args.host, proxy.port, proxy.accessToken);
       try {
         // This run's recordings were drained above, before the summary and the gates were read;
         // waiting again cannot change what was reported (N06).

@@ -129,6 +129,7 @@ All notable changes to kvdiff are recorded here. The format follows [Keep a Chan
 - A Responses continuation that sends a stored prompt (`prompt: {"id": ...}`) with neither `input` nor `instructions` keeps its `previous_response_id`, so it is compared with its parent, or has an unknown loss when the parent was not recorded, instead of being a measured $0 first turn. A change of stored prompt between such requests is located as a system change, not as a raw completion prompt.
 - Re-evaluating an older database keeps a turn on a local model named with an `ollama/`, `local/` or `vllm/` prefix under another provider as local inference ($0), as live pricing does, instead of making it unmeasured or legacy when its usage is incomplete.
 - `kvdiff report --out` that names a folder (an existing folder such as `.`, or a path ending in a separator such as `reports/`) is refused with `write_failed` (`errno` `EISDIR`) before anything is written. A trailing separator used to be dropped, writing a file named `reports`; an existing folder left a temporary file in its parent and was reported as `output_exists` with advice to pass `--force`.
+- Wrap mode removes its per-port UI token file when writing the `ui-token` copy fails, as `serve`, `ui` and `demo` already did; only a file still holding that run's token is removed. On macOS and Linux a token file is now written as a new owner-only file and renamed into place, so an existing world-readable file never holds the new token and a symlink at that path is replaced rather than followed.
 
 ### Known limitations
 

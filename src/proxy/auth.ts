@@ -1,6 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import type http from "node:http";
 
 /** Query parameter carrying the access token on the link kvdiff prints at startup. */
@@ -81,13 +81,19 @@ export function isAuthorizedRequest(req: http.IncomingMessage, token: string, po
  */
 export function writeAccessTokenFile(path: string, token: string): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  writeFileSync(path, `${token}\n`, { encoding: "utf8", mode: 0o600 });
-  if (process.platform !== "win32") {
-    try {
-      chmodSync(path, 0o600);
-    } catch {
-      // best effort: the mode passed to writeFileSync already applies to new files
-    }
+  if (process.platform === "win32") {
+    writeFileSync(path, `${token}\n`, { encoding: "utf8", mode: 0o600 });
+    return;
+  }
+  // Neon V16: a new file only this user can read, renamed over the path. Writing in place left an
+  // existing world-readable file holding the token until a chmod, and followed a symlink there.
+  const tmp = join(dirname(path), `.ui-token-${randomBytes(8).toString("hex")}.tmp`);
+  try {
+    writeFileSync(tmp, `${token}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    renameSync(tmp, path);
+  } catch (err) {
+    rmSync(tmp, { force: true });
+    throw err;
   }
 }
 
