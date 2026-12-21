@@ -2202,12 +2202,33 @@ function wastedUsdKnown(d: CacheDiagnosis, status: CostStatus, complete: boolean
  * A generation the provider did not complete confirms no compaction (N16): its cache counts are
  * preliminary, so they cannot show the kept part was served. The compaction's structure stays as a
  * note (possible, service unknown) and nothing is counted, as for any compaction whose service
- * cannot be shown (see CompactionFacts.prefixService).
+ * cannot be shown (see CompactionFacts.prefixService). On any other kind the note claims no service
+ * or re-cache either, and a hit's wording, which says no loss is recorded, is replaced: the loss of
+ * an incomplete generation is unknown (Neon T07).
  */
 function withoutUnmeasuredCompaction(d: CacheDiagnosis): CacheDiagnosis {
-  if (d.kind !== "COMPACTED") return d;
   const c = d.compaction;
   const fmt = (n: number) => Math.round(n).toLocaleString("en-US");
+  if (d.kind !== "COMPACTED") {
+    if (!c) return d;
+    const note = c.prefixService === "served" || c.recacheUsd !== null ? { ...c, prefixService: "unknown" as const, recacheUsd: null } : c;
+    const hit = d.kind === "NONE" && d.wastedUsd === 0;
+    if (note === c && !hit) return d;
+    return {
+      ...d,
+      compaction: note,
+      ...(hit
+        ? {
+            wastedUsd: null,
+            summary:
+              `History shaped like a context compaction (${fmt(c.messagesBefore)} → ${fmt(c.messagesAfter)} messages), but the generation ` +
+              "did not complete, so its token counts are preliminary: they show neither a cache hit nor a loss, and no loss is counted. " +
+              "A loss, if there was one, is unmeasured.",
+          }
+        : {}),
+    };
+  }
+  const { attribution: _attribution, ...kept } = c ?? ({} as CompactionFacts);
   return {
     ...d,
     kind: "NONE",
@@ -2221,7 +2242,7 @@ function withoutUnmeasuredCompaction(d: CacheDiagnosis): CacheDiagnosis {
     ...(c
       ? {
           compaction: {
-            ...c,
+            ...(kept as CompactionFacts),
             prefixService: "unknown" as const,
             recacheUsd: null,
             confidence: "possible" as const,
