@@ -1290,36 +1290,52 @@ function systemBlocks(provider: ProviderKind, operation: HealOperation, buf: Buf
    * Each element's `text`, as blocks `<key>.<index>` keyed also by the element's other members.
    * 8A01: an element whose `type` is not "text" offers no text to pin. The walk ends at the first
    * element without text: the prefix ends there, and a later element is never read, so a malformed
-   * one cannot cost the pins before it (Neon T14).
+   * one cannot cost the pins before it (Neon T14). That includes one naming a key twice, which is
+   * uncomparable before any member is read (Neon U13). True when every element held text.
    */
-  const parts = (key: string, list: JsonSpan) => {
+  const parts = (key: string, list: JsonSpan): boolean => {
     const elements = readArray(buf, list.start).elements;
     if (elements.length === 0) marker(key, "empty");
     for (let i = 0; i < elements.length; i++) {
       const el = elements[i];
       if (!isObjectAt(buf, el)) {
         block(`${key}.${i}`, undefined);
-        break;
+        return false;
       }
       const part = readObject(buf, el.start);
+      if (hasDuplicateKeys(part)) {
+        uncomparable(`${key}.${i}`);
+        return false;
+      }
       const typeSpan = member(part, "type");
       const textType = typeSpan === undefined || readString(buf, typeSpan) === "text";
       const partMeta = meta(part, ["text"]);
       if (partMeta === null) {
         uncomparable(`${key}.${i}`);
-        break;
+        return false;
       }
       const text = textType ? member(part, "text") : undefined;
       block(`${key}.${i}${partMeta}`, text);
-      if (!text || !isStringAt(buf, text)) break;
+      if (!text || !isStringAt(buf, text)) return false;
     }
+    return true;
   };
-  /** A string (block `<key>`) or a list of text parts (blocks `<key>.<index>`). */
-  const content = (key: string, span: JsonSpan | undefined) => {
-    if (span === undefined) return marker(key, "absent");
-    if (kindAt(buf, span) === "null") return marker(key, "null");
-    if (isArrayAt(buf, span)) parts(key, span);
-    else block(key, span);
+  /**
+   * A string (block `<key>`) or a list of text parts (blocks `<key>.<index>`). True when the walk
+   * may go on to the next message: the content ended on text or a marker (U13).
+   */
+  const content = (key: string, span: JsonSpan | undefined): boolean => {
+    if (span === undefined) {
+      marker(key, "absent");
+      return true;
+    }
+    if (kindAt(buf, span) === "null") {
+      marker(key, "null");
+      return true;
+    }
+    if (isArrayAt(buf, span)) return parts(key, span);
+    block(key, span);
+    return isStringAt(buf, span);
   };
   if (provider === "anthropic") {
     content("system", member(root, "system"));
@@ -1355,6 +1371,10 @@ function systemBlocks(provider: ProviderKind, operation: HealOperation, buf: Buf
   for (let i = 0; i < messages.length; i++) {
     if (!isObjectAt(buf, messages[i])) break;
     const msg = readObject(buf, messages[i].start);
+    if (hasDuplicateKeys(msg)) {
+      uncomparable(`messages.${i}`);
+      break;
+    }
     const roleSpan = member(msg, "role");
     const role = roleSpan ? readString(buf, roleSpan) : undefined;
     if (role !== "system" && role !== "developer") break;
@@ -1364,7 +1384,7 @@ function systemBlocks(provider: ProviderKind, operation: HealOperation, buf: Buf
       uncomparable(`messages.${i}.${role}`);
       break;
     }
-    content(`messages.${i}.${role}${messageMeta}`, member(msg, "content"));
+    if (!content(`messages.${i}.${role}${messageMeta}`, member(msg, "content"))) break;
   }
   return out;
 }
