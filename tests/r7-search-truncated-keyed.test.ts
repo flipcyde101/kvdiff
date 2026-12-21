@@ -5,6 +5,7 @@ import { diagnoseCacheBreak } from "../src/diff/diagnose.js";
 import { extractConversationFingerprint } from "../src/diff/thread.js";
 import type { CacheDiagnosis, TokenUsage, TurnRecord } from "../src/types.js";
 import { CC_SUMMARY_OPENING, SESSION_A, claudeCodeMetadata } from "./helpers/claude-code.js";
+import { DEMO_SUMMARY_DETAIL, DEMO_SYSTEM, DEMO_TOOLS } from "./helpers/compaction-sizes.js";
 
 /**
  * Seventh review, R10 (Astra's open question): the sixth-round test of a truncated ancestor search
@@ -22,11 +23,12 @@ afterEach(() => {
 });
 
 const model = "claude-sonnet-4-5";
-const system = "You are an expert TypeScript systems engineer working on the checkout-service monorepo.";
-const tools = [{ name: "bash_exec", description: "Execute a shell command in the workspace.", input_schema: { type: "object" } }];
+// R04: sized like the demo, so the request can hold the 82,800 tokens measured after the compaction.
+const system = DEMO_SYSTEM;
+const tools = DEMO_TOOLS;
 const history = (n: number) =>
   Array.from({ length: n }, (_, i) => ({ role: i % 2 === 0 ? "user" : "assistant", content: i === 0 ? "Audit checkout webhook idempotency." : `Turn ${i}: inspected the webhook handler.` }));
-const summary = { role: "user", content: `${CC_SUMMARY_OPENING} a per-event lock key now serializes the webhook deliveries.` };
+const summary = { role: "user", content: `${CC_SUMMARY_OPENING} a per-event lock key now serializes the webhook deliveries. ${DEMO_SUMMARY_DETAIL}` };
 const next = { role: "user", content: "Add a regression test that replays the same webhook twice in parallel." };
 const body = (messages: unknown[]) => ({ model, max_tokens: 4096, metadata: claudeCodeMetadata(SESSION_A), system, tools, messages });
 const hitUsage: TokenUsage = { inputTokens: 100, cacheReadTokens: 78_000, cacheWriteTokens: 300, outputTokens: 50, totalPromptTokens: 78_400 };

@@ -160,7 +160,8 @@ describe("D01: the public baseline helper agrees with atomic recording", () => {
 
   it("a confirmed Claude Code compaction: the helper with a judge returns the predecessor atomic recording used", () => {
     const store = newStore();
-    const summary = { role: "user", content: CC_SUMMARY };
+    // R04: the kept part and the summary are large enough in bytes for the 2,348-token prompt.
+    const summary = { role: "user", content: `${CC_SUMMARY} ${"z".repeat(1_000)}` };
     record({ store, provider: "anthropic", model: claude, body: { ...KEYED, model: claude, system, tools: ctools, messages: history(1) }, usage: { inputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 1_900, outputTokens: 50, totalPromptTokens: 2_000 } });
     const t2 = record({ store, provider: "anthropic", model: claude, body: { ...KEYED, model: claude, system, tools: ctools, messages: history(31) }, usage: { inputTokens: 100, cacheReadTokens: 60_000, cacheWriteTokens: 900, outputTokens: 50, totalPromptTokens: 61_000 } });
     const body = { ...KEYED, model: claude, system, tools: ctools, messages: [summary] };

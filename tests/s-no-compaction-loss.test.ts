@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { diagnoseCacheBreak } from "../src/diff/diagnose.js";
 import { detectCompaction } from "../src/diff/compaction.js";
 import type { BaselineRelation, ProviderKind, TokenUsage, TurnRecord } from "../src/types.js";
+import { DEMO_SUMMARY_DETAIL, DEMO_SYSTEM, DEMO_TOOLS } from "./helpers/compaction-sizes.js";
 
 /**
  * Owner decision, 2026-12-20: kvdiff 0.2.0 counts no compaction loss. A compaction turn, confirmed or
@@ -142,11 +143,10 @@ describe("Neon S04: confirm strictly", () => {
   });
 
   it("reads reaching a known, positive bound against a measured baseline still confirm", () => {
-    const system = "You are an expert TypeScript systems engineer working on the checkout-service monorepo.";
-    const tools = [{ name: "bash_exec", description: "Execute a shell command in the workspace.", input_schema: { type: "object" } }];
-    const b = (messages: unknown[]) => ({ model: claude, system, tools, messages });
+    // Sized like the demo, so the request's sizes can hold the measured prompt (Astra R04).
+    const b = (messages: unknown[]) => ({ model: claude, system: DEMO_SYSTEM, tools: DEMO_TOOLS, messages });
     const p = prev("anthropic", claude, b(history(16)), usage(112_000, 116_800));
-    const d = diagnose("anthropic", claude, p, b([summary]), usage(78_000, 82_800));
+    const d = diagnose("anthropic", claude, p, b([{ ...summary, content: `${summary.content} ${DEMO_SUMMARY_DETAIL}` }]), usage(78_000, 82_800));
     expect(d.kind).toBe("COMPACTED");
     expect(d.compaction).toMatchObject({ confidence: "confirmed", prefixService: "served", uncachedTokens: 4_800 });
     expect(d.wastedTokens).toBe(4_800);

@@ -18,6 +18,7 @@ import {
   claudeCodeMetadata,
   claudeCodeUserId,
 } from "./helpers/claude-code.js";
+import { DEMO_SUMMARY_DETAIL, DEMO_SYSTEM, DEMO_TOOLS } from "./helpers/compaction-sizes.js";
 
 /**
  * Claude Code sends no prompt_cache_key to Anthropic, so after H4 its compactions had no link to
@@ -125,12 +126,13 @@ function newStore(): KvStore {
 }
 
 // The demo's shape: a small system prompt and tools, served from cache in full after the compaction.
-const system = "You are an expert TypeScript systems engineer working on the checkout-service monorepo.";
-const tools = [{ name: "bash_exec", description: "Execute a shell command in the workspace.", input_schema: { type: "object" } }];
+// R04: sized like the demo, so the request can hold the 82,800 tokens measured after the compaction.
+const system = DEMO_SYSTEM;
+const tools = DEMO_TOOLS;
 const history = (n: number) =>
   Array.from({ length: n }, (_, i) => ({ role: i % 2 === 0 ? "user" : "assistant", content: i === 0 ? "Audit checkout webhook idempotency." : `Turn ${i}: inspected the handler.` }));
 const compacted = [
-  { role: "user", content: `${CC_SUMMARY_OPENING} a per-event lock key now serializes the webhook deliveries.` },
+  { role: "user", content: `${CC_SUMMARY_OPENING} a per-event lock key now serializes the webhook deliveries. ${DEMO_SUMMARY_DETAIL}` },
   { role: "user", content: "Add a regression test that replays the same webhook twice in parallel." },
 ];
 const body = (metadata: unknown, messages: unknown[]) => ({ model: "claude-sonnet-4-5", max_tokens: 4096, metadata, system, tools, messages });

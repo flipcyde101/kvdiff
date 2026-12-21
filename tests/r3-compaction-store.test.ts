@@ -4,6 +4,7 @@ import { diagnoseCacheBreak } from "../src/diff/diagnose.js";
 import { extractConversationFingerprint } from "../src/diff/thread.js";
 import type { ProviderKind, TokenUsage, TurnRecord } from "../src/types.js";
 import { SESSION_A, claudeCodeMetadata } from "./helpers/claude-code.js";
+import { keptPad, prose } from "./helpers/compaction-sizes.js";
 
 /**
  * R03 (third review): live recording must find a compaction's real predecessor, which has more
@@ -123,16 +124,23 @@ describe("Codex Responses compaction through recordTurnAtomic (1 → 31 → 1 it
 
 describe("Claude Code /compact through recordTurnAtomic", () => {
   const model = "claude-sonnet-4-5";
-  const system = [{ type: "text", text: "You are Claude Code, Anthropic's official CLI for Claude.", cache_control: { type: "ephemeral" } }];
   const tools = [{ name: "Bash", description: "Run a shell command.", input_schema: { type: "object", properties: { command: { type: "string" } } } }];
   const history = (n: number) =>
     Array.from({ length: n }, (_, i) => ({
       role: i % 2 === 0 ? "user" : "assistant",
       content: i === 0 ? "Fix the flaky login test." : `Step ${i}: ran the login test suite and read src/auth/session.ts.`,
     }));
+  // R04: the summary holds up to 2,000 uncached tokens, and the system prompt the 8,000 read.
   const SUMMARY =
     "This session is being continued from a previous conversation that ran out of context. The conversation is summarized below: " +
-    "the flake came from a shared session cookie between parallel workers; each worker now gets its own cookie jar.";
+    `the flake came from a shared session cookie between parallel workers; each worker now gets its own cookie jar. ${prose(2_400)}`;
+  const systemWith = (pad: string) => [{ type: "text", text: `You are Claude Code, Anthropic's official CLI for Claude. ${pad}`, cache_control: { type: "ephemeral" } }];
+  const system = systemWith(
+    keptPad("anthropic", (x) => [
+      { model, system: systemWith(x), tools, messages: history(11) },
+      { model, system: systemWith(x), tools, messages: [{ role: "user", content: SUMMARY }] },
+    ], 7_800)
+  );
 
   function chain(store: KvStore): TurnRecord[] {
     return [

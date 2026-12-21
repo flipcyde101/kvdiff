@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { diagnoseCacheBreak } from "../src/diff/diagnose.js";
 import type { ProviderKind, TokenUsage, TurnRecord } from "../src/types.js";
+import { keptPad, prose } from "./helpers/compaction-sizes.js";
 
 /**
  * Context compaction (Claude Code /compact and auto-compact, Codex compaction, Gemini CLI
@@ -65,7 +66,27 @@ function anthropicHistory(n: number): Array<{ role: string; content: string }> {
 
 describe("COMPACTED: Anthropic Messages (Claude Code /compact)", () => {
   const model = "claude-sonnet-4-5";
-  const system = [{ type: "text", text: "You are Claude Code.", cache_control: { type: "ephemeral" } }];
+  // R04: the kept part is as large as the 18,000 tokens read, and the summary as its 6,500 uncached ones.
+  const systemWith = (pad: string) => [{ type: "text", text: `You are Claude Code. ${pad}`, cache_control: { type: "ephemeral" } }];
+  const compactedMessages = [
+    {
+      role: "user",
+      content:
+        "This session is being continued from a previous conversation that ran out of context. The conversation is summarized below: we traced the race to a missing idempotency key and added a lock. " +
+        prose(7_000),
+    },
+    { role: "user", content: "Now add a regression test." },
+  ];
+  const system = systemWith(
+    keptPad(
+      "anthropic",
+      (pad) => [
+        { model, system: systemWith(pad), tools: TOOLS_ANTHROPIC, messages: anthropicHistory(20) },
+        { model, system: systemWith(pad), tools: TOOLS_ANTHROPIC, messages: compactedMessages },
+      ],
+      17_800
+    )
+  );
   const prev = prevTurn(
     "anthropic",
     model,
@@ -77,14 +98,7 @@ describe("COMPACTED: Anthropic Messages (Claude Code /compact)", () => {
     model,
     system,
     tools: TOOLS_ANTHROPIC,
-    messages: [
-      {
-        role: "user",
-        content:
-          "This session is being continued from a previous conversation that ran out of context. The conversation is summarized below: we traced the race to a missing idempotency key and added a lock.",
-      },
-      { role: "user", content: "Now add a regression test." },
-    ],
+    messages: compactedMessages,
   };
   const usage: TokenUsage = { inputTokens: 300, cacheReadTokens: 18_000, cacheWriteTokens: 6_200, outputTokens: 500, totalPromptTokens: 24_500 };
 
@@ -242,7 +256,7 @@ describe("COMPACTED: OpenAI", () => {
       { inputTokens: 500, cacheReadTokens: 30_000, cacheWriteTokens: 0, outputTokens: 100, totalPromptTokens: 30_500 },
       "/v1/chat/completions"
     );
-    const d = diagnose("openai", model, prev, { model, tools, messages: [sys, { role: "user", content: "This session is being continued from a previous conversation. Summary so far: ..." }, { role: "user", content: "continue" }] }, {
+    const d = diagnose("openai", model, prev, { model, tools, messages: [sys, { role: "user", content: `This session is being continued from a previous conversation. Summary so far: ${prose(1_600)}` }, { role: "user", content: "continue" }] }, {
       inputTokens: 700,
       cacheReadTokens: 2_048,
       cacheWriteTokens: 0,
@@ -277,12 +291,21 @@ describe("COMPACTED: OpenAI", () => {
 
 describe("COMPACTED: Gemini contents (Gemini CLI compression)", () => {
   const model = "gemini-3.1-pro-preview";
-  const systemInstruction = { parts: [{ text: "You are Gemini CLI." }] };
   const tools = [{ functionDeclarations: [{ name: "read_file", parameters: { type: "object" } }] }];
   const contents = Array.from({ length: 14 }, (_, i) => ({
     role: i % 2 === 0 ? "user" : "model",
     parts: [{ text: `step ${i}: looked at the build` }],
   }));
+  // R04: the kept part holds the 6,000 tokens read, and the snapshot the 1,500 uncached ones.
+  const snapshot = [
+    { role: "user", parts: [{ text: `<state_snapshot>build fixed, tests pending. ${prose(1_700)}</state_snapshot>` }] },
+    { role: "model", parts: [{ text: "Got it. Thanks for the additional context!" }] },
+    { role: "user", parts: [{ text: "run the tests" }] },
+  ];
+  const instructionWith = (pad: string) => ({ parts: [{ text: `You are Gemini CLI. ${pad}` }] });
+  const systemInstruction = instructionWith(
+    keptPad("gemini", (pad) => [{ systemInstruction: instructionWith(pad), tools, contents }, { systemInstruction: instructionWith(pad), tools, contents: snapshot }], 5_900)
+  );
   const prev = prevTurn(
     "gemini",
     model,
@@ -299,11 +322,7 @@ describe("COMPACTED: Gemini contents (Gemini CLI compression)", () => {
       {
         systemInstruction,
         tools,
-        contents: [
-          { role: "user", parts: [{ text: "<state_snapshot>build fixed, tests pending</state_snapshot>" }] },
-          { role: "model", parts: [{ text: "Got it. Thanks for the additional context!" }] },
-          { role: "user", parts: [{ text: "run the tests" }] },
-        ],
+        contents: snapshot,
       },
       { inputTokens: 1_500, cacheReadTokens: 6_000, cacheWriteTokens: 0, outputTokens: 100, totalPromptTokens: 7_500 }
     );

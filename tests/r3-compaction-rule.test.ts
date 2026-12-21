@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { diagnoseCacheBreak } from "../src/diff/diagnose.js";
 import type { BaselineRelation, ProviderKind, TokenUsage, TurnRecord } from "../src/types.js";
+import { keptPad, prose } from "./helpers/compaction-sizes.js";
 
 /**
  * R02/R04 (third review): COMPACTED removes a turn from breaks and losses, so it needs strong
@@ -61,6 +62,17 @@ const history = (n: number) =>
 const CC_SUMMARY =
   "This session is being continued from a previous conversation that ran out of context. The conversation is summarized below: " +
   "the race came from two webhook deliveries passing the idempotency check together; a per-event lock now serializes them and the handler tests pass.";
+
+/**
+ * A system prompt and a summary as large as a confirmed compaction's token counts say (R04): the kept
+ * part's bound lands just under the tokens read, and the summary holds the uncached ones.
+ */
+function sized(prevMessages: unknown[], next: unknown[], read: number, uncached: number) {
+  const messages = [{ role: "user", content: `${CC_SUMMARY} ${prose(uncached + 400)}` }, ...next];
+  const sys = (pad: string) => [{ ...system[0], text: `${system[0].text} ${pad}` }];
+  const pad = keptPad("anthropic", (x) => [{ model, system: sys(x), tools, messages: prevMessages }, { model, system: sys(x), tools, messages }], read - 200);
+  return { system: sys(pad), messages };
+}
 
 describe("R02: ordinary edits are never an expected compaction", () => {
   it("the reviewer's example: shortening the last user instruction to 'Summarize this' stays an ordinary miss", () => {
@@ -139,10 +151,11 @@ describe("R02: ordinary edits are never an expected compaction", () => {
 });
 
 describe("R04: the uncached prompt is not all compaction cost", () => {
-  const p = prev("anthropic", model, { model, system, tools, messages: history(16) }, {
+  const big = sized(history(16), [{ role: "user", content: "Add a regression test that replays the same webhook twice." }], 78_000, 4_800);
+  const p = prev("anthropic", model, { model, system: big.system, tools, messages: history(16) }, {
     inputTokens: 160, cacheReadTokens: 112_000, cacheWriteTokens: 4_640, outputTokens: 50, totalPromptTokens: 116_800,
   });
-  const curr = { model, system, tools, messages: [{ role: "user", content: CC_SUMMARY }, { role: "user", content: "Add a regression test that replays the same webhook twice." }] };
+  const curr = { model, system: big.system, tools, messages: big.messages };
 
   it("an expired prefix (nothing read from cache) is no confirmation, and no invented loss (eighth review, B8-01)", () => {
     const d = diagnose("anthropic", model, p, curr, {
@@ -180,10 +193,11 @@ describe("R04: the uncached prompt is not all compaction cost", () => {
 
 describe("real agent shapes stay confirmed", () => {
   it("Claude Code /compact: the whole history replaced by the continuation summary", () => {
-    const p = prev("anthropic", model, { model, system, tools, messages: history(20) }, {
+    const sz = sized(history(20), [{ role: "user", content: "Now add a regression test." }], 18_000, 6_500);
+    const p = prev("anthropic", model, { model, system: sz.system, tools, messages: history(20) }, {
       inputTokens: 200, cacheReadTokens: 140_000, cacheWriteTokens: 9_800, outputTokens: 400, totalPromptTokens: 150_000,
     });
-    const d = diagnose("anthropic", model, p, { model, system, tools, messages: [{ role: "user", content: CC_SUMMARY }, { role: "user", content: "Now add a regression test." }] }, {
+    const d = diagnose("anthropic", model, p, { model, system: sz.system, tools, messages: sz.messages }, {
       inputTokens: 300, cacheReadTokens: 18_000, cacheWriteTokens: 6_200, outputTokens: 500, totalPromptTokens: 24_500,
     });
     expect(d.kind).toBe("COMPACTED");
@@ -191,7 +205,6 @@ describe("real agent shapes stay confirmed", () => {
   });
 
   it("Codex Responses compaction: 31 items replaced by one summary item (the first item, R02)", () => {
-    const instructions = "You are Codex, a coding agent.";
     const rtools = [{ type: "function", name: "shell", parameters: { type: "object", properties: { cmd: { type: "string" } } } }];
     const env = { type: "message", role: "user", content: [{ type: "input_text", text: "<environment_context>cwd=/repo</environment_context>" }] };
     const items: unknown[] = [{ type: "message", role: "user", content: [{ type: "input_text", text: "Port the parser to streaming." }] }];
@@ -199,14 +212,20 @@ describe("real agent shapes stay confirmed", () => {
       items.push({ type: "function_call", name: "shell", call_id: `c${i}`, arguments: `{"cmd":"rg parse ${i}"}` });
       items.push({ type: "function_call_output", call_id: `c${i}`, output: `src/parse.ts:${i}: fn parse()` });
     }
-    const p = prev("openai", "gpt-5.4", { model: "gpt-5.4", instructions, tools: rtools, input: items }, {
-      inputTokens: 1_000, cacheReadTokens: 60_000, cacheWriteTokens: 0, outputTokens: 300, totalPromptTokens: 61_000,
-    });
     const summary = {
       type: "message",
       role: "user",
-      content: [{ type: "input_text", text: "Another language model started to solve this problem and produced a summary of its thinking process: the parser was split into a tokenizer and a state machine, with tests for chunk boundaries still to write." }],
+      content: [{ type: "input_text", text: `Another language model started to solve this problem and produced a summary of its thinking process: the parser was split into a tokenizer and a state machine, with tests for chunk boundaries still to write. ${prose(2_500)}` }],
     };
+    // R04: the instructions hold the 4,096 tokens read, and the summary the 2,300 uncached ones.
+    const pad = keptPad("openai", (x) => [
+      { model: "gpt-5.4", instructions: `You are Codex, a coding agent. ${x}`, tools: rtools, input: items },
+      { model: "gpt-5.4", instructions: `You are Codex, a coding agent. ${x}`, tools: rtools, input: [summary] },
+    ], 3_996);
+    const instructions = `You are Codex, a coding agent. ${pad}`;
+    const p = prev("openai", "gpt-5.4", { model: "gpt-5.4", instructions, tools: rtools, input: items }, {
+      inputTokens: 1_000, cacheReadTokens: 60_000, cacheWriteTokens: 0, outputTokens: 300, totalPromptTokens: 61_000,
+    });
     const d = diagnose("openai", "gpt-5.4", p, { model: "gpt-5.4", instructions, tools: rtools, input: [summary] }, {
       inputTokens: 2_300, cacheReadTokens: 4_096, cacheWriteTokens: 0, outputTokens: 200, totalPromptTokens: 6_396,
     });

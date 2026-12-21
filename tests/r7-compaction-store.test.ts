@@ -5,6 +5,7 @@ import { diagnoseCacheBreak } from "../src/diff/diagnose.js";
 import { extractConversationFingerprint } from "../src/diff/thread.js";
 import type { CacheDiagnosis, TokenUsage, TurnRecord } from "../src/types.js";
 import { CC_SUMMARY_OPENING, SESSION_A, claudeCodeMetadata } from "./helpers/claude-code.js";
+import { DEMO_SUMMARY_DETAIL, DEMO_SYSTEM, DEMO_TOOLS } from "./helpers/compaction-sizes.js";
 
 /**
  * Seventh review, R04: a confirmed compaction whose summary is followed by another request reports
@@ -47,11 +48,12 @@ function record(store: KvStore, body: unknown, usage: TokenUsage): TurnRecord {
 }
 
 // The demo's shape: a small system prompt and tools, so the reads provably cover them.
-const system = "You are an expert TypeScript systems engineer working on the checkout-service monorepo.";
-const tools = [{ name: "bash_exec", description: "Execute a shell command in the workspace.", input_schema: { type: "object" } }];
+// R04: sized like the demo, so the request can hold the 82,800 tokens measured after the compaction.
+const system = DEMO_SYSTEM;
+const tools = DEMO_TOOLS;
 const history = (n: number, topic = "webhook") =>
   Array.from({ length: n }, (_, i) => ({ role: i % 2 === 0 ? "user" : "assistant", content: i === 0 ? `Audit checkout ${topic} idempotency.` : `Turn ${i}: inspected the ${topic} handler.` }));
-const summary = { role: "user", content: `${CC_SUMMARY_OPENING} a per-event lock key now serializes the webhook deliveries.` };
+const summary = { role: "user", content: `${CC_SUMMARY_OPENING} a per-event lock key now serializes the webhook deliveries. ${DEMO_SUMMARY_DETAIL}` };
 const next = { role: "user", content: "Add a regression test that replays the same webhook twice in parallel." };
 const body = (messages: unknown[]) => ({ model: "claude-sonnet-4-5", max_tokens: 4096, metadata: claudeCodeMetadata(SESSION_A), system, tools, messages });
 const warm = (total: number): TokenUsage => ({ inputTokens: 1_200, cacheReadTokens: 0, cacheWriteTokens: total - 1_200, outputTokens: 50, totalPromptTokens: total });
@@ -73,7 +75,7 @@ describe("R04: the session counts compactions whose re-cache figure is an upper 
     // The compacted conversation grows, then compacts again to a summary alone.
     const grown = [summary, next, ...history(14).slice(1)];
     record(store, body(grown), hit(118_000));
-    const c2 = record(store, body([{ role: "user", content: `${CC_SUMMARY_OPENING} the regression test passes.` }]), afterCompaction);
+    const c2 = record(store, body([{ role: "user", content: `${CC_SUMMARY_OPENING} the regression test passes. ${DEMO_SUMMARY_DETAIL}` }]), afterCompaction);
     expect(c2.diagnosis.kind).toBe("COMPACTED");
     expect(c2.diagnosis.compaction?.attribution).toBeUndefined();
     s = store.getSessionSummary("s")!;
@@ -98,7 +100,9 @@ describe("R04: the session counts compactions whose re-cache figure is an upper 
  * required one, so a tool-only conversation could never be compared with the turn it compacted.
  */
 describe("N25: a conversation without a system prompt can be compacted too", () => {
-  const toolOnly = (messages: unknown[]) => ({ model: "claude-sonnet-4-5", max_tokens: 4096, metadata: claudeCodeMetadata(SESSION_A), tools, messages });
+  // R04: the tools carry the bytes the demo's system prompt would, so the kept part holds the 78,000 tokens read.
+  const toolOnlyTools = [{ ...tools[0], description: `${tools[0].description} ${DEMO_SYSTEM}` }];
+  const toolOnly = (messages: unknown[]) => ({ model: "claude-sonnet-4-5", max_tokens: 4096, metadata: claudeCodeMetadata(SESSION_A), tools: toolOnlyTools, messages });
   const fpOf = (b: unknown) => extractConversationFingerprint("anthropic", Buffer.from(JSON.stringify(b), "utf8"));
 
   it("the fingerprint of such a request has no system hash", () => {

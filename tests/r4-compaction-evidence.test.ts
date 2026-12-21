@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { diagnoseCacheBreak } from "../src/diff/diagnose.js";
 import { detectCompaction } from "../src/diff/compaction.js";
 import type { BaselineRelation, ProviderKind, TokenUsage, TurnRecord } from "../src/types.js";
+import { keptPad } from "./helpers/compaction-sizes.js";
 
 /**
  * Fourth review, R02/R04/D07/H4/M12: a compaction is confirmed only on strong structure, partial
@@ -106,8 +107,13 @@ describe("R02: a summary request after a rewind is never a confirmed compaction"
 });
 
 describe("R04: an independent prefix loss is never folded into the compaction exemption", () => {
-  // Tools and system prompt carry most of the bytes, so the kept prefix is about 94% of the prompt.
-  const bigTools = [{ name: "bash_exec", description: "Execute a shell command. " + "x".repeat(60_000), input_schema: { type: "object" } }];
+  // Tools and system prompt carry most of the bytes, so the kept prefix is about 94% of the prompt:
+  // its bound lands just under the 78,000 tokens read, and the summary holds the 4,800 uncached (R04).
+  const summary = [{ role: "user", content: CC_SUMMARY + " " + "y".repeat(5_200) }];
+  const toolsWith = (pad: string) => [{ name: "bash_exec", description: "Execute a shell command. " + pad, input_schema: { type: "object" } }];
+  const bigTools = toolsWith(
+    keptPad("anthropic", (x) => [{ model, system, tools: toolsWith(x), messages: history(20) }, { model, system, tools: toolsWith(x), messages: summary }], 77_800)
+  );
 
   it("78,000-token stable prefix, 45,000 reads and a 4,800-token summary: not confirmed, and no loss counted", () => {
     // Bytes enough to hold 82,000 kept tokens (a token spans at least one byte).
@@ -132,7 +138,7 @@ describe("R04: an independent prefix loss is never folded into the compaction ex
     const p = prev("anthropic", model, { model, system, tools: bigTools, messages: history(20) }, {
       inputTokens: 100, cacheReadTokens: 120_000, cacheWriteTokens: 1_900, outputTokens: 50, totalPromptTokens: 122_000,
     });
-    const curr = { model, system, tools: bigTools, messages: [{ role: "user", content: CC_SUMMARY + " " + "y".repeat(600) }] };
+    const curr = { model, system, tools: bigTools, messages: summary };
     const d = diagnose("anthropic", model, p, curr, {
       inputTokens: 800, cacheReadTokens: 78_000, cacheWriteTokens: 4_000, outputTokens: 50, totalPromptTokens: 82_800,
     });

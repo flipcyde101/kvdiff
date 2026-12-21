@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { diagnoseCacheBreak } from "../src/diff/diagnose.js";
 import { detectCompaction } from "../src/diff/compaction.js";
 import type { TokenUsage, TurnRecord } from "../src/types.js";
+import { prose } from "./helpers/compaction-sizes.js";
 
 /**
  * Sixth review, R04: no byte-share estimate splits a compaction's miss. A compaction is confirmed
@@ -19,7 +20,9 @@ const history = (n: number) =>
   Array.from({ length: n }, (_, i) => ({ role: i % 2 === 0 ? "user" : "assistant", content: `Step ${i}: read src/webhooks/stripe.ts and ran the tests again.` }));
 const CC_SUMMARY =
   "This session is being continued from a previous conversation that ran out of context. The conversation is summarized below: " +
-  "a per-event lock now serializes the webhook deliveries.";
+  "a per-event lock now serializes the webhook deliveries. " +
+  // R04: large enough in bytes for the up to 4,810 uncached tokens these turns report beside the kept part.
+  prose(5_200);
 
 function prevTurn(tools: unknown[], usage: TokenUsage): TurnRecord {
   return {
@@ -98,8 +101,7 @@ describe("R04: a partly served kept prefix is not confirmed, and counts no loss"
     });
     expect(d.kind).not.toBe("COMPACTED");
     expect(d.compaction?.prefixService).not.toBe("served");
-    // 5,100 uncached tokens cannot fit the kept part's bound and the summary's bytes together: the
-    // counts contradict a bound, so they prove no shortfall either, and no loss is counted.
+    // No reads prove nothing about the kept part, and kvdiff counts no miss on a compaction.
     expect(d.wastedUsd).toBeNull();
   });
 });

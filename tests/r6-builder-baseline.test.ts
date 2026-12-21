@@ -4,6 +4,7 @@ import { diagnoseCacheBreak } from "../src/diff/diagnose.js";
 import { extractConversationFingerprint } from "../src/diff/thread.js";
 import type { CacheDiagnosis, TokenUsage, TurnRecord } from "../src/types.js";
 import { SESSION_A, claudeCodeMetadata } from "./helpers/claude-code.js";
+import { keptPad, prose } from "./helpers/compaction-sizes.js";
 
 /**
  * Sixth review, S02: the turn builder runs once and receives the final baseline. A provisional
@@ -17,12 +18,19 @@ afterEach(() => {
 });
 
 const claude = "claude-sonnet-4-5";
-const system = [{ type: "text", text: "You are Claude Code.", cache_control: { type: "ephemeral" } }];
 const tools = [{ name: "Bash", description: "Run a shell command.", input_schema: { type: "object" } }];
 const history = (n: number) => Array.from({ length: n }, (_, i) => ({ role: i % 2 === 0 ? "user" : "assistant", content: `step ${i}` }));
+// R04: the summary holds the 2,000 uncached tokens of the compacted turn, and the system prompt the 8,000 read.
+const SUMMARY = `This session is being continued from a previous conversation that ran out of context. Summary: lock added. ${prose(2_300)}`;
+const systemWith = (pad: string) => [{ type: "text", text: `You are Claude Code. ${pad}`, cache_control: { type: "ephemeral" } }];
+const system = systemWith(
+  keptPad("anthropic", (x) => [
+    { model: claude, system: systemWith(x), tools, messages: history(21) },
+    { model: claude, system: systemWith(x), tools, messages: [{ role: "user", content: SUMMARY }] },
+  ], 7_800)
+);
 // Seventh review, H4: the link is Claude Code's session; this fixture sent prompt_cache_key "conv-1", which links nothing.
 const body = (messages: unknown[]) => ({ metadata: claudeCodeMetadata(SESSION_A), model: claude, system, tools, messages });
-const SUMMARY = "This session is being continued from a previous conversation that ran out of context. Summary: lock added.";
 
 let clock = 1_768_000_000_000;
 function record(store: KvStore, b: unknown, usage: TokenUsage, judge: boolean, seen: Array<number | null> = []): TurnRecord {

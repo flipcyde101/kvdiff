@@ -15,6 +15,7 @@ import {
 } from "../src/diff/thread.js";
 import type { CacheDiagnosis, ProviderKind, TokenUsage, TurnRecord } from "../src/types.js";
 import { CC_SUMMARY_OPENING, SESSION_A, SESSION_B, claudeCodeMetadata } from "./helpers/claude-code.js";
+import { DEMO_SUMMARY_DETAIL, DEMO_SYSTEM, DEMO_TOOLS } from "./helpers/compaction-sizes.js";
 
 /**
  * Seventh review, H4 and N15.
@@ -154,12 +155,13 @@ describe("N15: the client's prompt_cache_key is kept as a hash only", () => {
 // ---- H4 -----------------------------------------------------------------------------------------
 
 const claude = "claude-sonnet-4-5";
-const ccSystem = "You are an expert TypeScript systems engineer working on the checkout-service monorepo.";
-const ccTools = [{ name: "bash_exec", description: "Execute a shell command in the workspace.", input_schema: { type: "object" } }];
+// R04: sized like the demo, so the request can hold the 82,800 tokens measured after the compaction.
+const ccSystem = DEMO_SYSTEM;
+const ccTools = DEMO_TOOLS;
 const ccHistory = (n: number) =>
   Array.from({ length: n }, (_, i) => ({ role: i % 2 === 0 ? "user" : "assistant", content: i === 0 ? "Audit checkout webhook idempotency." : `Turn ${i}: inspected the handler.` }));
 const ccCompacted = [
-  { role: "user", content: `${CC_SUMMARY_OPENING} a per-event lock key now serializes the webhook deliveries.` },
+  { role: "user", content: `${CC_SUMMARY_OPENING} a per-event lock key now serializes the webhook deliveries. ${DEMO_SUMMARY_DETAIL}` },
   { role: "user", content: "Add a regression test that replays the same webhook twice in parallel." },
 ];
 const ccBody = (extra: Record<string, unknown>, messages: unknown[]) => ({ model: claude, max_tokens: 4096, ...extra, system: ccSystem, tools: ccTools, messages });

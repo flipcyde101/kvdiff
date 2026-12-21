@@ -6,6 +6,7 @@ import { evaluateCiGates, parseArgs } from "../src/cli.js";
 import { formatExitSummary, formatTurnLine } from "../src/launcher/hud.js";
 import type { TokenUsage, TurnRecord } from "../src/types.js";
 import { SESSION_A, claudeCodeMetadata } from "./helpers/claude-code.js";
+import { keptPad, prose } from "./helpers/compaction-sizes.js";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
@@ -13,7 +14,6 @@ afterEach(() => {
 });
 
 const model = "claude-sonnet-4-5";
-const system = "You are Claude Code.";
 const tools = [{ name: "bash_exec", description: "Run a command.", input_schema: { type: "object" } }];
 /**
  * The conversation identity: Claude Code's session, the only link from a rewritten history to its
@@ -22,6 +22,19 @@ const tools = [{ name: "bash_exec", description: "Run a command.", input_schema:
  */
 const KEYED = { metadata: claudeCodeMetadata(SESSION_A) };
 const history = Array.from({ length: 12 }, (_, i) => ({ role: i % 2 === 0 ? "user" : "assistant", content: `step ${i}` }));
+// R04: the summary holds the 3,000 uncached tokens, and the system prompt the 8,000 read.
+const compactedMessages = [
+  { role: "user", content: `This session is being continued from a previous conversation. Summary: lock added. ${prose(3_300)}` },
+  { role: "user", content: "add the test" },
+];
+const system = `You are Claude Code. ${keptPad(
+  "anthropic",
+  (pad) => [
+    { model, system: `You are Claude Code. ${pad}`, tools, messages: history },
+    { model, system: `You are Claude Code. ${pad}`, tools, messages: compactedMessages },
+  ],
+  7_900
+)}`;
 
 /** Record a request through the same baseline lineage the proxy uses. */
 function record(store: KvStore, sessionId: string, body: unknown, usage: TokenUsage, atMs: number): TurnRecord {
@@ -80,10 +93,7 @@ function compactedSession(): { store: KvStore; turns: TurnRecord[] } {
       model,
       system,
       tools,
-      messages: [
-        { role: "user", content: "This session is being continued from a previous conversation. Summary: lock added." },
-        { role: "user", content: "add the test" },
-      ],
+      messages: compactedMessages,
     }, { inputTokens: 100, cacheReadTokens: 8_000, cacheWriteTokens: 2_900, outputTokens: 200, totalPromptTokens: 11_000 }, t0 + 40_000),
   ];
   return { store, turns };
