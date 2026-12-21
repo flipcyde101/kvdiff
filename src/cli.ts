@@ -21,7 +21,10 @@ import {
   sessionRecacheIsUpperBound,
   turnList,
   UPPER_BOUND_PREFIX,
+  LOWER_BOUND_PREFIX,
   ceilFixed,
+  floorFixed,
+  lossIsLowerBound,
 } from "./report/measure-labels.js";
 import { auditLocalLogs, formatLogAuditReport, LOG_AUDIT_SCHEMA_VERSION, LogAuditError } from "./audit/logs.js";
 import type { SessionSummary, TurnSummary } from "./types.js";
@@ -1322,11 +1325,13 @@ export async function main(
           );
         }
         for (const [kind, info] of Object.entries(report.breaksByKind)) {
+          // A sum holding a proven kept-prefix shortfall is a minimum too.
+          const atLeast = report.turns.some((t) => t.diagnosis.kind === kind && lossIsLowerBound(t.diagnosis)) ? LOWER_BOUND_PREFIX : "";
           const usd =
             info.wastedUsd === null
               ? "price unknown"
-              : `-$${info.wastedUsd.toFixed(4)}${info.unpricedTurns > 0 ? ` known + ${info.unpricedTurns} unpriced` : ""}`;
-          console.log(`  - ${kind}: ${info.count}x (${usd}, ${info.wastedTokens.toLocaleString("en-US")} tok)`);
+              : `${atLeast}-$${atLeast ? floorFixed(info.wastedUsd, 4) : info.wastedUsd.toFixed(4)}${info.unpricedTurns > 0 ? ` known + ${info.unpricedTurns} unpriced` : ""}`;
+          console.log(`  - ${kind}: ${info.count}x (${usd}, ${atLeast}${info.wastedTokens.toLocaleString("en-US")} tok)`);
         }
         for (const line of formatNotBreakLines(report)) console.log(line);
       }

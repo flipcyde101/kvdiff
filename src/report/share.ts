@@ -24,7 +24,10 @@ import {
   sessionWastedLabel,
   splitHealNotes,
   UPPER_BOUND_PREFIX,
+  LOWER_BOUND_PREFIX,
+  formatUsdLowerBound,
   formatUsdUpperBound,
+  lossIsLowerBound,
   usageConflictLines,
 } from "./measure-labels.js";
 
@@ -429,7 +432,9 @@ function breakCost(t: TurnSummary): { text: string; unknown: boolean } {
   if (t.costStatus === "local") return { text: `$0 · local${time}`, unknown: false };
   // Partial counters or a cost that rests on assumptions: approximate, as in the UI.
   const isApprox = isIncomplete(t) || (t.costUncertainReasons?.length ?? 0) > 0;
-  return { text: approx(d.wastedUsd > 0 ? formatUsd(d.wastedUsd) : "$0", isApprox), unknown: false };
+  // A proven kept-prefix shortfall is a minimum: "at least", rounded down.
+  const dollars = lossIsLowerBound(d) ? `${LOWER_BOUND_PREFIX}${formatUsdLowerBound(d.wastedUsd)}` : formatUsd(d.wastedUsd);
+  return { text: approx(d.wastedUsd > 0 ? dollars : "$0", isApprox), unknown: false };
 }
 
 function breakQualifiers(t: TurnSummary): string[] {

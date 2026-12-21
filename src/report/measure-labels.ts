@@ -30,6 +30,31 @@ export function ceilFixed(n: number, places: number): string {
   return (nearest < n - unit * 1e-6 ? nearest + unit : nearest).toFixed(places);
 }
 
+/** `n` at `places` decimals, rounded down: a figure shown after "at least" must not exceed it. */
+export function floorFixed(n: number, places: number): string {
+  const unit = 10 ** -places;
+  const nearest = Number(n.toFixed(places));
+  return (nearest > n + unit * 1e-6 ? nearest - unit : nearest).toFixed(places);
+}
+
+/** formatUsd for a figure that bounds a value from below: rounded down at the shown precision. */
+export function formatUsdLowerBound(n: number): string {
+  return `$${floorFixed(n, n >= 1 ? 2 : 4)}`;
+}
+
+/** In front of a loss that is a minimum (see lossIsLowerBound). */
+export const LOWER_BOUND_PREFIX = "at least ";
+
+/**
+ * Whether a turn's loss (wastedTokens, wastedUsd) is a minimum: the counts prove part of a
+ * compaction's kept prefix was missed (compaction.keptShortfallTokens), and only that proven part
+ * is counted. Read structurally: rows and builds without the field are not minimums.
+ */
+export function lossIsLowerBound(d: { compaction?: object }): boolean {
+  const c = d.compaction;
+  return c !== undefined && "keptShortfallTokens" in c && typeof c.keptShortfallTokens === "number";
+}
+
 /** formatUsd for a figure that bounds a value from above: rounded up at the shown precision. */
 export function formatUsdUpperBound(n: number): string {
   return `$${ceilFixed(n, n >= 1 ? 2 : 4)}`;
