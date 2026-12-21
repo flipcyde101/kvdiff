@@ -1210,7 +1210,9 @@ export class KvStore {
   private recheckCompactionNote(r: RepriceRow, d: Partial<CacheDiagnosis>): CompactionRecheck {
     const unproven: CompactionRecheck = { outcome: "unproven" };
     const curr = parseLegacyUsage(r.usage_json);
-    const prevIndex = d.prevTurnIndex;
+    // The evidence is the turn the note was judged against: its own possible predecessor when it names
+    // one, else the comparison baseline (Astra R04, round 12). The ordinary loss keeps prevTurnIndex.
+    const prevIndex = d.compaction?.predecessorTurnIndex ?? d.prevTurnIndex;
     if (!curr || !cacheMeasured(curr) || typeof prevIndex !== "number" || !Number.isInteger(prevIndex)) return unproven;
     // Neon U09: a row whose own generation did not complete proves nothing, and the baseline must be
     // one any comparison could use (see legacyBaselinePrompt): earlier, successful, complete,
