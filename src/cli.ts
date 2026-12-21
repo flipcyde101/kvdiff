@@ -222,8 +222,17 @@ export function parseDurationMs(raw: string): number {
           : unit === "h"
             ? 3_600_000
             : 86_400_000;
-  return Math.round(value * mult);
+  const ms = Math.round(value * mult);
+  // R17: prune computes Date.now() - ms and prints it as a date; past the Date range that threw
+  // after the database had been changed.
+  if (!Number.isFinite(ms) || ms > MAX_DURATION_MS) {
+    throw new Error(`Invalid duration "${raw}": at most 36500d (100 years)`);
+  }
+  return ms;
 }
+
+/** The longest --older-than: 100 years, far inside the Date range from any current time. */
+const MAX_DURATION_MS = 36_500 * 86_400_000;
 
 function printHelp(): void {
   console.log(`kvdiff v${KVDIFF_VERSION} - Local prompt-cache byte-diff proxy & prefix healer
@@ -504,6 +513,7 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env):
   validateGateOptions(parsed);
   validatePruneOptions(parsed, keepProvided);
   validateReportOptions(parsed, formatProvided);
+  validateAuditLogsOptions(parsed);
 
   // Capture the child's current destinations before buildProxyEnv redirects it to
   // localhost. Explicit upstream flags retain priority; standalone serve/ui
@@ -636,6 +646,29 @@ function validatePruneOptions(parsed: ParsedArgs, keepProvided: boolean): void {
       `--keep only applies with --bodies-only (it limits how many stored request bodies each session keeps). ` +
         `To delete whole sessions use "kvdiff prune --older-than <dur>"; to clear bodies use "kvdiff prune --bodies-only --keep <n>".`
     );
+  }
+}
+
+/**
+ * R17: audit-logs options elsewhere would be ignored, and so would --claude-dir and --codex-dir
+ * beside --path, which scans only the path it names.
+ */
+function validateAuditLogsOptions(parsed: ParsedArgs): void {
+  const auditOnly = [
+    parsed.claudeDir !== undefined ? "--claude-dir" : null,
+    parsed.codexDir !== undefined ? "--codex-dir" : null,
+    parsed.auditPath !== undefined ? "--path" : null,
+    parsed.minPromptTokens !== undefined ? "--min-prompt" : null,
+  ].filter((f): f is string => f !== null);
+  if (parsed.mode !== "audit-logs") {
+    if (auditOnly.length > 0) {
+      throw new Error(`${auditOnly.join(", ")} ${auditOnly.length > 1 ? "apply" : "applies"} only to "kvdiff audit-logs".`);
+    }
+    return;
+  }
+  const dirs = auditOnly.filter((f) => f === "--claude-dir" || f === "--codex-dir");
+  if (parsed.auditPath !== undefined && dirs.length > 0) {
+    throw new Error(`--path scans only the file or directory it names, so it cannot be combined with ${dirs.join(" or ")}.`);
   }
 }
 
@@ -1152,7 +1185,12 @@ export async function main(
     const message = (err as Error).message;
     const sepIdx = argv.indexOf("--");
     const ownArgs = sepIdx >= 0 ? argv.slice(0, sepIdx) : argv;
-    if (ownArgs.includes("--json")) {
+    // R17: `--format json` asks for JSON as --json does (the last --format wins).
+    let lastFormat: string | undefined;
+    ownArgs.forEach((a, i) => {
+      if (a === "--format") lastFormat = ownArgs[i + 1];
+    });
+    if (ownArgs.includes("--json") || lastFormat === "json") {
       console.log(JSON.stringify({ schemaVersion: 1, error: "invalid_arguments", message }));
     } else {
       console.error(`[kvdiff] Invalid arguments: ${message}`);
