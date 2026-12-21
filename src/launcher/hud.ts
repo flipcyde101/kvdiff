@@ -5,6 +5,7 @@ import {
   possibleCompactionFacts,
   possibleCompactionTurnIndexes,
   recacheIsUpperBound,
+  splitHealNotes,
   turnList,
   UPPER_BOUND_PREFIX,
 } from "../report/measure-labels.js";
@@ -74,6 +75,44 @@ function formatLocation(d: CacheDiagnosis): string {
   return d.byteOffset === null ? `at ${d.jsonPath}` : `at ${d.jsonPath} (byte ${d.byteOffset})`;
 }
 
+/**
+ * Why a request the heal flags were to change went out as sent, or "". The reason names schema
+ * keys and indexes only (see the heal tables), so it can be printed.
+ */
+function notHealedReason(turn: TurnSummary): string {
+  return turn.healed ? "" : (splitHealNotes(turn.healChanges).skipped[0] ?? "");
+}
+
+/** "not healed (messages[1].role has an unsupported value)", or "". */
+function formatNotHealed(turn: TurnSummary): string {
+  const reason = notHealedReason(turn);
+  return reason ? `not healed (${reason})` : "";
+}
+
+/**
+ * "Heal: 3 of 17 requests changed; 4 forwarded as sent, not healed (3: <reason>; 1: other reasons)",
+ * or "" when healing changed nothing and left nothing out (it was off, or had nothing to do).
+ * Without this line a run under --heal that could read none of its requests ends like any other.
+ */
+function formatHeal(turns: TurnSummary[]): string {
+  const changed = turns.filter((t) => t.healed).length;
+  const reasons = new Map<string, number>();
+  for (const t of turns) {
+    const reason = notHealedReason(t);
+    if (reason) reasons.set(reason, (reasons.get(reason) ?? 0) + 1);
+  }
+  const left = [...reasons.values()].reduce((acc, n) => acc + n, 0);
+  if (changed === 0 && left === 0) return "";
+  let text = `${changed} of ${turns.length} ${turns.length === 1 ? "request" : "requests"} changed`;
+  if (left > 0) {
+    // The most common reason, the first seen among equals; a Map keeps insertion order.
+    const [reason, count] = [...reasons.entries()].reduce((best, entry) => (entry[1] > best[1] ? entry : best));
+    const why = count === left ? reason : `${count}: ${reason}; ${left - count}: other reasons`;
+    text += `; ${left} forwarded as sent, not healed (${why})`;
+  }
+  return `[kvdiff] Heal: ${text}`;
+}
+
 /** The turn's price rests on an assumption (contradictory or missing counters; see costUncertainReasons). */
 function estimated(turn: TurnSummary): boolean {
   return turn.costUsd !== null && (turn.costUncertainReasons?.length ?? 0) > 0;
@@ -91,21 +130,24 @@ export function formatTurnLine(turn: TurnSummary): string {
   ];
   // Read from the request, so it holds for an incomplete generation too.
   const possibleCompaction = formatPossibleCompaction(d);
+  const notHealed = formatNotHealed(turn);
   if (!isComplete(turn)) {
     // Preliminary counters: shown, but never a measured hit, loss or break.
     parts.push(`generation ${turn.generationStatus} (not measured)`);
     if (possibleCompaction) parts.push(possibleCompaction);
+    if (notHealed) parts.push(notHealed);
     return parts.join(" | ");
   }
   if (d.kind === "COMPACTED") {
     // Expected: say what the compaction cost once instead of flagging it as waste.
-    return `${parts.join(" | ")} | ${formatCompaction(d)}`;
+    return `${parts.join(" | ")} | ${formatCompaction(d)}${notHealed ? ` | ${notHealed}` : ""}`;
   }
   if (d.wastedUsd !== null && d.wastedUsd > 0) parts.push(`wasted -$${d.wastedUsd.toFixed(4)}`);
   else if (d.wastedUsd === null && (d.wastedTokens ?? 0) > 0) parts.push("wasted price unknown");
   const reread = formatReread(d);
   if (reread) parts.push(reread);
   if (possibleCompaction) parts.push(possibleCompaction);
+  if (notHealed) parts.push(notHealed);
   let line = parts.join(" | ");
   if (isBreak(d)) {
     line += ` ⚠ ${d.kind}${d.locationUnavailable ? ` (${formatLocation(d)})` : d.jsonPath ? ` at ${d.jsonPath}` : ""}`;
@@ -206,6 +248,9 @@ export function formatExitSummary(turns: TurnSummary[], uiUrl: string): string {
   if (possibleCompactions.length > 0) {
     lines.push(`[kvdiff] Possible compactions: ${possibleCompactions.length} (${turnList(possibleCompactions)}: ${POSSIBLE_COMPACTION_NOTE})`);
   }
+
+  const heal = formatHeal(turns);
+  if (heal) lines.push(heal);
 
   if (worst) {
     const reread = formatReread(worst.diagnosis);
