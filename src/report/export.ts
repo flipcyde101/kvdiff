@@ -69,6 +69,8 @@ export interface ShareExportIo {
   rename(from: string, to: string): void;
   /** A fresh temporary basename (in the target directory). */
   tempName(): string;
+  /** Inspect `path` itself (lstat), throwing when it cannot; default `lstatSync` (C08). */
+  inspect?(path: string): void;
 }
 
 export const defaultShareExportIo: ShareExportIo = {
@@ -80,6 +82,9 @@ export const defaultShareExportIo: ShareExportIo = {
   link: (existing, path) => linkSync(existing, path),
   rename: (from, to) => renameSync(from, to),
   tempName: () => `.kvdiff-${randomBytes(8).toString("hex")}.tmp`,
+  inspect: (path) => {
+    lstatSync(path);
+  },
 };
 
 /** Mode of a new report: owner read/write only. */
@@ -138,13 +143,22 @@ const errnoOf = (err: unknown): string | undefined => (err as NodeJS.ErrnoExcept
 /** Link errors that mean "no hard links at this location" (Windows maps ERROR_INVALID_FUNCTION to EISDIR). */
 const LINK_UNSUPPORTED = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EXDEV", "EMLINK", ...(isWindows ? ["EISDIR"] : [])]);
 
-/** Whether anything (a file, a directory, a dangling link) is at `path` right now. */
-function pathTaken(path: string): boolean {
+/** Inspection errors that mean nothing is at the path: it, or a directory on the way, is absent. */
+const ABSENT = new Set(["ENOENT", "ENOTDIR"]);
+
+/**
+ * Whether anything (a file, a directory, a dangling link) is at `path` right now. C08: only a real
+ * absence is "no"; any other inspection failure (EIO, EACCES, ...) is thrown, so it is reported as
+ * the write_failed it is instead of a location without hard links.
+ */
+function pathTaken(io: ShareExportIo, path: string): boolean {
   try {
-    lstatSync(path);
+    (io.inspect ?? defaultShareExportIo.inspect!)(path);
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    const code = errnoOf(err);
+    if (code !== undefined && ABSENT.has(code)) return false;
+    throw err;
   }
 }
 
@@ -267,7 +281,7 @@ export function exportShareReport(
         // A10 (round 7): no hard links here, so a new report cannot appear in one step that also
         // refuses to replace a file. Refuse before the destination is created; the check below
         // only chooses which refusal to report (the temp file is removed by the cleanup).
-        if (pathTaken(target)) throw Object.assign(new Error(`${target} exists`), { code: "EEXIST" });
+        if (pathTaken(io, target)) throw Object.assign(new Error(`${target} exists`), { code: "EEXIST" });
         throw new ShareReportError(
           "publish_unsupported",
           `Could not publish ${target}: this location does not support hard links (${code}), which kvdiff needs to write ` +
