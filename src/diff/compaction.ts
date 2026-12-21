@@ -210,7 +210,7 @@ function contextKey(provider: ProviderKind, obj: Record<string, unknown>, withou
   return canonical(contextParts(provider, obj, withoutBilling));
 }
 
-/** Nothing renders in front of the history (see CompactionShape.keptPrefixEmpty). */
+/** Nothing renders in front of the history: the kept part is empty and its token bound is 0. */
 function contextEmpty(parts: Record<string, unknown>): boolean {
   return Object.keys(parts).every((k) => isBlank(parts[k]));
 }
