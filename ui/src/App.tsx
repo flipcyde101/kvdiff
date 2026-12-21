@@ -203,6 +203,7 @@ export function App() {
       setErrorMsg,
       selectWorst: (turns) => setSelectedTurnId(pickWorstBreak(turns)?.id ?? turns[turns.length - 1]?.id ?? null),
       reconcile,
+      abortRefresh: () => refresher.abort(),
     });
   };
 

@@ -30,18 +30,22 @@ export interface SelectionTarget {
   /** Choose the turn to show from the session's turns (the worst break, else the newest). */
   selectWorst(turns: TurnSummary[]): void;
   reconcile: { cancel(): void };
+  /** Abort the sessions refresh in flight (see SessionsRefresher.abort). */
+  abortRefresh(): void;
 }
 
 /**
  * Show the turns of a session chosen by hand. Null: a newer load replaced this one, so nothing
  * changes. HTTP 401 (kvdiff restarted with a new token) cancels any scheduled reconciliation, which
- * would only reach the server that refused (Neon S16, as a refresh does since R19); a loaded session
- * clears the sign-in notice.
+ * would only reach the server that refused (Neon S16, as a refresh does since R19), and aborts a
+ * refresh in flight, whose late snapshot would load turns from that server or clear the sign-in
+ * notice (Neon T12); a loaded session clears the sign-in notice.
  */
 export function applySelectedSessionView(view: SessionTurnsView | null, t: SelectionTarget): void {
   if (!view) return;
   if (view.status === "unauthorized") {
     t.reconcile.cancel();
+    t.abortRefresh();
     t.setAuthNeeded(true);
     return;
   }

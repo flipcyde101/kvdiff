@@ -63,6 +63,7 @@ describe("applySelectedSessionView", () => {
         setErrorMsg: (m: string | null) => void (state.error = m),
         selectWorst: (t: TurnSummary[]) => void (state.picked = t),
         reconcile: { cancel: () => void state.calls.push("cancel") },
+        abortRefresh: () => void state.calls.push("abort"),
       },
     };
   };
@@ -70,7 +71,7 @@ describe("applySelectedSessionView", () => {
   it("HTTP 401 cancels a scheduled reconciliation and asks for the link", () => {
     const { state, target } = screen();
     applySelectedSessionView({ sessionId: "S2", turns: [], status: "unauthorized", error: null }, target);
-    expect(state.calls).toEqual(["cancel"]);
+    expect(state.calls).toEqual(["cancel", "abort"]);
     expect(state.auth).toBe(true);
     expect(state.picked).toBeNull();
   });
