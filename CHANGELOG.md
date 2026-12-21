@@ -4,6 +4,8 @@ All notable changes to kvdiff are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-21
+
 ### Added
 
 - `kvdiff report [id] --format md|html [--out <file>] [--force] [--include-excerpts]` writes a one-page share report for a GitHub issue or a post. Markdown goes to stdout unless `--out` is given. HTML is one self-contained file with no scripts, fonts or remote requests (enforced by a Content-Security-Policy meta tag), in the CydeWork Labs look, with a light print stylesheet. It is written to `--out` or `./kvdiff-report-<session>.html`. Reports are redacted by default: no prompt or response text, diff excerpts, request bodies, session label or command, endpoints, hostnames, file paths or keys. JSON paths keep indexes and known schema keys only, and other keys show as `[…]`. Each report carries the pricing date, the kvdiff version and a "Made with kvdiff" backlink. Files are never overwritten without `--force`. `--include-excerpts` adds the before/after excerpts and is refused for privacy-mode turns. Errors exit 1 with a code (`session_not_found`, `output_exists`, `excerpts_unavailable`, `write_failed` with the filesystem `errno`, `publish_unsupported`), shown as `{"error":{"code":...}}` under `--json`, which otherwise prints a receipt (`schemaVersion: 2`: `redacted`, `excerpts` (`"none"` or `"raw"`), `excerptsIncluded`, `excerptCount`). `--format json` is an alias for `--json`; the text report and `report --json` schema v2 are unchanged. A blank `--out` (an unset `--out "$OUT"`) is refused before anything is written; it used to resolve to the current directory, leave a temp file in its parent and report that the directory already exists.
@@ -212,7 +214,8 @@ First public release.
 - Local storage in `node:sqlite` with no native addons.
 - `kvdiff --demo`: seeded sessions that need no API keys.
 
-[Unreleased]: https://github.com/flipcyde101/kvdiff/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/flipcyde101/kvdiff/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/flipcyde101/kvdiff/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/flipcyde101/kvdiff/releases/tag/v0.1.2
 [0.1.1]: https://github.com/flipcyde101/kvdiff/releases/tag/v0.1.1
 [0.1.0]: https://github.com/flipcyde101/kvdiff/releases/tag/v0.1.0
