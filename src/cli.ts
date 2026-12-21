@@ -626,7 +626,11 @@ function resolveCommand(
     if (operands.length > 1) {
       throw new Error(`"kvdiff report" takes at most one session id, got ${operands.length}. Run "kvdiff sessions" for the ids.`);
     }
-    if (operands.length === 1) parsed.sessionId = operands[0];
+    if (operands.length === 1) {
+      // Neon V10: "" (an unset `kvdiff report "$SESSION_ID"`) is no id, never "the latest session".
+      if (operands[0].trim() === "") throw new Error(`Invalid session id ${quoted(operands[0])}: expected an id from "kvdiff sessions"`);
+      parsed.sessionId = operands[0];
+    }
   } else if (operands.length > 0) {
     throw new Error(`Unexpected argument ${quoted(operands[0])} after "${command}". Run "kvdiff --help" for usage.`);
   }
@@ -757,7 +761,7 @@ export interface SessionReportPayload {
 
 export function buildSessionReport(store: KvStore, sessionId?: string): SessionReportPayload | null {
   const sessions = store.listSessions();
-  const target = sessionId ? sessions.find((s) => s.id === sessionId) : sessions[0];
+  const target = sessionId !== undefined ? sessions.find((s) => s.id === sessionId) : sessions[0];
   if (!target) return null;
 
   const turns = store.getSessionTurnSummaries(target.id);
@@ -1172,7 +1176,7 @@ function runShareReport(report: SessionReportPayload | null, args: ParsedArgs, f
   };
   if (!report) {
     fail(
-      new ShareReportError("session_not_found", `Session not found${args.sessionId ? `: ${args.sessionId}` : " (no sessions recorded)"}.`, {
+      new ShareReportError("session_not_found", `Session not found${args.sessionId !== undefined ? `: ${args.sessionId}` : " (no sessions recorded)"}.`, {
         sessionId: args.sessionId ?? null,
       })
     );
@@ -1337,7 +1341,7 @@ export async function main(
         if (args.json) {
           console.log(JSON.stringify({ error: "session_not_found", sessionId: args.sessionId ?? null }));
         } else {
-          console.error(`[kvdiff] Session not found${args.sessionId ? `: ${args.sessionId}` : ""}.`);
+          console.error(`[kvdiff] Session not found${args.sessionId !== undefined ? `: ${args.sessionId}` : ""}.`);
         }
         process.exitCode = 1;
         return;

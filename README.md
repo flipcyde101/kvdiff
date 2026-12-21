@@ -133,7 +133,8 @@ Then point your client base URL:
 Paste a session into a GitHub issue or post it as a page. Share reports are redacted by default.
 
 ```bash
-# GitHub-flavoured Markdown on stdout (latest session, or pass a session id)
+# GitHub-flavoured Markdown on stdout (latest session, or pass a session id;
+# a blank id, such as an unset "$SESSION_ID", is an error, never the latest session)
 npx @drod915/kvdiff report --format md > kvdiff-report.md
 
 # One self-contained HTML page (no scripts, fonts or remote requests), print-friendly
