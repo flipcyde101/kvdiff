@@ -132,6 +132,7 @@ All notable changes to kvdiff are recorded here. The format follows [Keep a Chan
 - Wrap mode removes its per-port UI token file when writing the `ui-token` copy fails, as `serve`, `ui` and `demo` already did; only a file still holding that run's token is removed. On macOS and Linux a token file is now written as a new owner-only file and renamed into place, so an existing world-readable file never holds the new token and a symlink at that path is replaced rather than followed.
 - A Gemini system instruction removed under its camelCase spelling is reported at `$.systemInstruction`, where it was, not at `$.system_instruction`, which neither request had. A `null` instruction and an omitted one are both no instruction, as the compaction check already read them: they no longer differ in the conversation fingerprint or show as a system change.
 - The live UI keeps the sign-in notice when a refresh answered with HTTP 401 (kvdiff restarted) lands in the same instant a session chosen by hand finishes loading from the old server. The selection now checks that nothing cancelled or replaced its load before it shows the turns; before, it cleared the notice and showed the pre-restart turns.
+- Upgrading a schema-10 or schema-11 database keeps the fingerprint of a body-less turn on its own `unproven-key:<turn>` partition (a healed turn whose key origin is unknown), as it keeps every other body-less turn of that build. It used to lose its history hashes. From schema 10, a client key that build stored as written is still hashed.
 
 ### Known limitations
 

@@ -778,7 +778,10 @@ export class KvStore {
       // those are recomputed from every stored body, and its bodyless rows are kept as above. Its
       // cost pass is not re-run: the rows it re-evaluated cannot be re-evaluated again from what it
       // wrote, and a second pass would withdraw that build's own confirmations whose bodies are gone.
-      const keepSettledBodyless = `UPDATE turns SET fp_version = NULL WHERE fp_version IS NOT NULL AND (${HAS_STORED_BODY} OR explicit_key LIKE '${UNPROVEN_KEY_PREFIX}%');`;
+      // Neon V19: from 10, a bodyless row is taken again only when the key pass would change its key;
+      // a row on its own minted partition keeps its fingerprint like every other bodyless row.
+      // Schema 11 already ran that key pass.
+      const keepSettledBodyless = `UPDATE turns SET fp_version = NULL WHERE fp_version IS NOT NULL AND ${HAS_STORED_BODY};`;
       this.db.exec(
         version === 11
           ? keepSettledBodyless
@@ -787,6 +790,7 @@ export class KvStore {
                UPDATE turns SET cost_version = NULL WHERE cost_version IS NOT NULL;`
             : "UPDATE turns SET fp_version = NULL, cost_version = NULL WHERE fp_version IS NOT NULL OR cost_version IS NOT NULL;"
       );
+      if (version === 10) this.retakeRawUnprovenKeys();
     }
     this.quarantineUnreadableRows();
     // Once per database (H5): rows any earlier build settled get their excerpt provenance too, and
@@ -795,6 +799,25 @@ export class KvStore {
     this.scrubOlderRowsExcerpts();
     // Committed with the steps above: from here on only pending rows are left to settle.
     if (version < SCHEMA_VERSION) this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
+  }
+
+  /**
+   * A schema-10 bodyless row whose `unproven-key:` key that build kept as written although it is a
+   * client's key (Neon T01): pending again, so the fingerprint pass hashes it. The row's own minted
+   * partition, which the pass would write again, stays settled (Neon V19).
+   */
+  private retakeRawUnprovenKeys(): void {
+    const rows = this.db
+      .prepare(
+        `SELECT id, session_id, turn_index, healed, heal_changes_json, explicit_key FROM turns
+         WHERE fp_version IS NOT NULL AND explicit_key GLOB '${UNPROVEN_KEY_PREFIX}*'`
+      )
+      .all() as Array<{ id: number; session_id: string; turn_index: number; healed: number; heal_changes_json: string | null; explicit_key: string }>;
+    const retake = this.db.prepare("UPDATE turns SET fp_version = NULL WHERE id = ?");
+    for (const r of rows) {
+      const provenance = keyProvenance(r.healed === 1, parseHealChanges(r.heal_changes_json));
+      if (storedKeyId(r.explicit_key, r.session_id, provenance, Number(r.turn_index)) !== r.explicit_key) retake.run(r.id);
+    }
   }
 
   /** Runs `fn` in one transaction (rolled back on error). */
