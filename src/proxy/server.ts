@@ -699,18 +699,17 @@ function describeDecodeFailure(r: Exclude<DecodeResult, { status: "identity" | "
 /**
  * Streaming decoder for a compressed SSE response: `null` for an identity stream, `"unsupported"`
  * when kvdiff cannot decode it (unknown or stacked encodings), so its bytes are never parsed.
+ * R03: Node applies zlib's `maxOutputLength` only to its one-shot helpers, never to these
+ * streams, so the caller caps the output by counting the decoded bytes.
  */
-function createStreamingDecompressor(
-  encodingHeader: string | string[] | undefined,
-  maxOutputLength = DEFAULT_MAX_REQUEST_BYTES
-): Transform | null | "unsupported" {
+function createStreamingDecompressor(encodingHeader: string | string[] | undefined): Transform | null | "unsupported" {
   const encodings = parseContentEncodings(encodingHeader);
   if (encodings.length === 0) return null;
   if (encodings.length > 1) return "unsupported";
   const enc = encodings[0];
-  if (enc === "gzip" || enc === "x-gzip") return createGunzip({ maxOutputLength });
-  if (enc === "br") return createBrotliDecompress({ maxOutputLength });
-  if (enc === "deflate") return createInflate({ maxOutputLength });
+  if (enc === "gzip" || enc === "x-gzip") return createGunzip();
+  if (enc === "br") return createBrotliDecompress();
+  if (enc === "deflate") return createInflate();
   return "unsupported";
 }
 
@@ -1927,9 +1926,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
             const choices = requestedChoiceCount(provider, route, requestObject());
             if (choices !== null) sseParser.expectChoices(choices);
           }
-          const sseDecoder = isSse
-            ? createStreamingDecompressor(upstreamRes.headers["content-encoding"], maxRequestBytes)
-            : null;
+          const sseDecoder = isSse ? createStreamingDecompressor(upstreamRes.headers["content-encoding"]) : null;
           const sseDecompressor = sseDecoder === "unsupported" ? null : sseDecoder;
           // Set when a compressed SSE response cannot be decoded; its bytes are never parsed.
           let sseDecodeFailure: "encoding_unsupported" | "decode_corrupt" | "decoded_too_large" | null =
@@ -1938,13 +1935,26 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
 
           if (sseParser && sseDecompressor) {
             sseDecompressDone = new Promise<void>((resolveDone) => {
+              // R03: the decoded size is counted here; past the buffer limit the decoder stops
+              // and the stream is not parsed, so a small compressed body cannot expand without
+              // bound in memory.
+              let decodedBytes = 0;
               sseDecompressor.on("data", (decChunk: Buffer) => {
+                if (sseDecodeFailure) return;
+                decodedBytes += decChunk.length;
+                if (decodedBytes > maxRequestBytes) {
+                  sseDecodeFailure = "decoded_too_large";
+                  sseDecompressor.destroy();
+                  resolveDone();
+                  return;
+                }
                 sseParser.push(decChunk);
                 registerResponseId(sseParser.responseId);
               });
               sseDecompressor.on("end", () => resolveDone());
-              sseDecompressor.on("error", (err: NodeJS.ErrnoException) => {
-                sseDecodeFailure = err.code === "ERR_BUFFER_TOO_LARGE" ? "decoded_too_large" : "decode_corrupt";
+              sseDecompressor.on("close", () => resolveDone());
+              sseDecompressor.on("error", () => {
+                sseDecodeFailure ??= "decode_corrupt";
                 resolveDone();
               });
             });
@@ -2185,6 +2195,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
               // "end" never fires for a cut stream, so nothing is left to record.
               settleRecording();
               upstreamErrored = true;
+              sseDecompressor?.destroy();
               if (!res.destroyed) {
                 res.destroy();
               }
@@ -2193,6 +2204,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
 
           upstreamRes.on("error", (err) => {
             upstreamErrored = true;
+            sseDecompressor?.destroy();
             if (!res.destroyed) {
               res.destroy(err);
             }
@@ -2200,6 +2212,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
 
           upstreamRes.on("aborted", () => {
             upstreamErrored = true;
+            sseDecompressor?.destroy();
             if (!res.destroyed) {
               res.destroy();
             }
