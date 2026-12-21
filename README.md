@@ -97,6 +97,7 @@ npx @drod915/kvdiff -- codex
 npx @drod915/kvdiff -- gemini
 
 # Opt-in deterministic tool-schema healing
+# (a request kvdiff cannot read in full is forwarded as sent: see "What --heal leaves alone")
 npx @drod915/kvdiff --heal -- claude
 ```
 
@@ -243,6 +244,7 @@ The UI and its data API (`/__kvdiff/api/sessions`, `/__kvdiff/api/sessions/<id>/
 - **Known limitation, Responses API lineage:** a continuation (`previous_response_id`) whose parent is still being recorded 5 seconds after the continuation arrived is recorded without that parent as its baseline; kvdiff logs a warning when this happens.
 - **Zero-Buffering SSE:** Streaming responses flush downstream chunk-by-chunk as they arrive from upstream.
 - **Lossless `--heal` Invariant:** `--heal` reorders whole tool definitions (`tools[]`, Gemini `functionDeclarations[]`) by name by moving their original bytes. It never re-serializes the request: schema key order, numbers such as `1.0`, `1e2` or integers beyond 2^53, string escapes and whitespace are forwarded exactly as sent, and requests with nothing to reorder are forwarded byte-for-byte. Each Anthropic `cache_control` breakpoint stays on the last tool position of its segment. It **never** reorders `messages[]`, `contents[]`, `parts[]`, `content[]`, `input[]`, or JSON Schema `enum[]`.
+- **What `--heal` leaves alone:** a request is changed only when kvdiff can read every part of it that its provider's request format defines. Anything else is forwarded as sent, the turn says why, and the exit summary counts those requests (`Heal: 0 of 12 requests changed; 12 forwarded as sent, not healed (...)`). Claude Code 2.1.332 sends a system message inside `messages` on every request, a form kvdiff does not heal, so with it `--heal` currently changes nothing. On Claude models that check thinking blocks against their prompt (Fable 5.2 and Mythos, possibly the 5.5 models), keep `--heal` on for a whole conversation or leave it off: when the tools of some requests are sorted and those of others are not, the provider refuses the request. See Known limitations in the [changelog](./CHANGELOG.md).
 
 ---
 

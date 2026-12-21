@@ -9,6 +9,8 @@ It depends on what the server changes.
 
 The fix for a content change is on the server side: make the MCP server emit a stable description and schema (no counters, timestamps, connection IDs or nondeterministic key order), or pin the tool definitions in your client config. `--heal-timestamps` only covers whole labelled clock lines in the system prompt (a line that is just `Current time: ...`), not tool definitions.
 
+Two limits. `--heal` changes a request only when it can read every part of it; a request it cannot read is forwarded as sent, and the exit summary counts those (`Heal: ...`). Claude Code 2.1.332 sends a system message inside `messages` on every request, which kvdiff does not heal, so `--heal` currently changes none of its requests. And on Claude models that check thinking blocks against the prompt they came from (Fable 5.2 and Mythos, possibly the 5.5 models), use `--heal` for a whole conversation or not at all: a conversation whose tool list is sorted in some requests and not in others is refused by the provider with HTTP 400.
+
 ## Why does my cache miss after compaction?
 
 Coding agents compact long conversations: Claude Code `/compact` and auto-compact, Codex compaction and Gemini CLI compression replace the earlier messages with a summary and continue. The tools and system prompt usually stay identical, so that part of the cache still hits, but the rewritten history has never been cached and must be written once.
