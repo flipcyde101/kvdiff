@@ -14,6 +14,7 @@ import { applySelectedSessionView, createSessionsRefresher, type SessionsRefresh
 import {
   createReconcileScheduler,
   createTurnsLoader,
+  loadSelection,
   EMPTY_TURNS_VIEW,
   turnsFor,
   type ReconcileScheduler,
@@ -199,7 +200,8 @@ export function App() {
     setBreaksOnly(false);
     setSelectedTurnId(null);
     // Cancels any earlier load; the list shows nothing from the previous session meanwhile.
-    applySelectedSessionView(await loader.load(id), {
+    // Neon V13: null too when a 401 refresh cancelled the turns after this load resolved.
+    applySelectedSessionView(await loadSelection(loader, id), {
       setAuthNeeded,
       setErrorMsg,
       selectWorst: (turns) => setSelectedTurnId(pickWorstBreak(turns)?.id ?? turns[turns.length - 1]?.id ?? null),

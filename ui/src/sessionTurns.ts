@@ -81,6 +81,21 @@ export interface TurnsLoader {
   appendTurn(turn: TurnSummary): void;
   /** Abort any load still running (on unmount). */
   cancel(): void;
+  /** Bumped by every load, replace and cancel, so a caller can tell its load was overtaken after it resolved. */
+  epoch(): number;
+}
+
+/**
+ * A session chosen by hand: its view, or null when anything replaced or cancelled the load before
+ * the caller resumes (Neon V13). A refresh answered with HTTP 401 cancels the turns in the same
+ * event-loop turn a pre-restart load resolves; without this check that load's view still cleared
+ * the sign-in notice.
+ */
+export async function loadSelection(loader: TurnsLoader, sessionId: string): Promise<SessionTurnsView | null> {
+  const pending = loader.load(sessionId);
+  const epoch = loader.epoch();
+  const view = await pending;
+  return loader.epoch() === epoch ? view : null;
 }
 
 /**
@@ -95,6 +110,7 @@ export function createTurnsLoader(
   let inflight: AbortController | null = null;
   // Live turns received while the current load is in flight, merged into its snapshot.
   let liveDuringLoad: TurnSummary[] = [];
+  let epoch = 0;
   const emit = (next: SessionTurnsView) => {
     view = next;
     onView(next);
@@ -105,6 +121,7 @@ export function createTurnsLoader(
 
   return {
     async load(sessionId) {
+      epoch++;
       inflight?.abort();
       inflight = null;
       if (sessionId === null) {
@@ -138,6 +155,7 @@ export function createTurnsLoader(
       }
     },
     replace(sessionId, turns) {
+      epoch++;
       inflight?.abort();
       inflight = null;
       emit({ sessionId, turns, status: "ready", error: null });
@@ -149,9 +167,11 @@ export function createTurnsLoader(
       emit({ ...view, turns: [...view.turns, turn] });
     },
     cancel() {
+      epoch++;
       inflight?.abort();
       inflight = null;
     },
+    epoch: () => epoch,
   };
 }
 
