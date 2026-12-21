@@ -417,6 +417,9 @@ interface RepriceRow {
   generation_status: string | null;
   cost_status: string | null;
   cache_ttl_max_ms: number | null;
+  first_user_hash: string | null;
+  explicit_key: string | null;
+  previous_response_id: string | null;
 }
 
 /** The summary of a request whose opener an earlier request already sent (Astra B9-02, Neon T04). */
@@ -862,7 +865,7 @@ export class KvStore {
   private repriceOlderRows(): void {
     const select = this.db.prepare(`
       SELECT id, session_id, turn_index, provider, model, status_code, usage_json, diagnosis_json, timestamp_ms, request_started_ms, generation_status,
-        cost_status, cache_ttl_max_ms
+        cost_status, cache_ttl_max_ms, first_user_hash, explicit_key, previous_response_id
       FROM turns WHERE cost_version IS NULL AND id > ? ORDER BY id LIMIT ${MIGRATION_BATCH}
     `);
     let after = 0;
@@ -971,12 +974,13 @@ export class KvStore {
     // A first turn that was compared with nothing has an unknown loss, never a measured $0 (R10). A
     // build that withheld the comparison because an earlier request had already opened with this
     // request's first message (its candidate rejected as opener_sent_before) but did not mark the
-    // turn left a measured $0: the persisted rejection repairs it (Astra B9-02).
+    // turn left a measured $0: the persisted rejection repairs it (Astra B9-02). A build that never
+    // looked (no compaction candidate, so no rejection) is repaired from the stored openers (round 11).
     const openerReplayed =
       kind === "FIRST_TURN" &&
       diagnosis.baselineUnreliable !== true &&
       (diagnosis.prevTurnIndex ?? null) === null &&
-      diagnosis.compactionCandidateRejected?.reason === "opener_sent_before";
+      (diagnosis.compactionCandidateRejected?.reason === "opener_sent_before" || this.openerSentEarlier(r));
     const uncompared = kind === "FIRST_TURN" && (diagnosis.baselineUnreliable === true || openerReplayed);
     if (!measuredUsage || uncompared || unmeasuredCompaction) {
       wastedUsd = null;
@@ -1187,6 +1191,27 @@ export class KvStore {
     if (!prev || !prevUsage || !cacheMeasured(prevUsage)) return unproven;
     const strip = (u: TokenUsage): TokenUsage => ({ ...u, effectivePromptTokens: undefined });
     return recheckConfirmedCompaction(r.provider as ProviderKind, body(Number(prev.id)), body(Number(r.id)), strip(prevUsage), strip(curr));
+  }
+
+  /**
+   * Whether an earlier turn the live opener search would read already opened with this row's first
+   * message (see selectBaseline): same session, provider and conversation key, an eligible turn whose
+   * request started before this one. A continuation of a named parent is not an opener search.
+   */
+  private openerSentEarlier(r: RepriceRow): boolean {
+    if (!r.first_user_hash || r.previous_response_id) return false;
+    const started = r.request_started_ms ?? r.timestamp_ms;
+    const seen = this.db
+      .prepare(`
+        SELECT 1 AS seen FROM turns
+        WHERE session_id = ? AND first_user_hash = ? AND explicit_key IS ? AND id != ? AND provider = ?
+          AND status_code >= 200 AND status_code < 300
+          AND (generation_status IS NULL OR generation_status = 'complete') AND break_kind != 'USAGE_UNAVAILABLE'
+          AND ${STARTED} < ?
+        LIMIT 1
+      `)
+      .get(r.session_id, r.first_user_hash, r.explicit_key, r.id, r.provider, started);
+    return seen !== undefined;
   }
 
   /**
