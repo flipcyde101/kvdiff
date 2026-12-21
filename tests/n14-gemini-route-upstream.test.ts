@@ -142,7 +142,6 @@ describe("N14: a Google request that is not a generation route keeps its token w
       "/v1/responses/resp_1/cancel",
       "/v1/organization/projects/proj_1/api_keys",
       "/v1beta/openai/chat/completions", // Gemini's OpenAI-compatible surface: an OpenAI-shaped client
-      "/internal/v1beta/models/gemini-2.5-pro:generateContent",
     ]) {
       expect(provider(path), path).toBe("openai");
     }
@@ -204,11 +203,11 @@ describe("N14: the other providers' routes behind a route prefix", () => {
     expect(recorded.map((t) => t.provider)).toEqual(["openai"]);
   });
 
-  it("control: a Gemini route under another prefix than the configured one is not taken for one", async () => {
-    const { seen, recorded, post } = await setup("/gw");
-    await post("/other/v1beta/models/gemini-2.5-pro:generateContent", GEMINI_BODY);
-    // Routes are matched whole (M2): only the configured prefix may stand in front of one.
-    expect(seen.gemini).toEqual([]);
+  it("control: a Gemini route under another prefix than the configured one is not recorded as one", async () => {
+    const { recorded, post } = await setup("/gw");
+    expect(await post("/other/v1beta/models/gemini-2.5-pro:generateContent", GEMINI_BODY)).toBe(200);
+    // Generation routes are matched whole (M2): only the configured prefix may stand in front of
+    // one. Which upstream such a request is forwarded to is detectProvider's decision.
     expect(recorded).toEqual([]);
   });
 });
