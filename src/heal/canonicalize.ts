@@ -1,5 +1,4 @@
 import type { ProviderKind } from "../types.js";
-import { listWithoutBreakpoints } from "../diff/anthropic-forms.js";
 import {
   applyEdits,
   findMember,
@@ -1411,7 +1410,7 @@ function timestampEdits(
   curr: Buffer,
   currRoot: JsonObjectSpans,
   baselineBody: string,
-  toolsSorted: boolean
+  forwardedTools: Buffer | null
 ): ByteEdit[] {
   // N34: the baseline is read on its own. One that cannot be read safely (a duplicate key inside
   // a system block throws) gives no pin; it must not stop the other transformations of the
@@ -1419,14 +1418,13 @@ function timestampEdits(
   let base: Buffer;
   let baseBlocks: SystemBlock[];
   try {
-    const baseObj = JSON.parse(baselineBody) as unknown;
-    const currObj = JSON.parse(curr.toString("utf8")) as unknown;
-    if (!samePrefixInFront(provider, baseObj, currObj, toolsSorted)) return [];
+    JSON.parse(baselineBody);
     base = Buffer.from(baselineBody, "utf8");
     const baseStart = skipWs(base, 0);
     if (!isObjectAt(base, { start: baseStart, end: base.length })) return [];
     const baseRoot = readObject(base, baseStart);
     if (hasDuplicateKeys(baseRoot)) return [];
+    if (!samePrefixInFront(provider, base, baseRoot, curr, currRoot, forwardedTools)) return [];
     baseBlocks = systemBlocks(provider, operation, base, baseRoot);
   } catch {
     return [];
@@ -1459,23 +1457,41 @@ function timestampEdits(
 }
 
 /**
- * Whether what renders in front of the system text is the same in the baseline and the current
- * request as it will be forwarded (see timestampEdits): the model, and on Anthropic the tools.
+ * Whether what renders in front of the system text is the same in the baseline as it was sent and
+ * the current request as it will be forwarded (see timestampEdits): the model, and on Anthropic the
+ * tools. Compared as bytes (Neon U02, Astra 11A01): JSON.parse makes different values equal (an
+ * integer past 2^53, `1.0` and `1`, a duplicate key), and the baseline is never re-sorted, since it
+ * was forwarded in its own order. Only a tool's own `cache_control` member is left out: a moved
+ * breakpoint renders nothing in front of the system text. Anything else that differs, even in
+ * spelling alone, gives no pin.
  */
-function samePrefixInFront(provider: ProviderKind, base: unknown, curr: unknown, toolsSorted: boolean): boolean {
-  const rec = (v: unknown): Record<string, unknown> | null => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null);
-  const b = rec(base);
-  const c = rec(curr);
-  if (!b || !c) return false;
-  if (JSON.stringify(b.model) !== JSON.stringify(c.model)) return false;
+function samePrefixInFront(
+  provider: ProviderKind,
+  base: Buffer,
+  baseRoot: JsonObjectSpans,
+  curr: Buffer,
+  currRoot: JsonObjectSpans,
+  forwardedTools: Buffer | null
+): boolean {
+  const bytesOf = (buf: Buffer, span: JsonSpan | undefined): Buffer | null => (span ? buf.subarray(span.start, span.end) : null);
+  const same = (a: Buffer | null, b: Buffer | null): boolean => (a === null || b === null ? a === b : a.equals(b));
+  if (!same(bytesOf(base, findMember(baseRoot, "model")?.value), bytesOf(curr, findMember(currRoot, "model")?.value))) return false;
   if (provider !== "anthropic") return true;
-  const tools = (v: unknown): string[] | string => {
-    const list = listWithoutBreakpoints(v);
-    if (!Array.isArray(list)) return JSON.stringify(list ?? null);
-    const items = list.map((t) => JSON.stringify(t));
-    return toolsSorted ? items.sort() : items;
+  const baseTools = bytesOf(base, findMember(baseRoot, "tools")?.value);
+  if (baseTools === null || forwardedTools === null) return baseTools === forwardedTools;
+  if (!isArrayAt(baseTools, { start: 0, end: baseTools.length }) || !isArrayAt(forwardedTools, { start: 0, end: forwardedTools.length })) {
+    return baseTools.equals(forwardedTools);
+  }
+  const toolBytes = (buf: Buffer, el: JsonSpan): Buffer => {
+    if (!isObjectAt(buf, el)) return buf.subarray(el.start, el.end);
+    const obj = readObject(buf, el.start);
+    findMember(obj, "cache_control"); // throws on duplicates: no pin
+    const cc = obj.members.findIndex((m) => m.key === "cache_control");
+    return cc < 0 ? buf.subarray(el.start, el.end) : withoutMember(buf, obj, cc);
   };
-  return JSON.stringify(tools(b.tools)) === JSON.stringify(tools(c.tools));
+  const b = readArray(baseTools, skipWs(baseTools, 0)).elements;
+  const c = readArray(forwardedTools, skipWs(forwardedTools, 0)).elements;
+  return b.length === c.length && b.every((el, i) => toolBytes(baseTools, el).equals(toolBytes(forwardedTools, c[i])));
 }
 
 /** Throws on any malformed sequence; a byte order mark stays in the text, where JSON refuses it. */
@@ -1521,15 +1537,14 @@ export function healRequestPayload(
     const changes: string[] = [];
 
     const toolsMember = findMember(root, "tools");
-    // Whether the forwarded tools are in sorted order: the clock pin compares them that way (T09).
-    let toolsSorted = false;
+    // The tool list as it will be forwarded: the clock pin compares it with the baseline's (U02).
+    let forwardedTools = toolsMember ? rawBody.subarray(toolsMember.value.start, toolsMember.value.end) : null;
     if (options?.sortTools !== false && toolsMember && isArrayAt(rawBody, toolsMember.value)) {
       const toolsArr = readArray(rawBody, toolsMember.value.start);
       // Validated above: every tool is a definition of the operation. Gemini groups are sorted one
       // by one; elsewhere the list is sorted only when every tool is a named function (a built-in
       // tool such as `{"type":"web_search"}` keeps the list as sent).
       if (toolsSortable(rawBody, root, operation)) {
-        toolsSorted = true;
         if (provider === "gemini") {
           let declCount = 0;
           for (const entry of toolsArr.elements) {
@@ -1553,13 +1568,14 @@ export function healRequestPayload(
           if (bytes) {
             edits.push({ start: toolsArr.start, end: toolsArr.end, bytes });
             changes.push(`reordered ${toolsArr.elements.length} tool definitions by name`);
+            forwardedTools = bytes;
           }
         }
       }
     }
 
     if (options?.healTimestamps && options.baselineBody) {
-      const tsEdits = timestampEdits(provider, operation, rawBody, root, options.baselineBody, toolsSorted);
+      const tsEdits = timestampEdits(provider, operation, rawBody, root, options.baselineBody, forwardedTools);
       if (tsEdits.length > 0) {
         edits.push(...tsEdits);
         changes.push("pinned volatile system timestamp to baseline");

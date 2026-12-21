@@ -37,7 +37,8 @@ function healAll(operation: HealOperation, extra: string) {
     sortTools: true,
     cacheKey: providerOf(operation) === "openai" ? "kvdiff-k" : undefined,
     healTimestamps: true,
-    baselineBody: request(operation, "09:00", extra),
+    // The baseline as it was forwarded (sorted the same way): the pin compares the tools as sent (U02).
+    baselineBody: healRequestPayload(providerOf(operation), Buffer.from(request(operation, "09:00", extra), "utf8"), { operation, sortTools: true }).body.toString("utf8"),
   });
   return { body, res };
 }
