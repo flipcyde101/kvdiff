@@ -40,3 +40,16 @@ describe("Gemini model extraction and generation routes", () => {
     expect(detectProvider("/v1/models/foo:generateContent", {}, false)).toBe("gemini");
   });
 });
+
+describe("Astra B9-04: the model-only fallback takes the last route, overlapping ones included", () => {
+  it("a route whose model segment is a later route's version names the later route's model", () => {
+    expect(extractGeminiModel("/gateway/v1beta1/models/v1/models/gemini-2.5-flash")).toBe("gemini-2.5-flash");
+    expect(extractGeminiModel("/gateway/v1beta1/models/v1/models/gemini-2.5-flash:countTokens")).toBe("gemini-2.5-flash");
+  });
+
+  it("separate routes still give the last one, and a single route its own model", () => {
+    expect(extractGeminiModel("/v1/models/proxy-a/v1beta/models/gemini-2.5-pro")).toBe("gemini-2.5-pro");
+    expect(extractGeminiModel("/v1beta/models/gemini-2.5-pro:countTokens")).toBe("gemini-2.5-pro");
+    expect(extractGeminiModel("/v1beta/projects/p/locations/l/publishers/google/models/gemini-4-neon")).toBe("gemini-4-neon");
+  });
+});

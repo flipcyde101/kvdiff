@@ -28,16 +28,19 @@ const GEMINI_MODEL_ROUTE = String.raw`(?:^|\/)v1(?:beta1?|alpha)?\/(?:projects\/
  * the model (eighth review, B8-02).
  */
 const GEMINI_GENERATION = new RegExp(`${GEMINI_MODEL_ROUTE}:(?:streamGenerateContent|generateContent)$`, "i");
-/** A model-only path (no generation method): the last model route in it. */
-const GEMINI_MODEL_ANY = new RegExp(GEMINI_MODEL_ROUTE, "gi");
+/**
+ * A model-only path (no generation method): the last model route in it. The greedy lead finds the
+ * last place a route starts, so a model segment that is itself a later route's version
+ * (`/v1beta1/models/v1/models/<model>`) never hides that route, as a scan of non-overlapping matches
+ * would (Astra B9-04).
+ */
+const GEMINI_MODEL_LAST = new RegExp(`^.*${GEMINI_MODEL_ROUTE}`, "i");
 
 export function extractGeminiModel(urlPath: string): string {
   const cleanPath = urlPath.split("?")[0] || "";
   const generation = GEMINI_GENERATION.exec(cleanPath);
   if (generation) return generation[1]!;
-  let last: string | undefined;
-  for (const m of cleanPath.matchAll(GEMINI_MODEL_ANY)) last = m[1];
-  return last ?? "gemini-unknown";
+  return GEMINI_MODEL_LAST.exec(cleanPath)?.[1] ?? "gemini-unknown";
 }
 
 /** A Gemini generation route (generateContent or streamGenerateContent), with or without a route prefix. */
