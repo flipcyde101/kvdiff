@@ -50,7 +50,8 @@ describe("U06: an npm shim never starts a node.exe from the current directory", 
     expect(() => npmShimTarget(shim, { PATH: ".", PATHEXT: ".EXE;.CMD" })).toThrow(/current directory/);
   });
 
-  it("control: node.exe beside the shim, or in an absolute PATH directory, is used", () => {
+  // The shim path runs only on Windows, and the PATH lookup accepts only Windows-qualified directories.
+  it.runIf(process.platform === "win32")("control: node.exe beside the shim, or in an absolute PATH directory, is used", () => {
     const { shim, shimDir, pathDir } = layout();
     writeFileSync(join(pathDir, "node.exe"), "");
     expect(npmShimTarget(shim, { PATH: pathDir, PATHEXT: ".EXE;.CMD" })?.node).toBe(join(pathDir, "node.exe"));
