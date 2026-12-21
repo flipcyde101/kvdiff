@@ -4,7 +4,7 @@ import type { NewTurn } from "../src/store.js";
 import { diagnoseCacheBreak } from "../src/diff/diagnose.js";
 import { extractConversationFingerprint } from "../src/diff/thread.js";
 import { buildSessionReport, formatNotBreakLines } from "../src/cli.js";
-import { compactionRejectedNote } from "../src/report/measure-labels.js";
+import { compactionRejectedNote, compactionRejectedShortText } from "../src/report/measure-labels.js";
 import { compactionRejectedNote as uiCompactionRejectedNote } from "../ui/src/labels.js";
 import type { CacheDiagnosis, TokenUsage, TurnRecord } from "../src/types.js";
 import { CC_SUMMARY_OPENING, SESSION_A, claudeCodeMetadata } from "./helpers/claude-code.js";
@@ -126,10 +126,10 @@ describe("a rejected compaction candidate is recorded on the turn", () => {
     const stored = report.turns[3].diagnosis.compactionCandidateRejected;
     expect(stored).toMatchObject({ candidateTurnIndex: 3, reason: "evidence_incomplete" });
     expect(formatNotBreakLines(report)).toContain(
-      "  1 compaction candidate not used (turn 4: not a compaction of turn 3: no compaction summary marker)"
+      "  1 compaction candidate not used (turn 4: checked as a compaction of turn 3, not used: no compaction summary marker)"
     );
     expect(compactionRejectedNote(report.turns[3].diagnosis)).toEqual({
-      title: "Not a compaction of turn #3",
+      title: "Compaction candidate not used",
       detail:
         "kvdiff checked whether this request compacts turn #3 and did not compare it with that turn: the request is shaped like a " +
         "compaction of it, but the evidence is missing (no compaction summary marker).",
@@ -143,6 +143,17 @@ describe("a rejected compaction candidate is recorded on the turn", () => {
     expect(note("not_compaction")).toMatch(/compared with turn #7, the request is not structured like a compaction/);
     expect(note("not_judged")).toMatch(/recorded without a diagnosis that could judge it/);
     expect(compactionRejectedNote({})).toBeNull();
+    // Astra 8A05: only a judged answer says "not a compaction"; an unjudged or incomplete one is neutral.
+    const title = (reason: "opener_sent_before" | "not_compaction" | "not_judged" | "evidence_incomplete") =>
+      compactionRejectedNote({ compactionCandidateRejected: { candidateTurnIndex: 7, link: "predecessor", reason } })?.title;
+    expect(title("opener_sent_before")).toBe("Not a compaction of turn #7");
+    expect(title("not_compaction")).toBe("Not a compaction of turn #7");
+    expect(title("not_judged")).toBe("Compaction candidate not used");
+    expect(title("evidence_incomplete")).toBe("Compaction candidate not used");
+    const short = (reason: "not_compaction" | "not_judged") =>
+      compactionRejectedShortText({ candidateTurnIndex: 7, link: "predecessor", reason });
+    expect(short("not_compaction")).toBe("not a compaction of turn 7: not structured like a compaction");
+    expect(short("not_judged")).toBe("checked as a compaction of turn 7, not used: not judged");
     // The UI's inspector shows the same note.
     expect(uiCompactionRejectedNote).toBe(compactionRejectedNote);
   });

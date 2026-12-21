@@ -221,7 +221,18 @@ export function compactionRejectedShortText(r: CompactionCandidateRejection): st
         : r.reason === "not_judged"
           ? "not judged"
           : evidenceGapsText(r.evidenceGaps) || "evidence incomplete";
-  return `not a compaction of turn ${r.candidateTurnIndex}: ${reason}`;
+  // 8A05: only a judged answer rules a compaction out; the others leave it open.
+  return rejectionIsJudged(r)
+    ? `not a compaction of turn ${r.candidateTurnIndex}: ${reason}`
+    : `checked as a compaction of turn ${r.candidateTurnIndex}, not used: ${reason}`;
+}
+
+/**
+ * Whether a rejection is a judged answer that the request is not a compaction of that turn
+ * (opener_sent_before, not_compaction). not_judged and evidence_incomplete leave it open.
+ */
+function rejectionIsJudged(r: Pick<CompactionCandidateRejection, "reason">): boolean {
+  return r.reason === "opener_sent_before" || r.reason === "not_compaction";
 }
 
 /**
@@ -244,7 +255,7 @@ export function compactionRejectedNote(
           : `the request is shaped like a compaction of it, but the evidence is missing` +
             `${evidenceGapsText(r.evidenceGaps) ? ` (${evidenceGapsText(r.evidenceGaps)})` : ""}.`;
   return {
-    title: `Not a compaction of ${n}`,
+    title: rejectionIsJudged(r) ? `Not a compaction of ${n}` : "Compaction candidate not used",
     detail: `kvdiff checked whether this request compacts ${n} and did not compare it with that turn: ${why}`,
   };
 }
