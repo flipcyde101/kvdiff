@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { ProviderKind } from "../types.js";
+import { comparableMessage, systemWithoutBillingLine } from "./anthropic-forms.js";
 import { nestsDeeperThan } from "./jsonpath.js";
 
 export interface ConversationFingerprint {
@@ -30,7 +31,7 @@ export interface ConversationFingerprint {
  * Version of the fingerprint and history-hash algorithm. Stored per row (fp_version); a row written
  * by another version, or by an older build into a migrated database, is recomputed from its body.
  */
-export const FINGERPRINT_VERSION = 4;
+export const FINGERPRINT_VERSION = 5;
 
 /**
  * Comparable history of a request:
@@ -250,9 +251,13 @@ export function extractConversationFingerprint(
   const explicitKey = conversationKey(provider, parsed);
 
   if (provider === "anthropic") {
+    // Claude Code's billing line follows the first message, so it is not part of what a compaction
+    // keeps; it still has to be in its known shape and in front (see systemWithoutBillingLine).
     const systemHash =
-      parsed.system !== undefined ? hashValue(stripIgnored(parsed.system, ANTHROPIC_IGNORED)) : null;
-    const msgs = Array.isArray(parsed.messages) ? parsed.messages : [];
+      parsed.system !== undefined ? hashValue(stripIgnored(systemWithoutBillingLine(parsed.system), ANTHROPIC_IGNORED)) : null;
+    // A one-part text list and the equal string are one message to the provider, and Claude Code
+    // sends a prompt in one form and then the other (see comparableMessage). The body is unchanged.
+    const msgs = (Array.isArray(parsed.messages) ? parsed.messages : []).map(comparableMessage);
     const firstUser = msgs.find((m) => isRecord(m) && m.role === "user") ?? msgs[0];
     const firstUserHash =
       firstUser !== undefined ? hashValue(stripIgnored(firstUser, ANTHROPIC_IGNORED)) : null;

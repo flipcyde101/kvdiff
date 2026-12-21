@@ -132,7 +132,7 @@ describe("previous-build rows already marked priced are re-evaluated once", () =
     cleanups.push(() => second.close());
     expect(second.getSessionTurnSummaries("p")).toEqual(before);
     expect(raw(path, "SELECT COUNT(*) AS n FROM turns WHERE cost_version IS NULL")[0].n).toBe(0);
-    expect(raw(path, "PRAGMA user_version")[0].user_version).toBe(7);
+    expect(raw(path, "PRAGMA user_version")[0].user_version).toBe(8);
   });
 });
 

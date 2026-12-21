@@ -1,4 +1,5 @@
 import type { CompactionEvidenceGap, ProviderKind } from "../types.js";
+import { comparableMessage, hasBillingLine, systemWithoutBillingLine } from "./anthropic-forms.js";
 import { nestsDeeperThan } from "./jsonpath.js";
 
 /**
@@ -16,7 +17,9 @@ import { nestsDeeperThan } from "./jsonpath.js";
  *   previous items are gone (an edit of one message is not a compaction);
  * - at most half of the previous items from the first changed one onward still appear.
  * It is confirmed only when, in addition:
- * - the tools and system prompt are byte-identical (context_changed);
+ * - the tools and system prompt are byte-identical (context_changed), apart from Claude Code's
+ *   billing line in system[0] when both requests carry one and the first item is the rewritten one
+ *   (the line follows the first message, see anthropic-forms.ts);
  * - the previous request had at least 4 items and at least half of them, and at least 3, were
  *   replaced (small_history, few_replaced);
  * - the summary is the first conversation item (R02): a Responses `compaction` item (by its type),
@@ -144,8 +147,12 @@ function canonical(value: unknown, ignore: ReadonlySet<string>): string {
   return JSON.stringify(strip(value)) ?? "";
 }
 
-/** Canonical text of what renders in front of the history: tools and the system prompt. */
-function contextKey(provider: ProviderKind, obj: Record<string, unknown>, ignore: ReadonlySet<string>): string {
+/**
+ * Canonical text of what renders in front of the history: tools and the system prompt. With
+ * `withoutBilling`, an Anthropic system prompt is read without Claude Code's billing line (see
+ * systemWithoutBillingLine).
+ */
+function contextKey(provider: ProviderKind, obj: Record<string, unknown>, ignore: ReadonlySet<string>, withoutBilling = false): string {
   const lead = (arr: unknown): unknown[] => {
     if (!Array.isArray(arr)) return [];
     const out: unknown[] = [];
@@ -156,7 +163,7 @@ function contextKey(provider: ProviderKind, obj: Record<string, unknown>, ignore
     return out;
   };
   const parts: Record<string, unknown> = { tools: obj.tools ?? null };
-  if (provider === "anthropic") parts.system = obj.system ?? null;
+  if (provider === "anthropic") parts.system = (withoutBilling ? systemWithoutBillingLine(obj.system) : obj.system) ?? null;
   else if (provider === "gemini") parts.system = obj.systemInstruction ?? obj.system_instruction ?? null;
   else {
     parts.instructions = obj.instructions ?? null;
@@ -197,8 +204,12 @@ export function detectCompaction(
   if (!prev || !curr || prev.length < 2 || curr.length === 0) return null;
 
   const ignore: ReadonlySet<string> = provider === "anthropic" ? new Set(["cache_control"]) : new Set();
-  const prevKeys = prev.map((m) => canonical(m, ignore));
-  const currKeys = curr.map((m) => canonical(m, ignore));
+  // Items are compared in their comparable form (a one-part text list reads as its string, see
+  // comparableMessage); sizes are measured on the items as sent.
+  const comparable = (m: unknown): string => canonical(provider === "anthropic" ? comparableMessage(m) : m, ignore);
+  const prevKeys = prev.map(comparable);
+  const currKeys = curr.map(comparable);
+  const sentKeys = curr.map((m) => canonical(m, ignore));
 
   let b = 0;
   while (b < prevKeys.length && b < currKeys.length && prevKeys[b] === currKeys[b]) b++;
@@ -225,7 +236,14 @@ export function detectCompaction(
 
   const gaps: CompactionEvidenceGap[] = [];
   const currContext = contextKey(provider, currObj, ignore);
-  if (contextKey(provider, prevObj, ignore) !== currContext) gaps.push("context_changed");
+  // Claude Code's billing line follows the first message, so it changes with the summary: when both
+  // requests carry it and the first item was rewritten, only the rest of the context must match.
+  const billingFollowsSummary =
+    provider === "anthropic" && b === 0 && hasBillingLine(prevObj.system) && hasBillingLine(currObj.system);
+  const contextKept =
+    contextKey(provider, prevObj, ignore) === currContext ||
+    (billingFollowsSummary && contextKey(provider, prevObj, ignore, true) === contextKey(provider, currObj, ignore, true));
+  if (!contextKept) gaps.push("context_changed");
   if (prev.length < MIN_PREV_ITEMS) gaps.push("small_history");
   if (replaced < Math.max(MIN_REPLACED, Math.ceil(prev.length / 2))) gaps.push("few_replaced");
   // The summary replaces the history from its first item on; behind kept items it is a later turn (R02).
@@ -239,8 +257,8 @@ export function detectCompaction(
     keptMessages: b,
     replacedMessages: replaced,
     gaps,
-    keptPrefixBytes: bytes(currContext) + currKeys.slice(0, b).reduce((acc, k) => acc + bytes(k), 0),
-    newItemBytes: currTail.reduce((acc, k) => acc + bytes(k), 0),
+    keptPrefixBytes: bytes(currContext) + sentKeys.slice(0, b).reduce((acc, k) => acc + bytes(k), 0),
+    newItemBytes: sentKeys.slice(b).reduce((acc, k) => acc + bytes(k), 0),
     followingItems: currTail.length - 1,
     opaqueNewContent: hasOpaqueContent(curr.slice(b)),
   };

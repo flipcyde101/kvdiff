@@ -1,4 +1,5 @@
 import type { ProviderKind } from "../types.js";
+import { comparableMessage, hasBillingLine } from "./anthropic-forms.js";
 import { nestsDeeperThan } from "./jsonpath.js";
 import { sliceUtf8SafeWithOffset } from "./lcp.js";
 
@@ -387,6 +388,17 @@ function spanByteLength(buf: Buffer, path: PathSeg[]): number {
   return sp ? Math.max(0, sp.end - sp.start) : 0;
 }
 
+/**
+ * Claude Code's billing line (see hasBillingLine) follows the first message: when both requests
+ * carry one and their first messages differ, a change of the line alone is not where the prompt
+ * changed. With the same first message it stays a system prompt change, as anything else would.
+ */
+function billingFollowsFirstMessage(prevObj: Record<string, unknown>, currObj: Record<string, unknown>, ignore: Set<string>): boolean {
+  if (!hasBillingLine(prevObj.system) || !hasBillingLine(currObj.system)) return false;
+  const first = (obj: Record<string, unknown>): unknown => (Array.isArray(obj.messages) ? comparableMessage(obj.messages[0]) : undefined);
+  return firstStructuralDiff(first(prevObj), first(currObj), ignore) !== null;
+}
+
 function emptyResult(appendOnly: boolean): SectionBreak {
   return {
     section: null,
@@ -459,7 +471,12 @@ export function findSectionBreak(
       const prevBase = sec.prevPath ?? sec.path;
       const pv = getAt(prevObj, prevBase);
       const cv = getAt(currObj, sec.path);
-      const d = firstStructuralDiff(pv, cv, ignore);
+      let d = firstStructuralDiff(pv, cv, ignore);
+      if (d && provider === "anthropic" && sec.section === "system" && billingFollowsFirstMessage(prevObj, currObj, ignore)) {
+        // The rest of the system prompt, at its own index (both arrays start with the line).
+        const rest = firstStructuralDiff((pv as unknown[]).slice(1), (cv as unknown[]).slice(1), ignore);
+        d = rest === null ? null : [(rest[0] as number) + 1, ...rest.slice(1)];
+      }
       if (d) return report(sec.section, [...sec.path, ...d], sec.path.length, [...prevBase, ...d]);
       if (cv !== undefined) stable += spanByteLength(currBuf, sec.path);
       continue;
@@ -498,7 +515,10 @@ export function findSectionBreak(
           return { ...report("history", [...sec.path, i], sec.path.length), stablePrefixBytes: stable };
         }
         const d = firstStructuralDiff(pv[i], cv[i], ignore);
-        if (d) return report("history", [...sec.path, i, ...d], sec.path.length + 1);
+        // A one-part text list and the equal string are one message to Anthropic (see comparableMessage).
+        const sameMessage =
+          d === null || (provider === "anthropic" && firstStructuralDiff(comparableMessage(pv[i]), comparableMessage(cv[i]), ignore) === null);
+        if (!sameMessage) return report("history", [...sec.path, i, ...d!], sec.path.length + 1);
         stable += spanByteLength(currBuf, [...sec.path, i]);
       }
       continue;

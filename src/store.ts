@@ -66,16 +66,16 @@ const ANCESTRY_CANDIDATES = 64;
 /** Pages read before the search is reported as truncated (no reliable comparison). */
 const ANCESTRY_MAX_PAGES = 32;
 /**
- * Schema version this build writes (PRAGMA user_version): 7, the kvdiff 0.2.0 schema. The released
- * builds (0.1.0 to 0.1.2) never set it (0). Versions 1 to 6 were written only by unreleased 0.2
- * development builds, so there is no per-version upgrade chain: a database below 7 has every derived
+ * Schema version this build writes (PRAGMA user_version): 8, the kvdiff 0.2.0 schema. The released
+ * builds (0.1.0 to 0.1.2) never set it (0). Versions 1 to 7 were written only by unreleased 0.2
+ * development builds, so there is no per-version upgrade chain: a database below 8 has every derived
  * field (fingerprints, hashed conversation keys and history hashes, prices, losses, hit rates, legacy
  * compaction downgrades, quarantine, excerpt provenance) recomputed once from its stored bodies, usage and diagnoses, by
  * the same passes a 0.1.x database gets. Those passes are a fixed point over their own output, so a
  * development build's settled rows (including what an earlier migration already transformed) end
  * up exactly as a 0.1.x upgrade leaves them.
  */
-const SCHEMA_VERSION = 7;
+const SCHEMA_VERSION = 8;
 /**
  * Cost and measurement semantics a row was written with (cost_version), versioned apart from the
  * fingerprint: the current dated rate table, failed generations unmeasured, losses only with token

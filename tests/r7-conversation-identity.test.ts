@@ -352,7 +352,7 @@ describe("upgrade: keys an earlier 0.2 development build stored raw are rehashed
     expect(rows.map((r) => r.explicit_key)).toEqual([promptCacheKeyId(SECRET_KEY), promptCacheKeyId(SECRET_KEY), sessionKey, null]);
     expect(rows.map((r) => r.fp_version)).toEqual([FINGERPRINT_VERSION, 0, 0, 0]);
     const version = (store as unknown as { db: DatabaseSync }).db.prepare("PRAGMA user_version").get() as { user_version: number };
-    expect(version.user_version).toBe(7);
+    expect(version.user_version).toBe(8);
     store.close();
 
     // A second open changes nothing.
