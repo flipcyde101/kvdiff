@@ -53,6 +53,9 @@ export function createOpenAiUsageAccumulator(): UsageAccumulator {
       const respErr = asRecord(asRecord(obj.response)?.error) ?? err;
       providerError ??= errorLabel(respErr?.code, respErr?.type, "response.failed");
     }
+    // A cancelled response did not complete: a provider error, as for the buffered object with
+    // status "cancelled" (N30), not a stream that was cut off.
+    if (type === "response.cancelled" || type === "response.canceled") providerError ??= "response.cancelled";
     // Responses API terminal events; response.incomplete (e.g. max_output_tokens) still ends cleanly.
     if (type === "response.completed" || type === "response.incomplete") terminal = true;
     // Chat Completions and legacy completions: each choice ends with a finish_reason (usage may
