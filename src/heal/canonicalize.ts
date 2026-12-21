@@ -574,6 +574,8 @@ const ANTHROPIC_MESSAGES: Rule = record({
   output_config: opt(SETTING),
   output_format: opt(SETTING),
   inference_geo: opt(SETTING),
+  // S09: automatic prompt caching marks the request itself as a cache breakpoint.
+  ...A_CACHE,
 });
 
 // ---- OpenAI Chat Completions ------------------------------------------------------------------
@@ -1148,7 +1150,10 @@ function clockValueSpans(text: string): Array<[number, number]> {
   const isClock = lines.map((_, i) => CLOCK_LINE_RE.test(lineAt(i)));
   const blockStartsAbove: boolean[] = [];
   for (let i = 0; i < lines.length; i++) {
-    blockStartsAbove.push(i === 0 ? true : isClock[i - 1] ? blockStartsAbove[i - 1] && startsBlock(lineAt(i - 1)) : startsBlock(lineAt(i - 1)));
+    // S09: a clock line above is a field of the block it belongs to, so it passes on what it was
+    // given. It is not asked to look like a field line itself: a valid clock label such as
+    // `Current date/time:` or `Today's date:2026-12-17` does not.
+    blockStartsAbove.push(i === 0 ? true : isClock[i - 1] ? blockStartsAbove[i - 1] : startsBlock(lineAt(i - 1)));
   }
   let blockEndsBelow = true;
   for (let i = lines.length - 1; i >= 0; i--) {
@@ -1273,15 +1278,19 @@ function systemBlocks(provider: ProviderKind, operation: HealOperation, buf: Buf
   /** S05: a block whose other members cannot be compared; it holds no text, so the walk ends there. */
   const uncomparable = (key: string) => out.push({ key: `${key}.uncomparable`, text: null });
   const meta = (obj: JsonObjectSpans, omit: readonly string[]) => metaKey(provider, buf, obj, omit);
-  /** R15: an empty list or absent content, as one marker block `<key>.empty`. */
-  const marker = (key: string) => out.push({ key: `${key}.empty`, text: null, marker: true });
+  /**
+   * R15: content with no text, as a marker block. S09: absent, null and an empty list are three
+   * different messages to the provider, so each has its own marker (`<key>.absent`, `.null`,
+   * `.empty`).
+   */
+  const marker = (key: string, kind: "absent" | "null" | "empty") => out.push({ key: `${key}.${kind}`, text: null, marker: true });
   /**
    * Each element's `text`, as blocks `<key>.<index>` keyed also by the element's other members.
    * 8A01: an element whose `type` is not "text" offers no text to pin.
    */
   const parts = (key: string, list: JsonSpan) => {
     const elements = readArray(buf, list.start).elements;
-    if (elements.length === 0) marker(key);
+    if (elements.length === 0) marker(key, "empty");
     elements.forEach((el, i) => {
       if (!isObjectAt(buf, el)) return block(`${key}.${i}`, undefined);
       const part = readObject(buf, el.start);
@@ -1294,7 +1303,8 @@ function systemBlocks(provider: ProviderKind, operation: HealOperation, buf: Buf
   };
   /** A string (block `<key>`) or a list of text parts (blocks `<key>.<index>`). */
   const content = (key: string, span: JsonSpan | undefined) => {
-    if (span === undefined || buf.toString("utf8", span.start, span.end) === "null") return marker(key);
+    if (span === undefined) return marker(key, "absent");
+    if (kindAt(buf, span) === "null") return marker(key, "null");
     if (isArrayAt(buf, span)) parts(key, span);
     else block(key, span);
   };
