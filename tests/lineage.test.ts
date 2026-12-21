@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import http from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -123,6 +123,49 @@ describe("H4: conversation isolation is independent of cache-routing keys", () =
       .prepare("SELECT explicit_key FROM turns WHERE session_id = ?")
       .all(session) as Array<{ explicit_key: string | null }>;
     expect(keys.map((k) => k.explicit_key)).toEqual([null, null, null]);
+  });
+
+  it("the proxy itself withholds a key it injected, in whatever form a fingerprint holds keys", async () => {
+    const upstream = await startMockUpstream(async (req, res) => {
+      await readJson(req);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ id: "chatcmpl-x", model: "gpt-5", usage: chatUsage }));
+    });
+    cleanups.push(() => closeServer(upstream.server));
+    const store = new KvStore(":memory:");
+    cleanups.push(() => store.close());
+    // What the proxy hands the store, before the store's own handling of keys.
+    const recorded = vi.spyOn(store, "recordTurnAtomic");
+    const session = "s-proxy-key";
+    const proxy = await createProxyServer({
+      store,
+      port: 0,
+      heal: false,
+      healCacheKey: true,
+      defaultSessionId: session,
+      upstreamOpenAi: upstream.url,
+    });
+    cleanups.push(() => proxy.close());
+    const post = (body: unknown) =>
+      fetch(`${proxy.url}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      }).then((r) => r.text());
+
+    // kvdiff injects its routing key here ...
+    await post({ model: "gpt-5", messages: [{ role: "user", content: "no key of its own" }] });
+    await waitForTurns(store, session, 1);
+    // ... and leaves a client's own key alone.
+    await post({ model: "gpt-5", prompt_cache_key: "conv-1", messages: [{ role: "user", content: "its own key" }] });
+    await waitForTurns(store, session, 2);
+
+    const keys = recorded.mock.calls.map((call) => call[2].explicitKey);
+    // The proxy knows what it injected: it does not rely on the fingerprint holding that key
+    // verbatim (a fingerprint may hold only a hash of a client's key).
+    expect(keys[0]).toBeNull();
+    expect(keys[1]).not.toBeNull();
+    expect(turnFor(store, session, "no key of its own").rawRequestBody).toContain(`kvdiff-${session}`);
   });
 });
 

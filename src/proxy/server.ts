@@ -2047,8 +2047,10 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
               const currObj = requestObject();
               const model = extractModelFromRequest(provider, normalized, currObj);
               const recordedFp = extractConversationFingerprint(provider, recordedReqBuf, currObj);
+              // Compared with the request's own member, not with the fingerprint's key: a fingerprint
+              // may hold a hash of a client's key instead of the key itself.
               const fingerprint =
-                injectedCacheKey !== null && recordedFp.explicitKey === injectedCacheKey
+                injectedCacheKey !== null && currObj?.prompt_cache_key === injectedCacheKey
                   ? { ...recordedFp, explicitKey: null }
                   : recordedFp;
               const ttl1h = provider === "anthropic" && cacheTtlMs(provider, currObj) === 60 * MINUTE_MS;
