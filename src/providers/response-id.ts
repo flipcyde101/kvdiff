@@ -20,8 +20,18 @@ function idOf(rec: Record<string, unknown> | null): string | null {
   return null;
 }
 
-/** Response ID of one JSON response body or stream event, or null when it carries none. */
+/**
+ * Response ID of one JSON response body or stream event, or null when it carries none. A JSON-array
+ * body (a buffered Gemini stream) gives its first chunk's ID, as the stream tracker does (Neon V21).
+ */
 export function extractResponseId(payload: unknown): string | null {
+  if (Array.isArray(payload)) {
+    for (const item of payload) {
+      const id = extractResponseId(asRecord(item));
+      if (id !== null) return id;
+    }
+    return null;
+  }
   const rec = asRecord(payload);
   if (!rec) return null;
   return idOf(asRecord(rec.response)) ?? idOf(asRecord(rec.message)) ?? idOf(rec);
