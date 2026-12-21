@@ -29,7 +29,7 @@ import {
   promptCacheKeyId,
   type ConversationFingerprint,
 } from "./diff/thread.js";
-import { costStatusFor, estimateCost, isCostAvailable } from "./pricing.js";
+import { costStatusFor, estimateCost, isCostAvailable, lookupModelPricingInfo } from "./pricing.js";
 import { cacheMeasured, effectivePromptTokens } from "./usage.js";
 import { cacheTtlMs, cacheTtlPolicy, diagnoseCacheBreak, healthyHit, recheckConfirmedCompaction, type CompactionRecheck } from "./diff/diagnose.js";
 
@@ -948,9 +948,12 @@ export class KvStore {
     let est: ReturnType<typeof estimateCost> | null = null;
     let ttl1h = false;
     const atMs = Number(r.request_started_ms ?? r.timestamp_ms);
-    if (!usage || model.length === 0 || (!priceable && provider !== "local-openai" && r.cost_status !== "local")) {
+    // Local inference is a real $0 whatever the usage says: the local-openai provider, or a local model
+    // prefix (ollama/, local/, vllm/) under any provider, as live pricing reads it (Neon V17).
+    const local = r.cost_status === "local" || lookupModelPricingInfo(model, provider).tier === "local";
+    if (!usage || model.length === 0 || (!priceable && !local)) {
       const unavailable = parseObject(r.usage_json)?.usageAvailable === false;
-      status = r.cost_status === "local" || provider === "local-openai" ? "local" : unavailable ? "unmeasured" : "legacy";
+      status = local ? "local" : unavailable ? "unmeasured" : "legacy";
     } else {
       const measured = costStatusFor(model, provider, usage);
       status = !complete && measured !== "local" ? "unmeasured" : measured;
@@ -2256,7 +2259,7 @@ export class KvStore {
     this.db
       .prepare(`
         UPDATE turns SET usage_json = CASE WHEN ${notObject("usage_json")} THEN '{"usageAvailable":false}' ELSE usage_json END,
-          cost_status = 'unmeasured', cost_usd = 0,
+          cost_status = CASE WHEN cost_status = 'local' THEN 'local' ELSE 'unmeasured' END, cost_usd = 0,
           break_kind = 'USAGE_UNAVAILABLE', wasted_usd = 0, cache_hit_rate = 0,
           diagnosis_json = json_remove(
             json_set(diagnosis_json,

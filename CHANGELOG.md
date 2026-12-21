@@ -127,6 +127,7 @@ All notable changes to kvdiff are recorded here. The format follows [Keep a Chan
 - `--fail-on-compaction` counts a recorded turn supplied twice as one possible compaction, as its coverage check already did, instead of reporting it twice ("turns 5, 5").
 - A buffered Gemini `streamGenerateContent` response (a JSON array without `alt=sse`) keeps its `responseId`, as the server-sent-events form of the same response already did.
 - A Responses continuation that sends a stored prompt (`prompt: {"id": ...}`) with neither `input` nor `instructions` keeps its `previous_response_id`, so it is compared with its parent, or has an unknown loss when the parent was not recorded, instead of being a measured $0 first turn. A change of stored prompt between such requests is located as a system change, not as a raw completion prompt.
+- Re-evaluating an older database keeps a turn on a local model named with an `ollama/`, `local/` or `vllm/` prefix under another provider as local inference ($0), as live pricing does, instead of making it unmeasured or legacy when its usage is incomplete.
 
 ### Known limitations
 
