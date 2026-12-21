@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { evaluateCiGates } from "../src/cli.js";
-import type { CompactionCandidateRejection, SessionSummary } from "../src/types.js";
+import type { CompactionCandidateRejection, CompactionEvidenceGap, SessionSummary } from "../src/types.js";
 import { turn } from "./helpers/field-fixtures.js";
 
 /*
@@ -16,7 +16,8 @@ const summary = (over: Partial<SessionSummary> = {}): SessionSummary =>
   ({ turnCount: 3, breakCount: 0, compactionCount: 0, weightedCacheHitRate: 0.9, ...over }) as unknown as SessionSummary;
 const gates = { failOnBreak: false, failOnCompaction: true };
 const plain = (i: number) => turn(i, { kind: "NONE", byteOffset: null, jsonPath: null, wastedUsd: 0, wastedTokens: 0, cacheHitRate: 0.97 });
-const rejected = (i: number, r: Omit<CompactionCandidateRejection, "candidateTurnIndex" | "link">) =>
+type Rejection = { reason: CompactionCandidateRejection["reason"]; evidenceGaps?: readonly CompactionEvidenceGap[] };
+const rejected = (i: number, { reason, evidenceGaps }: Rejection) =>
   turn(i, {
     kind: "FIRST_TURN",
     byteOffset: null,
@@ -24,7 +25,12 @@ const rejected = (i: number, r: Omit<CompactionCandidateRejection, "candidateTur
     wastedUsd: null,
     wastedTokens: 0,
     cacheHitRate: 0.1,
-    compactionCandidateRejected: { candidateTurnIndex: i - 1, link: "predecessor", ...r },
+    compactionCandidateRejected: {
+      candidateTurnIndex: i - 1,
+      link: "predecessor",
+      reason,
+      ...(evidenceGaps ? { evidenceGaps: [...evidenceGaps] } : {}),
+    },
   });
 
 describe("R05: --fail-on-compaction and a rejected compaction candidate", () => {

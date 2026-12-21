@@ -114,17 +114,23 @@ export function sessionWastedLabel(
       ? { value: `${formatUsd(known)} known`, unpricedNote: missing, tone: "plain" }
       : { value: formatUsd(known), unpricedNote: null, tone: "plain" };
   }
+  // R11 / 8A04: the turns unknown for another reason are kept beside the unpriced misses.
+  const withOthers = (note: string): string => (others !== null ? `${note} ${others}` : note);
   if ((s.totalWastedTokens ?? 0) > 0) {
     return {
       value: `${formatTokens(s.totalWastedTokens)} tok`,
-      unpricedNote: unknown > 0 ? `price unknown for ${plural(unknown, "miss", "misses")}` : others,
+      unpricedNote: unknown > 0 ? withOthers(`price unknown for ${plural(unknown, "miss", "misses")}`) : others,
       tone: "plain",
     };
   }
   if (known === null) {
     return unknown > 0
-      ? { value: "Price unknown", unpricedNote: `${plural(unknown, "miss", "misses")} without a known price`, tone: "muted" }
-      : { value: "n/a", unpricedNote: "No turn has a known loss figure", tone: "muted" };
+      ? { value: "Price unknown", unpricedNote: withOthers(`${plural(unknown, "miss", "misses")} without a known price`), tone: "muted" }
+      : {
+          value: "n/a",
+          unpricedNote: others !== null ? `No turn has a known loss figure (${others})` : "No turn has a known loss figure",
+          tone: "muted",
+        };
   }
   return missing !== null ? { value: "$0 known", unpricedNote: missing, tone: "plain" } : { value: "$0", unpricedNote: null, tone: "plain" };
 }

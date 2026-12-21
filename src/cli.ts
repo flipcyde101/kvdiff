@@ -794,12 +794,16 @@ export function formatSessionWasted(
   s: Pick<SessionSummary, "knownWastedUsd" | "totalWastedUsd" | "unpricedWasteTurnCount" | "wasteUnknownTurnCount">
 ): string {
   const unknown = s.unpricedWasteTurnCount;
-  if (s.knownWastedUsd === null) return unknown > 0 ? `price unknown (${plural(unknown, "miss", "misses")})` : "n/a";
+  // Turns whose loss is unknown besides the unpriced misses, counted when the summary has the count.
+  // R11 / 8A04: kept with no known dollars too.
+  const others = otherUnknownLossNote(s);
+  if (s.knownWastedUsd === null) {
+    if (unknown > 0) return `price unknown (${plural(unknown, "miss", "misses")})${others !== null ? ` ${others}` : ""}`;
+    return others !== null ? `n/a (${others.replace(/^\+ /, "")})` : "n/a";
+  }
   // A loss is shown as negative; nothing lost (or less than four places show) has no sign.
   const shown = s.knownWastedUsd.toFixed(4);
   const known = Number(shown) === 0 ? `$${shown.replace(/^-/, "")}` : `-$${shown}`;
-  // Turns whose loss is unknown besides the unpriced misses, counted when the summary has the count.
-  const others = otherUnknownLossNote(s);
   const misses = unknown > 0 ? ` + ${plural(unknown, "unpriced miss", "unpriced misses")}` : "";
   if (others !== null) return `${known} known${misses} ${others} (partial)`;
   if (unknown > 0) return `${known} known${misses}`;
