@@ -261,13 +261,16 @@ const MEDIA_KEYS: ReadonlySet<string> = new Set(["inlineData", "inline_data", "f
 const SCHEMA_KEYS: ReadonlySet<string> = new Set(["input_schema", "parameters", "parametersJsonSchema", "parameters_json_schema"]);
 
 /**
- * Application data inside a content object: a tool's schema, or a tool call's arguments (Anthropic
- * `tool_use`/`server_tool_use` input, Gemini `functionCall.args`; OpenAI's arguments are a string).
- * Its keys are the application's, so a property named `audio` or `url` there is plain text.
+ * Application data inside a content object: a tool's schema or input examples (Anthropic
+ * `input_examples`), a tool call's arguments (Anthropic `tool_use`/`server_tool_use` input, Gemini
+ * `functionCall.args`; OpenAI's arguments are a string), or a function's result (Gemini
+ * `functionResponse.response`, Astra B10-02 round 11). Its keys are the application's, so a property
+ * named `audio` or `url` there is plain text.
  */
 function isApplicationData(parent: Record<string, unknown>, key: string, parentKey: string | null): boolean {
-  if (SCHEMA_KEYS.has(key)) return true;
+  if (SCHEMA_KEYS.has(key) || key === "input_examples") return true;
   if (key === "input" && (parent.type === "tool_use" || parent.type === "server_tool_use")) return true;
+  if (key === "response" && (parentKey === "functionResponse" || parentKey === "function_response")) return true;
   return key === "args" && (parentKey === "functionCall" || parentKey === "function_call");
 }
 
