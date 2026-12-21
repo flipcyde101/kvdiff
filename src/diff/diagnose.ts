@@ -108,42 +108,9 @@ function isAnthropic1hCacheControl(cc: unknown): boolean {
   return rec.ttl === "1h" && (rec.type === undefined || rec.type === "ephemeral");
 }
 
+/** Whether any breakpoint the request defines asks for the 1h lifetime (same positions as anthropicBreakpoints). */
 function hasAnthropic1hCacheControl(body: Record<string, unknown> | null): boolean {
-  if (!body) return false;
-  if (isAnthropic1hCacheControl(body.cache_control)) return true;
-
-  if (Array.isArray(body.tools)) {
-    for (const tool of body.tools) {
-      if (tool && typeof tool === "object" && isAnthropic1hCacheControl((tool as Record<string, unknown>).cache_control)) {
-        return true;
-      }
-    }
-  }
-
-  if (Array.isArray(body.system)) {
-    for (const block of body.system) {
-      if (block && typeof block === "object" && isAnthropic1hCacheControl((block as Record<string, unknown>).cache_control)) {
-        return true;
-      }
-    }
-  }
-
-  if (Array.isArray(body.messages)) {
-    for (const msg of body.messages) {
-      if (!msg || typeof msg !== "object") continue;
-      const rec = msg as Record<string, unknown>;
-      if (isAnthropic1hCacheControl(rec.cache_control)) return true;
-      if (Array.isArray(rec.content)) {
-        for (const part of rec.content) {
-          if (part && typeof part === "object" && isAnthropic1hCacheControl((part as Record<string, unknown>).cache_control)) {
-            return true;
-          }
-        }
-      }
-    }
-  }
-
-  return false;
+  return body !== null && anthropicBreakpoints(body).some(isAnthropic1hCacheControl);
 }
 
 /** Provider cache lifetime in ms, or null when the provider has no time-based expiry (local servers). */
@@ -182,7 +149,14 @@ function anthropicBreakpoints(body: Record<string, unknown>): unknown[] {
     for (const msg of body.messages) {
       visit(msg);
       if (msg && typeof msg === "object" && Array.isArray((msg as Record<string, unknown>).content)) {
-        ((msg as Record<string, unknown>).content as unknown[]).forEach(visit);
+        for (const part of (msg as Record<string, unknown>).content as unknown[]) {
+          visit(part);
+          // A tool_result's own content blocks are the fifth position the Messages API defines (Neon T08).
+          if (part && typeof part === "object" && (part as Record<string, unknown>).type === "tool_result") {
+            const inner = (part as Record<string, unknown>).content;
+            if (Array.isArray(inner)) inner.forEach(visit);
+          }
+        }
       }
     }
   }
