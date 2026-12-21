@@ -526,8 +526,14 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env):
  */
 function parseHostOption(raw: string): string {
   const value = raw.trim();
-  const bare = value.startsWith("[") && value.endsWith("]") ? value.slice(1, -1) : value;
-  const valid = bare.includes(":") ? isIPv6(bare.split("%")[0]) && !/[\s/]/.test(bare) : /^[A-Za-z0-9._-]+$/.test(bare);
+  const bracketed = value.startsWith("[") && value.endsWith("]");
+  const bare = bracketed ? value.slice(1, -1) : value;
+  // R07: brackets only around an IPv6 address, whose zone after "%" is a plain interface name or
+  // number. A name or IPv4 address in brackets, or URL characters in a zone, cannot be listened on.
+  const [address, zone, ...rest] = bare.split("%");
+  const valid = bare.includes(":")
+    ? isIPv6(address) && rest.length === 0 && (zone === undefined || /^[A-Za-z0-9._-]+$/.test(zone))
+    : !bracketed && /^[A-Za-z0-9._-]+$/.test(bare);
   if (!valid) {
     throw new Error(`Invalid --host ${JSON.stringify(raw)}: expected a host name or IP address, e.g. 127.0.0.1, localhost or ::1`);
   }

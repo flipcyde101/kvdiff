@@ -589,7 +589,10 @@ async function listenAndVerifyProxyServer(
   await new Promise<void>((resolveListen, reject) => {
     const onError = (err: NodeJS.ErrnoException) => reject(explainListenError(err, host, port));
     server.once("error", onError);
-    server.listen(port, host, () => {
+    // R07: "[::1]" is how a URL writes the address; listen() needs it without the brackets, or it
+    // looks the text up as a name (ENOTFOUND outside Windows).
+    const listenHost = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+    server.listen(port, listenHost, () => {
       server.off("error", onError);
       resolveListen();
     });
