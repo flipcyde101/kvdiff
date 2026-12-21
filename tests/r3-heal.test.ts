@@ -68,11 +68,14 @@ describe("H8: healing selects fields and validates elements per operation", () =
     expect(res.changes).toEqual([]);
   });
 
-  it("a Responses request never has a `messages` extension rewritten, but its instructions are", () => {
+  it("a Responses request with a `messages` extension is forwarded as sent", () => {
+    // Round 8 (H8): `messages` is not a Responses member, so the request is not understood and
+    // neither the extension nor the instructions are rewritten.
     const mk = (a: string, b: string) =>
       JSON.stringify({ model: "m", instructions: `Current time: ${a}`, input: "hi", messages: [{ role: "system", content: `Current time: ${b}` }] });
     const res = heal(mk("09:05", "10:05"), "openai.responses", { sortTools: false, healTimestamps: true, baselineBody: mk("09:00", "10:00") });
-    expect(res.body.toString("utf8")).toBe(mk("09:00", "10:05"));
+    expect(res.body.toString("utf8")).toBe(mk("09:05", "10:05"));
+    expect(res.skipped).toBe("body has an unsupported member");
   });
 
   it("unsupported message elements leave the whole request byte-for-byte", () => {

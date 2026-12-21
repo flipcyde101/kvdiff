@@ -244,15 +244,21 @@ export const HEAL_SKIPPED_PREFIX = "heal skipped: ";
  * - Round 7: a variant must carry what its provider requires. An assistant chat message needs a
  *   payload (content, a call, a refusal or an audio reference), and a recognised Responses
  *   built-in tool its required members (`file_search`: `vector_store_ids`).
- * - Members a table does not name are never read by healing and are forwarded with the rest of
- *   the bytes (a whole tool definition moves as one unit when tools are sorted).
+ * - Round 8: every table is CLOSED, the request's top level included. A member a table does not
+ *   name is not understood, so the request is forwarded as sent; the next shape a provider adds is
+ *   refused by default until a table names it. Settings healing never reads (`temperature`,
+ *   `stream`, a built-in tool's options) are named as `SETTING`. A whole tool definition still
+ *   moves as one unit when tools are sorted.
  * - The operation must belong to the provider: an OpenAI operation is never healed as Anthropic.
  */
 
 /** A rule for one JSON value: null when it holds, else the problem (schema keys and indexes only). */
 type Rule = (buf: Buffer, span: JsonSpan, path: string) => string | null;
-/** A rule for an object that has already been read (so each object is read once). */
-type ObjectRule = (buf: Buffer, obj: JsonObjectSpans, path: string) => string | null;
+/**
+ * A rule for an object that has already been read (so each object is read once). `tagKey` is the
+ * discriminator member a `tagged` caller already matched; the variant does not list it.
+ */
+type ObjectRule = (buf: Buffer, obj: JsonObjectSpans, path: string, tagKey?: string) => string | null;
 /** A member rule: required, or `{ opt }` for a member that may be absent. */
 type MemberRule = Rule | { opt: Rule };
 
@@ -282,6 +288,11 @@ const stringAt = (buf: Buffer, span: JsonSpan | undefined): string | undefined =
 const memberOf = (obj: JsonObjectSpans, key: string): JsonSpan | undefined => findMember(obj, key)?.value;
 
 const ok: Rule = () => null;
+/**
+ * A request setting healing never reads or moves (`temperature`, `stream`, `metadata`, a built-in
+ * tool's options): any JSON value. Only a member a table names may hold one (H8, round 8).
+ */
+const SETTING: Rule = ok;
 /** Dispatch on the value's JSON kind; any other kind is `${path} is not ${label}`. */
 const kinds =
   (label: string, byKind: Partial<Record<JsonKind, Rule>>): Rule =>
@@ -316,13 +327,26 @@ const listItems =
   };
 const list = (item: Rule): Rule => kinds("a list", { array: listItems(item) });
 
+/** An object; one that names a key twice does not say which value the provider reads (R16). */
 const object = (rule: ObjectRule): Rule =>
-  kinds("an object", { object: (buf, span, path) => rule(buf, readObject(buf, span.start), path) });
+  kinds("an object", {
+    object: (buf, span, path) => {
+      const obj = readObject(buf, span.start);
+      return hasDuplicateKeys(obj) ? `${subject(path)} has duplicate keys` : rule(buf, obj, path);
+    },
+  });
 
-/** The named members hold; `oneOf`: at least one of these keys is present. */
+/**
+ * The named members hold; `oneOf`: at least one of these keys is present.
+ *
+ * H8 (round 8): the table is CLOSED. A member it does not name (other than the discriminator its
+ * `tagged` caller matched) is not understood, so the request is refused: the next shape a provider
+ * adds is forwarded as sent until a table names it. The reason never quotes the unknown key, which
+ * only the request chose.
+ */
 const members =
   (spec: Record<string, MemberRule>, oneOf?: readonly string[]): ObjectRule =>
-  (buf, obj, path) => {
+  (buf, obj, path, tagKey) => {
     for (const [key, rule] of Object.entries(spec)) {
       const value = memberOf(obj, key);
       if (value === undefined) {
@@ -333,6 +357,7 @@ const members =
       if (problem) return problem;
     }
     if (oneOf && !oneOf.some((key) => memberOf(obj, key) !== undefined)) return `${subject(path)} has none of ${oneOf.join(", ")}`;
+    if (obj.members.some((m) => m.key !== tagKey && !Object.hasOwn(spec, m.key))) return `${subject(path)} has an unsupported member`;
     return null;
   };
 const record = (spec: Record<string, MemberRule>, oneOf?: readonly string[]): Rule => object(members(spec, oneOf));
@@ -353,7 +378,7 @@ function tagged(
     if (tag === undefined) return `${subject(path)} has no string ${key}`;
     const variant = variantOf(tag);
     if (!variant) return `${subject(path)} has an unsupported ${key}`;
-    return variant(buf, obj, path);
+    return variant(buf, obj, path, key);
   });
 }
 
@@ -413,18 +438,39 @@ const content = (parts: Rule, nullable = false): Rule =>
 // ---- Anthropic Messages ----------------------------------------------------------------------
 
 const A_CACHE = { cache_control: opt(record({ type: enumOf("ephemeral"), ttl: opt(STR) })) };
+/** Where a citation points; the API fills these in, and healing never reads them. */
+const A_CITED_RANGE = {
+  document_index: opt(NUM),
+  document_title: opt(orNull(STR)),
+  file_id: opt(orNull(STR)),
+  start_char_index: opt(NUM),
+  end_char_index: opt(NUM),
+  start_page_number: opt(NUM),
+  end_page_number: opt(NUM),
+  start_block_index: opt(NUM),
+  end_block_index: opt(NUM),
+};
 const A_CITATION = tagged({
-  char_location: members({ cited_text: STR }),
-  page_location: members({ cited_text: STR }),
-  content_block_location: members({ cited_text: STR }),
-  web_search_result_location: members({ cited_text: STR, url: STR }),
-  search_result_location: members({ cited_text: STR }),
+  char_location: members({ cited_text: STR, ...A_CITED_RANGE }),
+  page_location: members({ cited_text: STR, ...A_CITED_RANGE }),
+  content_block_location: members({ cited_text: STR, ...A_CITED_RANGE }),
+  web_search_result_location: members({ cited_text: STR, url: STR, title: opt(orNull(STR)), encrypted_index: opt(STR) }),
+  search_result_location: members({
+    cited_text: STR,
+    source: opt(STR),
+    title: opt(orNull(STR)),
+    search_result_index: opt(NUM),
+    start_block_index: opt(NUM),
+    end_block_index: opt(NUM),
+  }),
 });
 const A_TEXT = members({ text: STR, citations: opt(orNull(list(A_CITATION))), ...A_CACHE });
 const A_IMAGE = members({
   source: tagged({ base64: members({ media_type: STR, data: STR }), url: members({ url: STR }), file: members({ file_id: STR }) }),
   ...A_CACHE,
 });
+/** A document's or search result's citation setting. */
+const A_CITATIONS_SETTING = { citations: opt(orNull(record({ enabled: opt(BOOL) }))) };
 const A_DOCUMENT = members({
   source: tagged({
     base64: members({ media_type: STR, data: STR }),
@@ -433,6 +479,9 @@ const A_DOCUMENT = members({
     file: members({ file_id: STR }),
     content: members({ content: content(tagged({ text: A_TEXT, image: A_IMAGE })) }),
   }),
+  title: opt(orNull(STR)),
+  context: opt(orNull(STR)),
+  ...A_CITATIONS_SETTING,
   ...A_CACHE,
 });
 /** Blocks allowed inside a `tool_result`'s content list. */
@@ -440,7 +489,7 @@ const A_RESULT_BLOCKS: Record<string, ObjectRule> = {
   text: A_TEXT,
   image: A_IMAGE,
   document: A_DOCUMENT,
-  search_result: members({ source: STR, title: STR, content: list(tagged({ text: A_TEXT })), ...A_CACHE }),
+  search_result: members({ source: STR, title: STR, content: list(tagged({ text: A_TEXT })), ...A_CITATIONS_SETTING, ...A_CACHE }),
 };
 const A_BLOCK = tagged({
   ...A_RESULT_BLOCKS,
@@ -450,7 +499,7 @@ const A_BLOCK = tagged({
   web_search_tool_result: members({
     tool_use_id: NAME,
     content: kinds("a list of results or an error", {
-      array: listItems(tagged({ web_search_result: members({ url: STR, title: STR, encrypted_content: STR }) })),
+      array: listItems(tagged({ web_search_result: members({ url: STR, title: STR, encrypted_content: STR, page_age: opt(orNull(STR)) }) })),
       object: tagged({ web_search_tool_result_error: members({ error_code: STR }) }),
     }),
     ...A_CACHE,
@@ -460,17 +509,71 @@ const A_BLOCK = tagged({
   container_upload: members({ file_id: STR, ...A_CACHE }),
 });
 
-/** Anthropic server tools: a known family with an 8-digit version (`web_search_20250305`). */
-const ANTHROPIC_BUILTIN_TOOL = /^(?:bash|code_execution|computer|memory|text_editor|web_fetch|web_search)_\d{8}$/;
-const A_CUSTOM_TOOL = members({ name: NAME, input_schema: opt(OPAQUE), description: opt(STR), ...A_CACHE });
-const A_BUILTIN_TOOL = members({ name: NAME, ...A_CACHE });
+/** Members every Anthropic tool definition may carry; healing moves a definition whole. */
+const A_TOOL_COMMON = { defer_loading: opt(BOOL), allowed_callers: opt(list(STR)), strict: opt(BOOL), ...A_CACHE };
+const A_CUSTOM_TOOL = members({
+  name: NAME,
+  input_schema: opt(OPAQUE),
+  description: opt(STR),
+  input_examples: opt(list(OPAQUE)),
+  eager_input_streaming: opt(orNull(BOOL)),
+  ...A_TOOL_COMMON,
+});
+/** Anthropic server tools: a known family with an 8-digit version, and that family's settings. */
+const A_BUILTIN_SETTINGS: Record<string, Record<string, MemberRule>> = {
+  bash: {},
+  code_execution: {},
+  memory: {},
+  computer: { display_width_px: NUM, display_height_px: NUM, display_number: opt(orNull(NUM)), enable_zoom: opt(BOOL) },
+  text_editor: { max_characters: opt(orNull(NUM)) },
+  web_fetch: {
+    max_uses: opt(orNull(NUM)),
+    allowed_domains: opt(orNull(list(STR))),
+    blocked_domains: opt(orNull(list(STR))),
+    citations: opt(orNull(OPAQUE)),
+    max_content_tokens: opt(orNull(NUM)),
+  },
+  web_search: {
+    max_uses: opt(orNull(NUM)),
+    allowed_domains: opt(orNull(list(STR))),
+    blocked_domains: opt(orNull(list(STR))),
+    user_location: opt(orNull(OPAQUE)),
+  },
+};
+const A_BUILTIN_TOOLS = Object.fromEntries(
+  Object.entries(A_BUILTIN_SETTINGS).map(([family, settings]) => [family, members({ name: NAME, ...settings, ...A_TOOL_COMMON })])
+);
+const ANTHROPIC_TOOL = tagged(
+  (type) => {
+    if (type === "custom") return A_CUSTOM_TOOL;
+    const family = /^([a-z_]+)_\d{8}$/.exec(type)?.[1];
+    return family !== undefined && Object.hasOwn(A_BUILTIN_TOOLS, family) ? A_BUILTIN_TOOLS[family] : undefined;
+  },
+  { absent: "custom" }
+);
 
 const ANTHROPIC_MESSAGES: Rule = record({
+  model: opt(SETTING),
   messages: list(record({ role: enumOf("user", "assistant"), content: content(A_BLOCK) })),
   system: opt(content(tagged({ text: A_TEXT }))),
-  tools: opt(
-    list(tagged((type) => (type === "custom" ? A_CUSTOM_TOOL : ANTHROPIC_BUILTIN_TOOL.test(type) ? A_BUILTIN_TOOL : undefined), { absent: "custom" }))
-  ),
+  tools: opt(list(ANTHROPIC_TOOL)),
+  // Settings healing never reads. Anything else at the top level is not understood (H8, round 8).
+  max_tokens: opt(SETTING),
+  metadata: opt(SETTING),
+  stop_sequences: opt(SETTING),
+  stream: opt(SETTING),
+  temperature: opt(SETTING),
+  top_p: opt(SETTING),
+  top_k: opt(SETTING),
+  tool_choice: opt(SETTING),
+  thinking: opt(SETTING),
+  service_tier: opt(SETTING),
+  container: opt(SETTING),
+  mcp_servers: opt(SETTING),
+  context_management: opt(SETTING),
+  output_config: opt(SETTING),
+  output_format: opt(SETTING),
+  inference_geo: opt(SETTING),
 });
 
 // ---- OpenAI Chat Completions ------------------------------------------------------------------
@@ -492,21 +595,28 @@ const C_ASSISTANT_PAYLOADS = ["content", "tool_calls", "function_call", "refusal
 const C_ASSISTANT_MEMBERS = members({
   content: opt(content(C_PART, true)),
   name: opt(STR),
-  tool_calls: opt(list(C_TOOL_CALL)),
+  // R16: SDKs serialise an absent list as null.
+  tool_calls: opt(orNull(list(C_TOOL_CALL))),
   function_call: opt(orNull(record({ name: NAME, arguments: STR }))),
   refusal: opt(orNull(STR)),
   audio: opt(orNull(record({ id: NAME }))),
 });
-/** Present and not empty-handed: a `null` member and an empty `tool_calls` list carry nothing. */
+/**
+ * Present and not empty-handed. A `null` member, an empty list (`content: []`, `tool_calls: []`)
+ * and an empty refusal carry nothing (H8, round 8). Empty content TEXT is a real reply the model
+ * gave, so it counts.
+ */
 function carries(buf: Buffer, obj: JsonObjectSpans, key: string): boolean {
   const value = memberOf(obj, key);
   if (value === undefined) return false;
   const kind = kindAt(buf, value);
   if (kind === "null") return false;
-  return kind !== "array" || key !== "tool_calls" || readArray(buf, value.start).elements.length > 0;
+  if (kind === "array") return readArray(buf, value.start).elements.length > 0;
+  if (kind === "string" && key === "refusal") return stringAt(buf, value) !== "";
+  return true;
 }
-const C_ASSISTANT: ObjectRule = (buf, obj, path) =>
-  C_ASSISTANT_MEMBERS(buf, obj, path) ??
+const C_ASSISTANT: ObjectRule = (buf, obj, path, tagKey) =>
+  C_ASSISTANT_MEMBERS(buf, obj, path, tagKey) ??
   (C_ASSISTANT_PAYLOADS.some((key) => carries(buf, obj, key)) ? null : `${subject(path)} has none of ${C_ASSISTANT_PAYLOADS.join(", ")}`);
 const C_MESSAGE = tagged(
   {
@@ -515,24 +625,91 @@ const C_MESSAGE = tagged(
     user: members({ content: content(C_PART), name: opt(STR) }),
     assistant: C_ASSISTANT,
     tool: members({ content: content(C_TEXT_PART), tool_call_id: NAME }),
-    function: members({ content: opt(content(C_TEXT_PART, true)), name: NAME }),
+    // H8 (round 8): the legacy function message's content is required (it may be null).
+    function: members({ content: kinds("a string or null", { string: ok, null: ok }), name: NAME }),
   },
   { key: "role" }
 );
 const FUNCTION_DEFINITION = { name: NAME, parameters: opt(OPAQUE), description: opt(STR), strict: opt(orNull(BOOL)) };
 
-const OPENAI_CHAT: Rule = record({
-  messages: list(C_MESSAGE),
-  tools: opt(
-    list(
-      tagged({
-        function: members({ function: record(FUNCTION_DEFINITION) }),
-        custom: members({ custom: record({ name: NAME, description: opt(STR), format: opt(OPAQUE) }) }),
-      })
-    )
-  ),
-  prompt_cache_key: opt(STR),
-});
+/** Chat Completions settings healing never reads. */
+const C_SETTINGS: Record<string, MemberRule> = Object.fromEntries(
+  [
+    "audio",
+    "frequency_penalty",
+    "function_call",
+    "functions",
+    "logit_bias",
+    "logprobs",
+    "max_completion_tokens",
+    "max_tokens",
+    "metadata",
+    "modalities",
+    "n",
+    "parallel_tool_calls",
+    "prediction",
+    "presence_penalty",
+    "prompt_cache_retention",
+    "reasoning_effort",
+    "response_format",
+    "safety_identifier",
+    "seed",
+    "service_tier",
+    "stop",
+    "store",
+    "stream",
+    "stream_options",
+    "temperature",
+    "tool_choice",
+    "top_logprobs",
+    "top_p",
+    "user",
+    "verbosity",
+    "web_search_options",
+  ].map((key) => [key, opt(SETTING)])
+);
+/**
+ * Sampling settings local OpenAI-compatible servers (llama.cpp, vLLM) add to the same request.
+ * They change how tokens are drawn, never what the prompt holds.
+ */
+const LOCAL_SETTINGS: Record<string, MemberRule> = Object.fromEntries(
+  [
+    "cache_prompt",
+    "chat_template_kwargs",
+    "dry_allowed_length",
+    "dry_base",
+    "dry_multiplier",
+    "dry_penalty_last_n",
+    "ignore_eos",
+    "min_p",
+    "min_tokens",
+    "mirostat",
+    "mirostat_eta",
+    "mirostat_tau",
+    "n_probs",
+    "repeat_last_n",
+    "repeat_penalty",
+    "repetition_penalty",
+    "skip_special_tokens",
+    "top_k",
+    "typical_p",
+    "xtc_probability",
+    "xtc_threshold",
+  ].map((key) => [key, opt(SETTING)])
+);
+
+const C_TOOLS = opt(
+  list(
+    tagged({
+      function: members({ function: record(FUNCTION_DEFINITION) }),
+      custom: members({ custom: record({ name: NAME, description: opt(STR), format: opt(OPAQUE) }) }),
+    })
+  )
+);
+const chatRequest = (settings: Record<string, MemberRule>): Rule =>
+  record({ model: opt(SETTING), messages: list(C_MESSAGE), tools: C_TOOLS, prompt_cache_key: opt(STR), ...settings });
+const OPENAI_CHAT: Rule = chatRequest(C_SETTINGS);
+const LOCAL_CHAT: Rule = chatRequest({ ...C_SETTINGS, ...LOCAL_SETTINGS });
 
 // ---- OpenAI Responses -------------------------------------------------------------------------
 
@@ -549,53 +726,81 @@ const R_PART = tagged({
     annotations: opt(
       list(
         tagged({
-          file_citation: members({ file_id: STR }),
-          url_citation: members({ url: STR }),
-          container_file_citation: members({ container_id: STR, file_id: STR }),
-          file_path: members({ file_id: STR }),
+          file_citation: members({ file_id: STR, index: opt(NUM), filename: opt(STR) }),
+          url_citation: members({ url: STR, title: opt(STR), start_index: opt(NUM), end_index: opt(NUM) }),
+          container_file_citation: members({ container_id: STR, file_id: STR, filename: opt(STR), start_index: opt(NUM), end_index: opt(NUM) }),
+          file_path: members({ file_id: STR, index: opt(NUM) }),
         })
       )
     ),
+    logprobs: opt(list(OPAQUE)),
   }),
   refusal: members({ refusal: STR }),
 });
 /** A tool call's output: a string, or a list of input parts. */
 const R_TOOL_OUTPUT = content(tagged({ input_text: R_INPUT_TEXT, input_image: R_INPUT_IMAGE, input_file: R_INPUT_FILE }));
+/** An item's server status, echoed back when a client replays an earlier output item. */
+const R_STATUS = { status: opt(STR) };
 /** An input item that is not a message: it never carries a role. */
 const item = (spec: Record<string, MemberRule>): ObjectRule =>
-  members({ ...spec, role: opt((_buf, _span, path) => `${path} is not allowed on this item`) });
+  members({ ...spec, ...R_STATUS, role: opt((_buf, _span, path) => `${path} is not allowed on this item`) });
 const R_ITEM = tagged(
   {
-    message: members({ role: enumOf("user", "assistant", "system", "developer"), content: content(R_PART) }),
+    message: members({ role: enumOf("user", "assistant", "system", "developer"), content: content(R_PART), id: opt(STR), ...R_STATUS }),
     function_call: item({ call_id: NAME, name: NAME, arguments: STR, id: opt(STR) }),
     function_call_output: item({ call_id: NAME, output: R_TOOL_OUTPUT, id: opt(STR) }),
     custom_tool_call: item({ call_id: NAME, name: NAME, input: STR, id: opt(STR) }),
     custom_tool_call_output: item({ call_id: NAME, output: R_TOOL_OUTPUT, id: opt(STR) }),
-    reasoning: item({ summary: list(tagged({ summary_text: members({ text: STR }) })), id: opt(STR), encrypted_content: opt(orNull(STR)) }),
+    reasoning: item({
+      summary: list(tagged({ summary_text: members({ text: STR }) })),
+      id: opt(STR),
+      encrypted_content: opt(orNull(STR)),
+      content: opt(orNull(list(tagged({ reasoning_text: members({ text: STR }) })))),
+    }),
+    // R16: the opaque item a compacted Responses conversation continues from.
+    compaction: item({ encrypted_content: STR, id: opt(STR) }),
     item_reference: item({ id: NAME }),
-    local_shell_call: item({ call_id: NAME, action: tagged({ exec: members({ command: list(STR) }) }), id: opt(STR) }),
+    local_shell_call: item({
+      call_id: NAME,
+      action: tagged({ exec: members({ command: list(STR), timeout_ms: opt(orNull(NUM)), working_directory: opt(orNull(STR)), env: opt(orNull(OPAQUE)), user: opt(orNull(STR)) }) }),
+      id: opt(STR),
+    }),
     local_shell_call_output: item({ id: NAME, output: STR }),
-    computer_call: item({ call_id: NAME, action: OPAQUE, id: opt(STR), pending_safety_checks: opt(list(record({ id: STR }))) }),
+    computer_call: item({ call_id: NAME, action: OPAQUE, id: opt(STR), pending_safety_checks: opt(list(OPAQUE)) }),
     computer_call_output: item({
       call_id: NAME,
       output: tagged({ computer_screenshot: members({ image_url: opt(STR), file_id: opt(STR) }, ["image_url", "file_id"]) }),
       id: opt(STR),
+      acknowledged_safety_checks: opt(orNull(list(OPAQUE))),
     }),
-    web_search_call: item({ id: NAME }),
-    file_search_call: item({ id: NAME }),
-    image_generation_call: item({ id: NAME }),
-    code_interpreter_call: item({ id: NAME }),
-    mcp_call: item({ id: NAME, name: NAME, server_label: STR, arguments: STR }),
-    mcp_list_tools: item({ id: NAME, server_label: STR, tools: list(record({ name: NAME, input_schema: opt(OPAQUE) })) }),
+    web_search_call: item({ id: NAME, action: opt(OPAQUE) }),
+    file_search_call: item({ id: NAME, queries: opt(list(STR)), results: opt(orNull(list(OPAQUE))) }),
+    image_generation_call: item({ id: NAME, result: opt(orNull(STR)) }),
+    code_interpreter_call: item({ id: NAME, code: opt(orNull(STR)), container_id: opt(STR), outputs: opt(orNull(list(OPAQUE))) }),
+    mcp_call: item({
+      id: NAME,
+      name: NAME,
+      server_label: STR,
+      arguments: STR,
+      output: opt(orNull(STR)),
+      error: opt(orNull(STR)),
+      approval_request_id: opt(orNull(STR)),
+    }),
+    mcp_list_tools: item({
+      id: NAME,
+      server_label: STR,
+      tools: list(record({ name: NAME, input_schema: opt(OPAQUE), description: opt(orNull(STR)), annotations: opt(orNull(OPAQUE)) })),
+      error: opt(orNull(STR)),
+    }),
     mcp_approval_request: item({ id: NAME, name: NAME, server_label: STR, arguments: STR }),
-    mcp_approval_response: item({ approval_request_id: NAME, approve: BOOL }),
+    mcp_approval_response: item({ approval_request_id: NAME, approve: BOOL, id: opt(orNull(STR)), reason: opt(orNull(STR)) }),
   },
   { absent: "message" }
 );
 const R_WEB_SEARCH = members({ search_context_size: opt(STR), user_location: opt(orNull(OPAQUE)), filters: opt(orNull(OPAQUE)) });
 /**
  * Responses built-in tools: valid, but the tool list is then kept as sent. Each needs the members
- * the API requires of it (H8); the optional ones healing knows are typed, the rest are not read.
+ * the API requires of it (H8); the optional ones healing knows are typed, the rest are settings.
  */
 const R_BUILTIN_TOOLS: Record<string, ObjectRule> = {
   web_search: R_WEB_SEARCH,
@@ -607,7 +812,7 @@ const R_BUILTIN_TOOLS: Record<string, ObjectRule> = {
   code_interpreter: members({
     container: kinds("a container id or an auto container", {
       string: NAME,
-      object: tagged({ auto: members({ file_ids: opt(list(STR)) }) }),
+      object: tagged({ auto: members({ file_ids: opt(list(STR)), memory_limit: opt(orNull(STR)) }) }),
     }),
   }),
   image_generation: members({
@@ -625,28 +830,83 @@ const R_BUILTIN_TOOLS: Record<string, ObjectRule> = {
   local_shell: members({}),
 };
 
-const OPENAI_RESPONSES: Rule = record({
-  input: kinds("a string or a list", { string: ok, array: listItems(R_ITEM) }),
-  instructions: opt(orNull(STR)),
-  tools: opt(
-    list(
-      tagged({
-        function: members(FUNCTION_DEFINITION),
-        custom: members({ name: NAME, description: opt(STR), format: opt(OPAQUE) }),
-        mcp: members({ server_label: NAME, server_url: opt(NAME), connector_id: opt(NAME) }, ["server_url", "connector_id"]),
-        ...R_BUILTIN_TOOLS,
-      })
-    )
-  ),
-  prompt_cache_key: opt(STR),
-});
+/** Responses settings healing never reads. `prompt` is not one: a stored prompt adds instructions. */
+const R_SETTINGS: Record<string, MemberRule> = Object.fromEntries(
+  [
+    "background",
+    "conversation",
+    "include",
+    "max_output_tokens",
+    "max_tool_calls",
+    "metadata",
+    "parallel_tool_calls",
+    "previous_response_id",
+    "prompt_cache_retention",
+    "reasoning",
+    "safety_identifier",
+    "service_tier",
+    "store",
+    "stream",
+    "stream_options",
+    "temperature",
+    "text",
+    "tool_choice",
+    "top_logprobs",
+    "top_p",
+    "truncation",
+    "user",
+  ].map((key) => [key, opt(SETTING)])
+);
+
+const responsesRequest = (settings: Record<string, MemberRule>): Rule =>
+  record({
+    model: opt(SETTING),
+    input: kinds("a string or a list", { string: ok, array: listItems(R_ITEM) }),
+    instructions: opt(orNull(STR)),
+    tools: opt(
+      list(
+        tagged({
+          function: members(FUNCTION_DEFINITION),
+          custom: members({ name: NAME, description: opt(STR), format: opt(OPAQUE) }),
+          mcp: members(
+            {
+              server_label: NAME,
+              server_url: opt(NAME),
+              connector_id: opt(NAME),
+              server_description: opt(STR),
+              authorization: opt(STR),
+              headers: opt(orNull(OPAQUE)),
+              require_approval: opt(orNull(SETTING)),
+              allowed_tools: opt(orNull(SETTING)),
+            },
+            ["server_url", "connector_id"]
+          ),
+          ...R_BUILTIN_TOOLS,
+        })
+      )
+    ),
+    prompt_cache_key: opt(STR),
+    ...settings,
+  });
+const OPENAI_RESPONSES: Rule = responsesRequest(R_SETTINGS);
+const LOCAL_RESPONSES: Rule = responsesRequest({ ...R_SETTINGS, ...LOCAL_SETTINGS });
 
 // ---- Gemini generateContent -------------------------------------------------------------------
+
+/** `fieldName` for `field_name`: Gemini reads a field under either spelling. */
+const camelCase = (key: string): string => key.replace(/_(.)/g, (_match, next: string) => next.toUpperCase());
+const snakeCase = (key: string): string => key.replace(/[A-Z]/g, (ch) => `_${ch.toLowerCase()}`);
+/** Optional settings, under both of Gemini's spellings. */
+const geminiSettings = (...keys: string[]): Record<string, MemberRule> =>
+  Object.fromEntries(keys.flatMap((key) => [...new Set([camelCase(key), snakeCase(key)])].map((k) => [k, opt(SETTING)])));
 
 const G_FUNCTION_CALL = geminiRecord({ name: NAME, args: opt(OPAQUE), id: opt(NAME) });
 const G_FUNCTION_RESPONSE = geminiRecord({ name: NAME, response: OPAQUE, id: opt(NAME) });
 const G_BLOB = geminiRecord({ data: STR, mimeType: opt(STR), mime_type: opt(STR) }, ["mimeType", "mime_type"]);
 const G_FILE = geminiRecord({ fileUri: opt(STR), file_uri: opt(STR), mimeType: opt(STR), mime_type: opt(STR) }, ["fileUri", "file_uri"]);
+/** H8 (round 8): code a model ran names its language, which the API requires. */
+const G_EXECUTABLE_CODE = geminiRecord({ language: enumOf("PYTHON", "LANGUAGE_UNSPECIFIED"), code: STR });
+const G_CODE_RESULT = geminiRecord({ outcome: STR, output: opt(STR) });
 /** A part's payloads (camelCase or snake_case spelling): exactly one per part. */
 const G_PAYLOADS: Record<string, Rule> = {
   text: STR,
@@ -658,10 +918,10 @@ const G_PAYLOADS: Record<string, Rule> = {
   function_call: G_FUNCTION_CALL,
   functionResponse: G_FUNCTION_RESPONSE,
   function_response: G_FUNCTION_RESPONSE,
-  executableCode: geminiRecord({ code: STR }),
-  executable_code: geminiRecord({ code: STR }),
-  codeExecutionResult: geminiRecord({ outcome: STR }),
-  code_execution_result: geminiRecord({ outcome: STR }),
+  executableCode: G_EXECUTABLE_CODE,
+  executable_code: G_EXECUTABLE_CODE,
+  codeExecutionResult: G_CODE_RESULT,
+  code_execution_result: G_CODE_RESULT,
 };
 const G_PART = closed(
   {
@@ -674,7 +934,7 @@ const G_PART = closed(
   },
   Object.keys(G_PAYLOADS)
 );
-const G_DECLARATIONS = list(geminiRecord({ name: NAME, description: opt(STR), parameters: opt(OPAQUE) }));
+const G_DECLARATIONS = list(geminiRecord({ name: NAME, description: opt(STR), parameters: opt(OPAQUE), ...geminiSettings("parametersJsonSchema", "response", "responseJsonSchema", "behavior") }));
 /** Gemini built-in tools (their settings are opaque); a function declaration group is sorted. */
 const G_BUILTIN_TOOLS = [
   "googleSearch",
@@ -695,6 +955,10 @@ const G_BUILTIN_TOOLS = [
 ];
 const G_SYSTEM = geminiRecord({ role: opt(STR), parts: list(G_PART) });
 
+/**
+ * Settings healing never reads. `cachedContent` is not one: content cached on the server comes
+ * before the request's own, so the request alone does not say what the prompt is.
+ */
 const GEMINI_GENERATE_CONTENT: Rule = geminiRecord({
   contents: list(geminiRecord({ role: opt(enumOf("user", "model", "function")), parts: list(G_PART) })),
   systemInstruction: opt(G_SYSTEM),
@@ -708,16 +972,20 @@ const GEMINI_GENERATE_CONTENT: Rule = geminiRecord({
       })
     )
   ),
+  ...geminiSettings("model", "generationConfig", "safetySettings", "toolConfig", "labels"),
 });
 
 // ---- The tables -------------------------------------------------------------------------------
 
-/** Each operation's whole request schema, and the providers it belongs to (null: no healing). */
-const OPERATION_SCHEMAS: Record<HealOperation, { providers: readonly ProviderKind[]; schema: Rule } | null> = {
-  "anthropic.messages": { providers: ["anthropic"], schema: ANTHROPIC_MESSAGES },
-  "openai.chat": { providers: ["openai", "local-openai"], schema: OPENAI_CHAT },
-  "openai.responses": { providers: ["openai", "local-openai"], schema: OPENAI_RESPONSES },
-  "gemini.generateContent": { providers: ["gemini"], schema: GEMINI_GENERATE_CONTENT },
+/**
+ * Each operation's whole request schema, and the providers it belongs to (null: no healing). A
+ * provider listed under `schemas` reads its own variant of the table (a local server's settings).
+ */
+const OPERATION_SCHEMAS: Record<HealOperation, { schemas: Partial<Record<ProviderKind, Rule>> } | null> = {
+  "anthropic.messages": { schemas: { anthropic: ANTHROPIC_MESSAGES } },
+  "openai.chat": { schemas: { openai: OPENAI_CHAT, "local-openai": LOCAL_CHAT } },
+  "openai.responses": { schemas: { openai: OPENAI_RESPONSES, "local-openai": LOCAL_RESPONSES } },
+  "gemini.generateContent": { schemas: { gemini: GEMINI_GENERATE_CONTENT } },
   "openai.completions": null,
   "llamacpp.completion": null,
 };
@@ -726,8 +994,9 @@ const OPERATION_SCHEMAS: Record<HealOperation, { providers: readonly ProviderKin
 function requestProblem(buf: Buffer, rootSpan: JsonSpan, provider: ProviderKind, operation: HealOperation): string | null {
   const table = OPERATION_SCHEMAS[operation];
   if (table === null) return "this operation has no supported healing";
-  if (!table.providers.includes(provider)) return "this operation does not belong to the provider";
-  return table.schema(buf, rootSpan, "");
+  const schema = table.schemas[provider];
+  if (schema === undefined) return "this operation does not belong to the provider";
+  return schema(buf, rootSpan, "");
 }
 
 /**

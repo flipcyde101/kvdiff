@@ -112,7 +112,8 @@ describe("N34: a Gemini object that carries both names of one field is left alon
     [
       "a root field healing does not read (generationConfig and generation_config)",
       `{${G_CONTENTS},"generationConfig":{"temperature":0},"generation_config":{"temperature":1},${G_TOOLS}}`,
-      "body has both spellings of one field",
+      // Round 8: the table names both spellings of every setting, so the reason may name them.
+      "body has both generationConfig and generation_config",
     ],
   ];
   for (const [name, body, reason] of cases) {
@@ -138,7 +139,8 @@ describe("N34: a Gemini object that carries both names of one field is left alon
   });
 
   it("other providers keep their own names: an OpenAI body may carry fooBar and foo_bar", () => {
-    const body = '{"model":"gpt-5","fooBar":1,"foo_bar":2,"messages":[{"role":"user","content":"hi"}]}';
+    // Round 8 (H8): the root is a closed table, so the two names sit inside a setting kvdiff never reads.
+    const body = '{"model":"gpt-5","metadata":{"fooBar":"1","foo_bar":"2"},"messages":[{"role":"user","content":"hi"}]}';
     const res = heal("openai", body, { cacheKey: "kv-1" });
     expect(res.skipped).toBeUndefined();
     expect(res.changes).toEqual(["injected stable prompt_cache_key (kv-1)"]);
