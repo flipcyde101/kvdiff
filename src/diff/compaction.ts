@@ -1,4 +1,5 @@
 import type { CompactionEvidenceGap, ProviderKind } from "../types.js";
+import { nestsDeeperThan } from "./jsonpath.js";
 
 /**
  * Context compaction detector.
@@ -189,6 +190,8 @@ export function detectCompaction(
   currObj: Record<string, unknown> | null
 ): CompactionShape | null {
   if (!prevObj || !currObj) return null;
+  // A body nested too deep to walk shows no compaction (N22).
+  if (nestsDeeperThan(prevObj) || nestsDeeperThan(currObj)) return null;
   const prev = conversationItems(provider, prevObj);
   const curr = conversationItems(provider, currObj);
   if (!prev || !curr || prev.length < 2 || curr.length === 0) return null;

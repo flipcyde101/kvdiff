@@ -10,7 +10,7 @@ import type {
   TurnRecord,
 } from "../types.js";
 import { findByteLcp } from "./lcp.js";
-import { byteOffsetToJsonPath } from "./jsonpath.js";
+import { byteOffsetToJsonPath, nestsDeeperThan } from "./jsonpath.js";
 import { findSectionBreak, type BreakSection } from "./sections.js";
 import { detectCompaction, type CompactionShape } from "./compaction.js";
 import { costStatusFor, estimateCost, isCostAvailable } from "../pricing.js";
@@ -44,7 +44,8 @@ const HYBRID_MIN_STABLE_BYTES = 256;
 function safeJsonParse(raw: string): Record<string, unknown> | null {
   try {
     const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+    // A body nested too deep to walk is compared byte by byte, like one that is not JSON (N22).
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) && !nestsDeeperThan(parsed)
       ? (parsed as Record<string, unknown>)
       : null;
   } catch {
@@ -482,7 +483,8 @@ export function diagnoseCacheBreak(params: {
 }): CacheDiagnosis {
   const { provider, prevTurn, currBody, currModel, currTimestampMs, currUsage } = params;
 
-  const currObj = params.currObj !== undefined ? params.currObj : safeJsonParse(currBody.toString("utf8"));
+  const currObj =
+    params.currObj === undefined ? safeJsonParse(currBody.toString("utf8")) : nestsDeeperThan(params.currObj) ? null : params.currObj;
   const ttl = cacheTtlMs(provider, currObj);
   // Effective (billed) prompt sizes, as the estimator and the hit rates use (N05).
   const expectedCacheable = prevTurn ? effectivePromptTokens(prevTurn.usage) : 0;

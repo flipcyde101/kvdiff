@@ -1,4 +1,5 @@
 import type { ProviderKind } from "../types.js";
+import { nestsDeeperThan } from "./jsonpath.js";
 import { sliceUtf8SafeWithOffset } from "./lcp.js";
 
 /**
@@ -421,6 +422,8 @@ export function findSectionBreak(
     return null;
   }
   if (!isRecord(prevObj) || !isRecord(currObj)) return null;
+  // A body nested too deep to walk is left to the byte comparison (N22).
+  if (nestsDeeperThan(prevObj) || nestsDeeperThan(currObj)) return null;
 
   const ignore = ignoredKeysFor(provider);
   const sections = cacheSections(provider, prevObj, currObj);

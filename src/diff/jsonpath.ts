@@ -19,9 +19,41 @@ function isWhitespace(b: number): boolean {
   return b === BYTE_SPACE || b === BYTE_TAB || b === BYTE_LF || b === BYTE_CR;
 }
 
+/**
+ * Nesting beyond which a request body is not walked as JSON (N22). V8 parses JSON of any depth, but
+ * recursion over the parsed value, JSON.stringify included, overflows the stack at a few thousand
+ * levels. No real request comes near this bound; one beyond it is handled like a body that is not
+ * JSON: fingerprinted by its first bytes and compared byte by byte.
+ */
+export const MAX_JSON_DEPTH = 256;
+
+/**
+ * The parsed JSON value nests arrays and objects more than `limit` deep (a scalar is depth 0, `[]`
+ * depth 1). Walked with an explicit stack, so the check itself is safe at any depth.
+ */
+export function nestsDeeperThan(value: unknown, limit: number = MAX_JSON_DEPTH): boolean {
+  if (value === null || typeof value !== "object") return false;
+  const containers: object[] = [value];
+  const depths: number[] = [1];
+  while (containers.length > 0) {
+    const container = containers.pop()!;
+    const depth = depths.pop()!;
+    if (depth > limit) return true;
+    for (const child of Array.isArray(container) ? container : Object.values(container)) {
+      if (child !== null && typeof child === "object") {
+        containers.push(child as object);
+        depths.push(depth + 1);
+      }
+    }
+  }
+  return false;
+}
+
 function formatStack(stack: Frame[]): string {
   let out = "$";
-  for (const frame of stack) {
+  // A path deeper than any real request (see MAX_JSON_DEPTH) is cut short: it is shown, never parsed.
+  const shown = stack.length > MAX_JSON_DEPTH ? stack.slice(0, MAX_JSON_DEPTH) : stack;
+  for (const frame of shown) {
     if (frame.kind === "object") {
       if (frame.currentKey !== null) {
         if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(frame.currentKey)) {
@@ -34,7 +66,7 @@ function formatStack(stack: Frame[]): string {
       out += `[${frame.index}]`;
     }
   }
-  return out;
+  return shown.length < stack.length ? `${out}…` : out;
 }
 
 function readJsonString(buf: Buffer, startQuoteIdx: number): { value: string; endIdx: number } {

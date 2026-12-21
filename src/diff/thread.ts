@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { ProviderKind } from "../types.js";
+import { nestsDeeperThan } from "./jsonpath.js";
 
 export interface ConversationFingerprint {
   /**
@@ -237,6 +238,10 @@ export function extractConversationFingerprint(
       messageCount: 1,
     };
   }
+
+  // A body nested too deep to walk is fingerprinted like one that is not JSON (N22), also when the
+  // caller hands over its parsed form.
+  if (nestsDeeperThan(parsed)) return extractConversationFingerprint(provider, rawBody, null);
 
   if (!isRecord(parsed)) {
     return { explicitKey: null, firstUserHash: null, systemHash: null, messageCount: 0 };
