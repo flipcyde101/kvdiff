@@ -10,9 +10,12 @@ import {
   formatUsd,
   messageCountsText,
   possibleCompactionFacts,
+  recacheIsUpperBound,
+  sessionRecacheIsUpperBound,
   sessionRepaidText,
   sessionWastedLabel,
   splitHealNotes,
+  UPPER_BOUND_PREFIX,
   usageConflictLines,
 } from "../../src/report/measure-labels.js";
 
@@ -113,9 +116,10 @@ export function possibleCompactionNote(t: TurnSummary): { title: string; detail:
  * once, opposite Still cached. 7A03: the count is not attributed to the summary, because nothing
  * measures the summary's part of it (the request can also carry content appended after the
  * summary). Only an earlier 0.2 development row recorded such a part, as a byte-share estimate,
- * and it is shown marked as one. A possible compaction has no one-time cost: its miss is counted
- * as usual. Rows from before kvdiff 0.2.0 have no uncachedTokens and keep the single Rewritten
- * figure.
+ * and it is shown marked as one. The one-time cost reads "at most" when it bounds the compaction's
+ * own share (new items follow the summary; see recacheIsUpperBound). A possible compaction has no
+ * one-time cost: its miss is counted as usual. Rows from before kvdiff 0.2.0 have no
+ * uncachedTokens and keep the single Rewritten figure.
  */
 export function compactionFigures(c: CompactionFacts): Array<{ label: string; value: string }> {
   const tok = (n: number) => `${formatTokens(n)} tok`;
@@ -136,7 +140,8 @@ export function compactionFigures(c: CompactionFacts): Array<{ label: string; va
     figs.push({ label: "Rewritten", value: tok(c.rewrittenTokens) });
   }
   if (confirmed) {
-    figs.push({ label: "One-time cost", value: c.recacheUsd === null ? "Price unknown" : `$${c.recacheUsd.toFixed(4)}` });
+    const bound = recacheIsUpperBound(c) ? UPPER_BOUND_PREFIX : "";
+    figs.push({ label: "One-time cost", value: c.recacheUsd === null ? "Price unknown" : `${bound}$${c.recacheUsd.toFixed(4)}` });
   }
   return figs;
 }
@@ -314,21 +319,31 @@ export function hitLabel(t: TurnSummary): { text: string; tone: "muted" | "hot" 
   return { text: `${Math.round(t.diagnosis.cacheHitRate * 100)}%`, tone: isBreakTurn(t) ? "hot" : "plain" };
 }
 
+/** The cost cell's short form of "at most" (the row is one line; see UPPER_BOUND_PREFIX). */
+const CELL_UPPER_BOUND = "≤ ";
+
 /**
  * Cost cell: wasted dollars when the price is known, else re-read tokens and time, else latency.
- * Figures from an incomplete generation are marked approximate with "~".
+ * Figures from an incomplete generation are marked approximate with "~", and a compaction's
+ * re-cache that bounds its own share with "≤" (see recacheIsUpperBound).
  */
 export function costLabel(t: TurnSummary): string {
   const figure = costFigure(t);
   return figure !== null && isIncompleteTurn(t) ? `~${figure}` : figure ?? `${t.latencyMs} ms`;
 }
 
+/** The cost cell in words, for the turn's accessible name: "about" for "~", "at most" for "≤". */
+export function costLabelSpoken(t: TurnSummary): string {
+  return costLabel(t).replace("~", "about ").replace(CELL_UPPER_BOUND, UPPER_BOUND_PREFIX);
+}
+
 function costFigure(t: TurnSummary): string | null {
   const d = t.diagnosis;
   if (d.kind === "COMPACTED") {
-    if (d.wastedUsd !== null && d.wastedUsd > 0) return `${formatUsd(d.wastedUsd)} re-cache`;
+    const bound = recacheIsUpperBound(d.compaction) ? CELL_UPPER_BOUND : "";
+    if (d.wastedUsd !== null && d.wastedUsd > 0) return `${bound}${formatUsd(d.wastedUsd)} re-cache`;
     const rewritten = d.compaction?.rewrittenTokens ?? d.wastedTokens ?? 0;
-    if (rewritten > 0) return `${formatTokens(rewritten)} tok re-cache`;
+    if (rewritten > 0) return `${bound}${formatTokens(rewritten)} tok re-cache`;
   }
   if (d.wastedUsd !== null && d.wastedUsd > 0) return `${formatUsd(d.wastedUsd)} lost`;
   const tokens = d.wastedTokens ?? 0;
@@ -369,6 +384,7 @@ export function turnCostLabel(t: TurnSummary): { text: string; note: string | nu
 /**
  * The compactions' one-time re-cache, shown apart from the loss to misses: dollars, tokens for a
  * $0 (local) re-cache, "unknown" when a compaction's price is unknown, null without compactions.
+ * "at most" when the session's totals are upper bounds (see sessionRecacheIsUpperBound).
  */
 export function compactionRecacheLabel(
   s: Pick<SessionSummary, "compactionCount" | "compactionRecacheUsd" | "compactionRecacheTokens">
@@ -376,12 +392,11 @@ export function compactionRecacheLabel(
   if ((s.compactionCount ?? 0) <= 0) return null;
   const usd = s.compactionRecacheUsd;
   const tokens = s.compactionRecacheTokens ?? 0;
+  const bound = sessionRecacheIsUpperBound(s) ? UPPER_BOUND_PREFIX : "";
   const figure =
     usd === null || usd === undefined
       ? "unknown"
-      : usd > 0 || tokens <= 0
-        ? formatUsd(usd)
-        : `${formatTokens(tokens)} tok`;
+      : `${bound}${usd > 0 || tokens <= 0 ? formatUsd(usd) : `${formatTokens(tokens)} tok`}`;
   return `+ ${figure} compaction re-cache (expected)`;
 }
 
@@ -473,12 +488,14 @@ export function turnLossLabel(t: TurnSummary): string {
 
 function lossFigure(t: TurnSummary): string {
   const d = t.diagnosis;
-  if (d.wastedUsd !== null && d.wastedUsd > 0) return formatUsd(d.wastedUsd);
+  // A compaction's figure is its one-time re-cache: an upper bound when new items follow the summary.
+  const bound = d.kind === "COMPACTED" && recacheIsUpperBound(d.compaction) ? UPPER_BOUND_PREFIX : "";
+  if (d.wastedUsd !== null && d.wastedUsd > 0) return `${bound}${formatUsd(d.wastedUsd)}`;
   const tokens = d.wastedTokens ?? 0;
   if (tokens > 0) {
     const price = d.wastedUsd === null && t.costStatus !== "local" ? " · price unknown" : "";
     const time = typeof d.wastedMs === "number" && d.wastedMs > 0 ? ` · ${formatSeconds(d.wastedMs)}` : "";
-    return `${formatTokens(tokens)} tok${price}${time}`;
+    return `${bound}${formatTokens(tokens)} tok${price}${time}`;
   }
   // H3: "none" only for a loss that was measured as zero (dollars or re-read tokens recorded as 0).
   // Complete prompt counters alone do not say a loss was measured: an absent figure is unknown.

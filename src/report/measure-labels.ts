@@ -162,6 +162,32 @@ export function compactionStructureShown(c: Pick<CompactionFacts, "evidenceGaps"
   return Array.isArray(c.evidenceGaps) && c.evidenceGaps.every((g) => g === "baseline_not_proven" || g === "prefix_not_served");
 }
 
+/** In front of a re-cache figure that bounds a compaction's own share from above. */
+export const UPPER_BOUND_PREFIX = "at most ";
+
+/**
+ * Whether a compaction's re-cache figures (rewrittenTokens, recacheUsd) are an upper bound of its
+ * own share: new items follow the summary and the provider reports one uncached count for all of
+ * them (attribution "upper_bound"). The diagnosis then says "at most", and so must every figure
+ * shown beside it.
+ */
+export function recacheIsUpperBound(c: Pick<CompactionFacts, "attribution"> | undefined): boolean {
+  // Compared as a string: a stored row can carry a value the type of the build reading it does not list.
+  const attribution: string | undefined = c?.attribution;
+  return attribution === "upper_bound";
+}
+
+/**
+ * Whether a session's re-cache totals (compactionRecacheUsd, compactionRecacheTokens) are upper
+ * bounds: at least one of its compactions reports one (compactionRecacheUpperBoundCount). False for
+ * a summary without that count.
+ */
+export function sessionRecacheIsUpperBound(s: object): boolean {
+  if (!("compactionRecacheUpperBoundCount" in s)) return false;
+  const count: unknown = s.compactionRecacheUpperBoundCount;
+  return typeof count === "number" && count > 0;
+}
+
 /** "12 → 4 messages", or null when the counts are not numbers. */
 export function messageCountsText(c: Pick<CompactionFacts, "messagesBefore" | "messagesAfter">): string | null {
   if (!Number.isFinite(c.messagesBefore) || !Number.isFinite(c.messagesAfter)) return null;

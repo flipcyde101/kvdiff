@@ -25,6 +25,7 @@ import {
   compactionRecacheLabel,
   costBreakdownLabel,
   costLabel,
+  costLabelSpoken,
   formatSeconds,
   generationLabel,
   formatTokens,
@@ -510,7 +511,7 @@ export function App() {
                       type="button"
                       class={`turn ${isBreak ? "break" : ""} ${gen ? "incomplete" : ""}`}
                       aria-current={t.id === selectedTurnId}
-                      aria-label={`Turn ${t.turnIndex}: ${gen ? `${gen.text}, partial usage, ` : ""}${tags.filter((tag) => tag.tone !== "incomplete").map((tag) => tag.text).join(", ") || "Cache hit"}, ${hit.text === "n/a" || hit.text === "–" ? "no hit rate" : `${hit.text.replace("~", "about ")} cache hit`}, ${costLabel(t).replace("~", "about ")}`}
+                      aria-label={`Turn ${t.turnIndex}: ${gen ? `${gen.text}, partial usage, ` : ""}${tags.filter((tag) => tag.tone !== "incomplete").map((tag) => tag.text).join(", ") || "Cache hit"}, ${hit.text === "n/a" || hit.text === "–" ? "no hit rate" : `${hit.text.replace("~", "about ")} cache hit`}, ${costLabelSpoken(t)}`}
                       onClick={() => selectTurn(t.id)}
                     >
                       <span class="t-index">{t.turnIndex}</span>

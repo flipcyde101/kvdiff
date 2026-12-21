@@ -1,4 +1,5 @@
 import type { CacheDiagnosis, TurnSummary } from "../types.js";
+import { recacheIsUpperBound, UPPER_BOUND_PREFIX } from "../report/measure-labels.js";
 import { effectivePromptTokens } from "../usage.js";
 
 function fmtInt(n: number): string {
@@ -19,14 +20,18 @@ function isComplete(turn: TurnSummary): boolean {
   return (turn.generationStatus ?? "complete") === "complete";
 }
 
-/** "COMPACTED: 20 → 2 messages, 18,000 tok still cached, one-time re-cache 6,500 tok ($0.0222)" */
+/**
+ * "COMPACTED: 20 → 2 messages, 18,000 tok still cached, one-time re-cache 6,500 tok ($0.0222)";
+ * "at most 6,500 tok" when the figures bound the compaction's own share (see recacheIsUpperBound).
+ */
 function formatCompaction(d: CacheDiagnosis): string {
   const c = d.compaction;
   if (!c) return "COMPACTED (expected one-time re-cache)";
   const cost = c.recacheUsd === null ? "price unknown" : `$${c.recacheUsd.toFixed(4)}`;
+  const bound = recacheIsUpperBound(c) ? UPPER_BOUND_PREFIX : "";
   return (
     `COMPACTED: ${fmtInt(c.messagesBefore)} → ${fmtInt(c.messagesAfter)} messages, ${fmtInt(c.keptPrefixTokens)} tok still cached, ` +
-    `one-time re-cache ${fmtInt(c.rewrittenTokens)} tok (${cost}), expected`
+    `one-time re-cache ${bound}${fmtInt(c.rewrittenTokens)} tok (${cost}), expected`
   );
 }
 
@@ -164,8 +169,10 @@ export function formatExitSummary(turns: TurnSummary[], uiUrl: string): string {
   const compactions = measured.filter((t) => t.diagnosis.kind === "COMPACTED");
   if (compactions.length > 0) {
     const tokens = compactions.reduce((acc, t) => acc + (t.diagnosis.compaction?.rewrittenTokens ?? t.diagnosis.wastedTokens ?? 0), 0);
+    // One compaction whose figure is an upper bound makes the sum one.
+    const bound = compactions.some((t) => recacheIsUpperBound(t.diagnosis.compaction)) ? UPPER_BOUND_PREFIX : "";
     lines.push(
-      `[kvdiff] Compactions: ${compactions.length} (expected one-time re-cache of ${fmtInt(tokens)} tokens; ` +
+      `[kvdiff] Compactions: ${compactions.length} (expected one-time re-cache of ${bound}${fmtInt(tokens)} tokens; ` +
         `only repeated misses after a compaction need fixing)`
     );
   }

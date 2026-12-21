@@ -18,8 +18,10 @@ import {
   generationStatusText,
   messageCountsText,
   possibleCompactionFacts,
+  sessionRecacheIsUpperBound,
   sessionWastedLabel,
   splitHealNotes,
+  UPPER_BOUND_PREFIX,
   usageConflictLines,
 } from "./measure-labels.js";
 
@@ -304,7 +306,8 @@ export interface ShareModel {
   compactionCount: number;
   /**
    * The compactions' one-time re-cache, kept out of `lost`: dollars, tokens for a $0 re-cache,
-   * "unknown" when a compaction's price is unknown, null without compactions.
+   * "unknown" when a compaction's price is unknown, null without compactions. "at most" in front
+   * when the totals are upper bounds (see sessionRecacheIsUpperBound).
    */
   compactionRecache: string | null;
   /** FIRST_TURN turns with no proven parent: nothing was compared, so no location exists. */
@@ -402,7 +405,9 @@ function recacheText(s: SessionSummary): string | null {
   const usd = s.compactionRecacheUsd;
   if (usd === null || usd === undefined) return "unknown";
   const tokens = s.compactionRecacheTokens ?? 0;
-  return usd > 0 || tokens <= 0 ? formatUsd(usd) : `${fmtInt(tokens)} tok`;
+  // An upper bound of the compactions' own share when new items followed a summary.
+  const bound = sessionRecacheIsUpperBound(s) ? UPPER_BOUND_PREFIX : "";
+  return `${bound}${usd > 0 || tokens <= 0 ? formatUsd(usd) : `${fmtInt(tokens)} tok`}`;
 }
 
 function breakCost(t: TurnSummary): { text: string; unknown: boolean } {

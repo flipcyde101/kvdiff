@@ -10,7 +10,13 @@ import { removeAccessTokenFile, writeAccessTokenFile } from "./proxy/auth.js";
 import { seedDemoSession } from "./demo/fixture.js";
 import { runWrappedCommand } from "./launcher/spawn.js";
 import { formatExitSummary, formatTurnLine } from "./launcher/hud.js";
-import { compactionStructureShown, PARTIAL_LOSS_NOTE, possibleCompactionFacts } from "./report/measure-labels.js";
+import {
+  compactionStructureShown,
+  PARTIAL_LOSS_NOTE,
+  possibleCompactionFacts,
+  sessionRecacheIsUpperBound,
+  UPPER_BOUND_PREFIX,
+} from "./report/measure-labels.js";
 import { auditLocalLogs, formatLogAuditReport, LOG_AUDIT_SCHEMA_VERSION, LogAuditError } from "./audit/logs.js";
 import type { SessionSummary, TurnSummary } from "./types.js";
 import { exportShareReport } from "./report/export.js";
@@ -720,9 +726,13 @@ export function formatNotBreakLines(report: SessionReportPayload): string[] {
   const s = report.session;
   const lines: string[] = [];
   if (s.compactionCount > 0) {
-    const usd = s.compactionRecacheUsd === null ? "price unknown" : `$${s.compactionRecacheUsd.toFixed(4)}`;
+    // The totals bound the compactions' own share when new items followed a summary: "at most".
+    const bound = sessionRecacheIsUpperBound(s) ? UPPER_BOUND_PREFIX : "";
+    const tokens = `${s.compactionRecacheTokens.toLocaleString("en-US")} tok`;
+    const recache =
+      s.compactionRecacheUsd === null ? `price unknown, ${bound}${tokens}` : `${bound}$${s.compactionRecacheUsd.toFixed(4)}, ${tokens}`;
     lines.push(
-      `  ${s.compactionCount} context ${s.compactionCount === 1 ? "compaction" : "compactions"} (expected, not a break; one-time re-cache ${usd}, ${s.compactionRecacheTokens.toLocaleString("en-US")} tok)`
+      `  ${s.compactionCount} context ${s.compactionCount === 1 ? "compaction" : "compactions"} (expected, not a break; one-time re-cache ${recache})`
     );
   }
   const incomplete = report.turns.filter(isIncompleteGeneration).length;
