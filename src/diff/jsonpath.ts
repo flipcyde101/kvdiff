@@ -75,6 +75,9 @@ export function byteOffsetToJsonPath(buf: Buffer, targetByteOffset: number): str
       i++;
     }
     if (i >= buf.length) break;
+    // The target was on the whitespace just skipped (every token before it has been passed): it
+    // belongs to where the walk stands now, not to whatever the next token turns that into (N32).
+    if (i > clampedTarget) return formatStack(stack);
 
     const b = buf[i];
     const top = stack[stack.length - 1];
