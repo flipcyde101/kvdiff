@@ -1197,7 +1197,7 @@ export class KvStore {
       // is resolved first with the caller's pure diagnosis, and without one it is not offered.
       const prevTurn = options?.diagnose ? resolveBaseline(selection, options.diagnose) : selection.turn;
       const note =
-        options?.diagnose && selection.possiblePredecessor && prevTurn === selection.turn
+        options?.diagnose && selection.possiblePredecessor && prevTurn === selection.turn && !openerSentBefore(selection)
           ? possiblePredecessorNote(options.diagnose(selection.possiblePredecessor), selection.possiblePredecessor)
           : null;
       let built = buildTurn(prevTurn, turnIndex);
@@ -1258,7 +1258,8 @@ export class KvStore {
    *    recognized session, see identifiesConversation) and the recent turns with this system prompt
    *    form one chain ("predecessor"; see compactionPredecessor()), even when a shorter proven
    *    ancestor was found (R03). It is kept only when the request is an agent's continuation of that
-   *    conversation (see keepsCompactionComparison); otherwise the ordinary result stands (D01).
+   *    conversation (see keepsCompactionComparison) and no earlier turn starts with this request's
+   *    first message (see openerSentBefore, R10); otherwise the ordinary result stands (D01).
    *    Under a cache-routing key, no key, or interleaved traffic nothing links a rewritten history
    *    to a conversation (H4): that turn is only a `possiblePredecessor`, never a comparison.
    * 5. Nothing else: a system prompt shared with another conversation proves nothing (H4). A request
@@ -2110,15 +2111,29 @@ function withPossiblePredecessor(turn: NewTurn, note: CompactionFacts): NewTurn 
 }
 
 /**
+ * An earlier turn of the session already starts with this request's first message: the opener
+ * search found a baseline, or candidates none of which it could choose (also behind a truncated
+ * search). A compaction's summary is the request's first item and is new (see detectCompaction),
+ * so such a request continues the conversation that summary opened, or nothing shows which turn it
+ * continues: it is no compaction of the newest long turn, whatever its history looks like (R10).
+ */
+function openerSentBefore(sel: { turn: TurnRecord | null; unreliableCandidates?: number | null }): boolean {
+  return sel.turn !== null || (sel.unreliableCandidates ?? 0) > 0;
+}
+
+/**
  * The baseline a request is compared with, given a selection and a pure diagnosis of the request:
- * the provisional compaction comparison when keepsCompactionComparison() accepts it, else the
- * ordinary selection. Shared by recordTurnAtomic() and findBaselineTurn().
+ * the provisional compaction comparison when no earlier turn starts with this request's first
+ * message (see openerSentBefore) and keepsCompactionComparison() accepts it, else the ordinary
+ * selection. Shared by recordTurnAtomic() and findBaselineTurn().
  */
 export function resolveBaseline(
-  sel: { turn: TurnRecord | null; compactionCandidate: TurnRecord | null },
+  sel: { turn: TurnRecord | null; compactionCandidate: TurnRecord | null; unreliableCandidates?: number | null },
   diagnose: (prevTurn: TurnRecord | null) => CacheDiagnosis
 ): TurnRecord | null {
-  if (sel.compactionCandidate && keepsCompactionComparison(diagnose(sel.compactionCandidate))) return sel.compactionCandidate;
+  if (sel.compactionCandidate && !openerSentBefore(sel) && keepsCompactionComparison(diagnose(sel.compactionCandidate))) {
+    return sel.compactionCandidate;
+  }
   return sel.turn;
 }
 
