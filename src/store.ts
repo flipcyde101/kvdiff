@@ -2057,6 +2057,19 @@ export class KvStore {
     return rows.map(hydrateSessionSummary);
   }
 
+  /**
+   * A session's summary and its turns read in one database snapshot (Astra 8A03): the turns are
+   * exactly the rows the summary counts, whatever another process records or prunes meanwhile.
+   */
+  getSessionSnapshot(sessionId: string): { summary: SessionSummary | null; turns: TurnSummary[] } {
+    let snapshot: { summary: SessionSummary | null; turns: TurnSummary[] } = { summary: null, turns: [] };
+    this.inTransaction(() => {
+      const turns = this.getSessionTurnSummaries(sessionId);
+      snapshot = { summary: this.getSessionSummary(sessionId), turns };
+    });
+    return snapshot;
+  }
+
   getSessionTurnSummaries(sessionId: string): TurnSummary[] {
     const rows = this.db
       .prepare(`

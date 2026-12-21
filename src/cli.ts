@@ -997,6 +997,8 @@ function possibleCompactionTurns(turns: readonly TurnSummary[]): { shown: number
  * incomplete, so an otherwise passing gate reports insufficient data instead. `turns` are the
  * session's turns: --fail-on-compaction reads their possible-compaction notes, so a run that
  * compacted never passes because its compaction could not be confirmed (see possibleCompactionTurns).
+ * They must be read with `summary` in one snapshot (KvStore.getSessionSnapshot, as
+ * evaluateSessionGates does): only the count is checked here, not which rows they are (Astra 8A03).
  */
 export function evaluateCiGates(
   summary: SessionSummary | null,
@@ -1084,8 +1086,10 @@ export function evaluateCiGates(
  * turns, where a compaction that could not be confirmed is recorded (see evaluateCiGates).
  */
 export function evaluateSessionGates(store: KvStore, sessionId: string, opts: CiGateOptions, recording?: DrainResult): CiGateResult {
-  const turns = opts.failOnCompaction ? store.getSessionTurnSummaries(sessionId) : undefined;
-  return evaluateCiGates(store.getSessionSummary(sessionId), opts, recording, turns);
+  if (!opts.failOnCompaction) return evaluateCiGates(store.getSessionSummary(sessionId), opts, recording);
+  // Astra 8A03: the summary and its turns from one snapshot, so the turns are the rows it counts.
+  const { summary, turns } = store.getSessionSnapshot(sessionId);
+  return evaluateCiGates(summary, opts, recording, turns);
 }
 
 function runPrune(store: KvStore, args: ParsedArgs): void {
