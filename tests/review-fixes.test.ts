@@ -296,7 +296,9 @@ describe("Review Fix Regression Suite", () => {
     });
     cleanups.push(() => proxy.close());
 
-    const badUri = await fetch(`${proxy.url}/__kvdiff/api/sessions/%E0/turns`);
+    const badUri = await fetch(`${proxy.url}/__kvdiff/api/sessions/%E0/turns`, {
+      headers: { authorization: `Bearer ${proxy.accessToken}` },
+    });
     expect(badUri.status).toBe(400);
 
     // Raw HTTP request to bypass fetch URL normalization for ../ui-secret

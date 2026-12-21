@@ -285,14 +285,16 @@ describe("partial misses and local re-read cost", () => {
   });
 
   it("tolerates OpenAI 128-token cache granularity but flags larger losses", () => {
-    const prev = JSON.stringify({ model: "gpt-5", messages: turns(3) });
-    const curr = JSON.stringify({ model: "gpt-5", messages: turns(5) });
-    expect(run("openai", "gpt-5", prev, curr, usage(5_200, 4_992), 5_100).kind).toBe("NONE");
-    const flagged = run("openai", "gpt-5", prev, curr, usage(5_200, 3_840), 5_100);
+    // gpt-5.1 is on the 2026-12-20 OpenAI rate card ($1.25 input, $0.125 cached); bare gpt-5 is not.
+    const prev = JSON.stringify({ model: "gpt-5.1", messages: turns(3) });
+    const curr = JSON.stringify({ model: "gpt-5.1", messages: turns(5) });
+    expect(run("openai", "gpt-5.1", prev, curr, usage(5_200, 4_992), 5_100).kind).toBe("NONE");
+    const flagged = run("openai", "gpt-5.1", prev, curr, usage(5_200, 3_840), 5_100);
     expect(flagged.kind).toBe("UNKNOWN");
     expect(flagged.summary).toContain("prompt_cache_key");
     expect(flagged.wastedTokens).toBe(1_260);
-    expect(flagged.wastedUsd).toBeGreaterThan(0);
+    // 1,260 missed tokens x ($1.25 - $0.125) / 1M
+    expect(flagged.wastedUsd).toBeCloseTo(0.0014175, 10);
   });
 
   it("marks a hybrid-model full re-read when cache_n drops to 0 after a mid-prompt change", () => {
@@ -337,7 +339,12 @@ describe("provider-specific cache lifetime", () => {
   });
 
   it("Anthropic uses 5 minutes by default and 1 hour when cache_control asks for it", () => {
-    expect(run("anthropic", "m", prev, curr, usage(2_000, 0), 1_900, 6 * 60_000).kind).toBe("TTL_EXPIRED");
+    const cc = { cache_control: { type: "ephemeral" } };
+    const prev5m = JSON.stringify({ model: "m", ...cc, messages: turns(3) });
+    const curr5m = JSON.stringify({ model: "m", ...cc, messages: turns(5) });
+    expect(run("anthropic", "m", prev5m, curr5m, usage(2_000, 0), 1_900, 6 * 60_000).kind).toBe("TTL_EXPIRED");
+    // Without any breakpoint Anthropic caches nothing, so nothing can expire (M12).
+    expect(run("anthropic", "m", prev, curr, usage(2_000, 0), 1_900, 6 * 60_000).kind).not.toBe("TTL_EXPIRED");
     const prev1h = JSON.stringify({ model: "m", system: [{ type: "text", text: "s", cache_control: { type: "ephemeral", ttl: "1h" } }], messages: turns(3) });
     const curr1h = JSON.stringify({ model: "m", system: [{ type: "text", text: "s", cache_control: { type: "ephemeral", ttl: "1h" } }], messages: turns(5) });
     const d = run("anthropic", "m", prev1h, curr1h, usage(2_000, 0), 1_900, 6 * 60_000);
@@ -452,8 +459,9 @@ describe("fallbacks and formatting boundaries", () => {
     expect(formatSeconds(9_999)).toBe("10.0 s");
     const prev1h = JSON.stringify({ model: "m", system: [{ type: "text", text: "s", cache_control: { type: "ephemeral", ttl: "1h" } }], messages: [] });
     const d = run("anthropic", "m", prev1h, prev1h, usage(2_000, 0), 1_900, 61 * 60_000);
-    expect(d.summary).toContain("(>1h anthropic cache TTL)");
-    const d5 = run("anthropic", "m", JSON.stringify({ messages: [] }), JSON.stringify({ messages: [] }), usage(2_000, 0), 1_900, 6 * 60_000);
-    expect(d5.summary).toContain("(>5m anthropic cache TTL)");
+    expect(d.summary).toContain("(>1h anthropic cache TTL of the previous prefix)");
+    const auto = JSON.stringify({ cache_control: { type: "ephemeral" }, messages: [] });
+    const d5 = run("anthropic", "m", auto, auto, usage(2_000, 0), 1_900, 6 * 60_000);
+    expect(d5.summary).toContain("(>5m anthropic cache TTL of the previous prefix)");
   });
 });

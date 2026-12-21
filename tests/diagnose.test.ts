@@ -100,14 +100,17 @@ describe("diagnoseCacheBreak", () => {
   });
 
   it("classifies TTL_EXPIRED when prefix matches but >5m elapsed with 0 cache reads", () => {
+    // A breakpoint (here top-level automatic caching) is what makes Anthropic cache the prefix.
     const prev = makePrevTurn({
       model: "claude-sonnet-4-5",
+      cache_control: { type: "ephemeral" },
       system: "Stable system",
       messages: [{ role: "user", content: "turn 1" }],
     });
     const currBody = Buffer.from(
       JSON.stringify({
         model: "claude-sonnet-4-5",
+        cache_control: { type: "ephemeral" },
         system: "Stable system",
         messages: [{ role: "user", content: "turn 1" }, { role: "user", content: "turn 2" }],
       }),

@@ -1,5 +1,7 @@
 import type { ProviderKind } from "../types.js";
-import { sliceUtf8Safe } from "./lcp.js";
+import { comparableMessage, hasBillingLine, listWithoutBreakpoints, messageWithoutBreakpoints } from "./anthropic-forms.js";
+import { geminiSystemKeys, nestsDeeperThan } from "./jsonpath.js";
+import { sliceUtf8SafeWithOffset } from "./lcp.js";
 
 /**
  * Section-aware cache-break locator.
@@ -30,6 +32,8 @@ export interface SectionBreak {
   jsonPath: string | null;
   prevSnippet: string;
   currSnippet: string;
+  prevHighlightOffset: number | null;
+  currHighlightOffset: number | null;
   /** True when the previous request is an exact prefix (only new turns were appended, or nothing changed). */
   appendOnly: boolean;
   /** Rough count of prompt bytes, in render order, that stayed identical before the break. */
@@ -40,6 +44,7 @@ interface FixedSection {
   type: "fixed";
   section: BreakSection;
   path: PathSeg[];
+  prevPath?: PathSeg[];
 }
 
 interface HistorySection {
@@ -84,14 +89,49 @@ function isSystemRole(msg: unknown): boolean {
   return isRecord(msg) && (msg.role === "system" || msg.role === "developer");
 }
 
-/** Keys that never change the cached token prefix and must be ignored when comparing. */
-function ignoredKeysFor(provider: ProviderKind): Set<string> {
-  // Anthropic clients move the cache_control breakpoint to the newest message every
-  // turn; the marker itself is not part of the cached prefix.
-  return provider === "anthropic" ? new Set(["cache_control"]) : new Set();
+/**
+ * A section's value as compared. Anthropic clients move the cache_control breakpoint to the newest
+ * message every turn, and the marker is not part of the cached prefix, so it is removed where the
+ * Messages API defines it (each tool, each system block, a message, its content blocks and a
+ * tool_result's blocks): a key named cache_control anywhere else, a tool schema's property or a
+ * tool call's argument, is prompt content (Neon S13, as compaction.ts does since T01). Removing a
+ * key leaves every other key and index where it was, so a path found here is a path in the body.
+ */
+function fixedComparable(provider: ProviderKind, v: unknown): unknown {
+  return provider === "anthropic" ? listWithoutBreakpoints(v) : v;
 }
 
-function cacheSections(provider: ProviderKind, obj: Record<string, unknown>): Section[] {
+function messageComparable(provider: ProviderKind, m: unknown): unknown {
+  return provider === "anthropic" ? messageWithoutBreakpoints(m) : m;
+}
+
+/** No key is ignored at every depth: breakpoints are removed where they are defined (see above). */
+const NO_IGNORED = new Set<string>();
+
+function leadingSystemCount(arr: unknown): number {
+  if (!Array.isArray(arr)) return 0;
+  let count = 0;
+  while (count < arr.length && isSystemRole(arr[count])) {
+    count++;
+  }
+  return count;
+}
+
+/** A Responses API continuation: a non-empty previous_response_id. */
+/** A completion prompt (text or token ids), as opposed to a Responses stored-prompt reference. */
+function isRawPrompt(v: unknown): boolean {
+  return typeof v === "string" || Array.isArray(v);
+}
+
+function continuesResponse(obj: Record<string, unknown>): boolean {
+  return typeof obj.previous_response_id === "string" && obj.previous_response_id.length > 0;
+}
+
+function cacheSections(
+  provider: ProviderKind,
+  prevObj: Record<string, unknown>,
+  currObj: Record<string, unknown>
+): Section[] {
   if (provider === "anthropic") {
     return [
       { type: "fixed", section: "tools", path: ["tools"] },
@@ -101,43 +141,64 @@ function cacheSections(provider: ProviderKind, obj: Record<string, unknown>): Se
   }
 
   if (provider === "gemini") {
-    const sysKey = "systemInstruction" in obj ? "systemInstruction" : "system_instruction";
+    // Neon U14: a body naming the instruction both ways is compared under both spellings.
+    const currSys = geminiSystemKeys(currObj);
+    const prevSys = geminiSystemKeys(prevObj);
+    // Neon V20: an instruction on one side only is reported under the spelling that side used; null
+    // and omitted are both no instruction, so two requests without one have no system section.
+    const only = currSys[0] ?? prevSys[0];
+    const system: Section[] =
+      currSys.length > 1 || prevSys.length > 1
+        ? (["systemInstruction", "system_instruction"] as const).map((k): Section => ({ type: "fixed", section: "system", path: [k] }))
+        : only === undefined
+          ? []
+          : [{ type: "fixed", section: "system", path: [currSys[0] ?? only], prevPath: [prevSys[0] ?? only] }];
     return [
-      { type: "fixed", section: "system", path: [sysKey] },
+      ...system,
       { type: "fixed", section: "tools", path: ["tools"] },
       { type: "history", path: ["contents"], startIndex: 0 },
     ];
   }
 
   // OpenAI-compatible: Chat Completions (OpenAI, llama.cpp, vLLM), Responses API, plain completions.
-  if (Array.isArray(obj.messages)) {
-    if (isSystemRole(obj.messages[0])) {
-      return [
-        { type: "fixed", section: "system", path: ["messages", 0] },
-        { type: "fixed", section: "tools", path: ["tools"] },
-        { type: "history", path: ["messages"], startIndex: 1 },
-      ];
+  if (Array.isArray(currObj.messages) || Array.isArray(prevObj.messages)) {
+    const sysCount = Math.max(leadingSystemCount(prevObj.messages), leadingSystemCount(currObj.messages));
+    const sections: Section[] = [];
+    for (let i = 0; i < sysCount; i++) {
+      sections.push({ type: "fixed", section: "system", path: ["messages", i] });
     }
-    return [
-      { type: "fixed", section: "tools", path: ["tools"] },
-      { type: "history", path: ["messages"], startIndex: 0 },
-    ];
-  }
-
-  if ("input" in obj || "instructions" in obj) {
-    const sections: Section[] = [{ type: "fixed", section: "system", path: ["instructions"] }];
-    const input = obj.input;
-    const hasSystemInput = Array.isArray(input) && isSystemRole(input[0]);
-    if (hasSystemInput) sections.push({ type: "fixed", section: "system", path: ["input", 0] });
     sections.push({ type: "fixed", section: "tools", path: ["tools"] });
-    // With previous_response_id the server keeps the history; the body only carries the new turn.
-    if (typeof obj.previous_response_id !== "string") {
-      sections.push({ type: "history", path: ["input"], startIndex: hasSystemInput ? 1 : 0 });
-    }
+    // Chat's legacy function definitions are tools too (Neon S03).
+    sections.push({ type: "fixed", section: "tools", path: ["functions"] });
+    sections.push({ type: "history", path: ["messages"], startIndex: sysCount });
     return sections;
   }
 
-  if ("prompt" in obj) {
+  const responses =
+    "input" in currObj || "instructions" in currObj || "input" in prevObj || "instructions" in prevObj ||
+    continuesResponse(prevObj) || continuesResponse(currObj);
+  if (responses) {
+    const sections: Section[] = [{ type: "fixed", section: "system", path: ["instructions"] }];
+    // With previous_response_id the server keeps the earlier input items, leading system and
+    // developer items included, and the body carries only new ones: when either request is such a
+    // continuation their `input` arrays are not two versions of one history, so only
+    // `instructions` and `tools`, which every request sends in full, are compared (N11).
+    if (continuesResponse(prevObj) || continuesResponse(currObj)) {
+      // A stored prompt template (`prompt: { id }`) renders in front of the input, like instructions (V18).
+      if (!isRawPrompt(prevObj.prompt) && !isRawPrompt(currObj.prompt)) sections.push({ type: "fixed", section: "system", path: ["prompt"] });
+      sections.push({ type: "fixed", section: "tools", path: ["tools"] });
+      return sections;
+    }
+    const sysCount = Math.max(leadingSystemCount(prevObj.input), leadingSystemCount(currObj.input));
+    for (let i = 0; i < sysCount; i++) {
+      sections.push({ type: "fixed", section: "system", path: ["input", i] });
+    }
+    sections.push({ type: "fixed", section: "tools", path: ["tools"] });
+    sections.push({ type: "history", path: ["input"], startIndex: sysCount });
+    return sections;
+  }
+
+  if ("prompt" in currObj || "prompt" in prevObj) {
     // llama.cpp /completion and OpenAI-style /v1/completions: one raw prompt string.
     return [{ type: "history", path: ["prompt"], startIndex: 0 }];
   }
@@ -285,13 +346,19 @@ export function locateValueSpan(buf: Buffer, path: PathSeg[]): Span | null {
       while (i < buf.length && buf[i] !== 0x5d) {
         const valStart = i;
         const valEnd = skipValue(buf, valStart);
+        // Every pass must consume a value, and values are separated by commas: a malformed array
+        // has no element spans (N27).
+        if (valEnd <= valStart) return null;
         if (idx === seg) {
           found = { memberStart: valStart, start: valStart, end: valEnd };
           break;
         }
         idx++;
         i = skipWs(buf, valEnd);
-        if (buf[i] === 0x2c) i = skipWs(buf, i + 1);
+        if (i < buf.length && buf[i] !== 0x5d) {
+          if (buf[i] !== 0x2c) return null;
+          i = skipWs(buf, i + 1);
+        }
       }
       if (!found) return null;
       span = found;
@@ -309,11 +376,16 @@ function firstDiffIn(a: Buffer, aStart: number, aEnd: number, b: Buffer, bStart:
 }
 
 /** Byte offsets (prev, curr) of the change at `path`, which must be a reported structural difference. */
-function pinpoint(prevBuf: Buffer, currBuf: Buffer, path: PathSeg[]): { prevOffset: number; currOffset: number } {
-  const ps = locateValueSpan(prevBuf, path);
-  const cs = locateValueSpan(currBuf, path);
-  const last = path[path.length - 1];
-  const fromKey = typeof last === "string";
+function pinpoint(
+  prevBuf: Buffer,
+  currBuf: Buffer,
+  currPath: PathSeg[],
+  prevPath: PathSeg[] = currPath
+): { prevOffset: number; currOffset: number } {
+  const ps = locateValueSpan(prevBuf, prevPath);
+  const cs = locateValueSpan(currBuf, currPath);
+  const last = currPath[currPath.length - 1];
+  const fromKey = typeof last === "string" && prevPath[prevPath.length - 1] === last;
 
   if (ps && cs) {
     const pStart = fromKey ? ps.memberStart : ps.start;
@@ -324,24 +396,42 @@ function pinpoint(prevBuf: Buffer, currBuf: Buffer, path: PathSeg[]): { prevOffs
   }
   if (cs) {
     // Value added in the current request.
-    const parentPrev = locateValueSpan(prevBuf, path.slice(0, -1));
+    const parentPrev = locateValueSpan(prevBuf, prevPath.slice(0, -1));
     return { prevOffset: parentPrev ? Math.max(parentPrev.start, parentPrev.end - 1) : 0, currOffset: cs.memberStart };
   }
   // Value removed from the current request: point at the closing bracket of its parent.
-  const parentCurr = locateValueSpan(currBuf, path.slice(0, -1));
+  const parentCurr = locateValueSpan(currBuf, currPath.slice(0, -1));
   return {
     prevOffset: ps ? ps.memberStart : 0,
     currOffset: parentCurr ? Math.max(parentCurr.start, parentCurr.end - 1) : 0,
   };
 }
 
-function serializedLength(v: unknown): number {
-  if (v === undefined) return 0;
-  try {
-    return Buffer.byteLength(JSON.stringify(v), "utf8");
-  } catch {
-    return 0;
-  }
+/**
+ * The Responses API takes `input: "hi"` as shorthand for one user message. The conversation
+ * fingerprint hashes it as `{ role: "user", content: "hi" }` (see extractConversationFingerprint),
+ * so a request that sends that item in an array continues the string's conversation; the same
+ * equivalence holds here (N26).
+ */
+function isShorthandFor(text: unknown, item: unknown, ignore: Set<string>): boolean {
+  return typeof text === "string" && item !== undefined && firstStructuralDiff({ role: "user", content: text }, item, ignore) === null;
+}
+
+function spanByteLength(buf: Buffer, path: PathSeg[]): number {
+  const sp = locateValueSpan(buf, path);
+  return sp ? Math.max(0, sp.end - sp.start) : 0;
+}
+
+/**
+ * Claude Code's billing line (see hasBillingLine) follows the first message: when both requests
+ * carry one and their first messages differ, a change of the line alone is not where the prompt
+ * changed. With the same first message it stays a system prompt change, as anything else would.
+ */
+function billingFollowsFirstMessage(prevObj: Record<string, unknown>, currObj: Record<string, unknown>, ignore: Set<string>): boolean {
+  if (!hasBillingLine(prevObj.system) || !hasBillingLine(currObj.system)) return false;
+  const first = (obj: Record<string, unknown>): unknown =>
+    Array.isArray(obj.messages) ? messageWithoutBreakpoints(comparableMessage(obj.messages[0])) : undefined;
+  return firstStructuralDiff(first(prevObj), first(currObj), ignore) !== null;
 }
 
 function emptyResult(appendOnly: boolean): SectionBreak {
@@ -352,6 +442,8 @@ function emptyResult(appendOnly: boolean): SectionBreak {
     jsonPath: null,
     prevSnippet: "",
     currSnippet: "",
+    prevHighlightOffset: null,
+    currHighlightOffset: null,
     appendOnly,
     stablePrefixBytes: 0,
   };
@@ -364,33 +456,46 @@ function emptyResult(appendOnly: boolean): SectionBreak {
 export function findSectionBreak(
   provider: ProviderKind,
   prevBuf: Buffer,
-  currBuf: Buffer
+  currBuf: Buffer,
+  parsedPrev?: Record<string, unknown>,
+  parsedCurr?: Record<string, unknown>
 ): SectionBreak | null {
-  let prevObj: unknown;
-  let currObj: unknown;
+  let prevObj: unknown = parsedPrev;
+  let currObj: unknown = parsedCurr;
   try {
-    prevObj = JSON.parse(prevBuf.toString("utf8"));
-    currObj = JSON.parse(currBuf.toString("utf8"));
+    if (prevObj === undefined) prevObj = JSON.parse(prevBuf.toString("utf8"));
+    if (currObj === undefined) currObj = JSON.parse(currBuf.toString("utf8"));
   } catch {
     return null;
   }
   if (!isRecord(prevObj) || !isRecord(currObj)) return null;
+  // A body nested too deep to walk is left to the byte comparison (N22).
+  if (nestsDeeperThan(prevObj) || nestsDeeperThan(currObj)) return null;
 
-  const ignore = ignoredKeysFor(provider);
-  const sections = cacheSections(provider, currObj);
+  const ignore = NO_IGNORED;
+  const sections = cacheSections(provider, prevObj, currObj);
   let stable = 0;
 
-  const report = (section: BreakSection, path: PathSeg[], rootLen: number): SectionBreak => {
-    const { prevOffset, currOffset } = pinpoint(prevBuf, currBuf, path);
+  const report = (
+    section: BreakSection,
+    path: PathSeg[],
+    rootLen: number,
+    prevPath: PathSeg[] = path
+  ): SectionBreak => {
+    const { prevOffset, currOffset } = pinpoint(prevBuf, currBuf, path, prevPath);
     const sectionSpan = locateValueSpan(currBuf, path.slice(0, rootLen));
     const withinSection = sectionSpan ? Math.max(0, currOffset - sectionSpan.start) : 0;
+    const prevSlice = sliceUtf8SafeWithOffset(prevBuf, prevOffset);
+    const currSlice = sliceUtf8SafeWithOffset(currBuf, currOffset);
     return {
       section,
       path,
       byteOffset: currOffset,
       jsonPath: formatJsonPath(path),
-      prevSnippet: sliceUtf8Safe(prevBuf, prevOffset),
-      currSnippet: sliceUtf8Safe(currBuf, currOffset),
+      prevSnippet: prevSlice.snippet,
+      currSnippet: currSlice.snippet,
+      prevHighlightOffset: prevSlice.highlightOffset,
+      currHighlightOffset: currSlice.highlightOffset,
       appendOnly: false,
       stablePrefixBytes: stable + withinSection,
     };
@@ -398,11 +503,17 @@ export function findSectionBreak(
 
   for (const sec of sections) {
     if (sec.type === "fixed") {
-      const pv = getAt(prevObj, sec.path);
-      const cv = getAt(currObj, sec.path);
-      const d = firstStructuralDiff(pv, cv, ignore);
-      if (d) return report(sec.section, [...sec.path, ...d], sec.path.length);
-      stable += serializedLength(cv);
+      const prevBase = sec.prevPath ?? sec.path;
+      const pv = fixedComparable(provider, getAt(prevObj, prevBase));
+      const cv = fixedComparable(provider, getAt(currObj, sec.path));
+      let d = firstStructuralDiff(pv, cv, ignore);
+      if (d && provider === "anthropic" && sec.section === "system" && billingFollowsFirstMessage(prevObj, currObj, ignore)) {
+        // The rest of the system prompt, at its own index (both arrays start with the line).
+        const rest = firstStructuralDiff((pv as unknown[]).slice(1), (cv as unknown[]).slice(1), ignore);
+        d = rest === null ? null : [(rest[0] as number) + 1, ...rest.slice(1)];
+      }
+      if (d) return report(sec.section, [...sec.path, ...d], sec.path.length, [...prevBase, ...d]);
+      if (cv !== undefined) stable += spanByteLength(currBuf, sec.path);
       continue;
     }
 
@@ -417,15 +528,42 @@ export function findSectionBreak(
       return report("history", sec.path, sec.path.length);
     }
 
+    if (sec.path.length === 1 && sec.path[0] === "input") {
+      // Responses shorthand (N26). The array form continues the string: its first item is the
+      // string's message and the rest is appended.
+      if (Array.isArray(cv) && isShorthandFor(pv, cv[sec.startIndex], ignore)) {
+        stable += spanByteLength(currBuf, [...sec.path, sec.startIndex]);
+        continue;
+      }
+      // The string form of the one message the baseline sent as an array: nothing changed.
+      if (Array.isArray(pv) && pv.length === sec.startIndex + 1 && isShorthandFor(cv, pv[sec.startIndex], ignore)) {
+        stable += spanByteLength(currBuf, sec.path);
+        continue;
+      }
+    }
+
     if (Array.isArray(pv) && Array.isArray(cv)) {
       for (let i = sec.startIndex; i < pv.length; i++) {
         if (i >= cv.length) {
-          // Conversation was truncated or compacted.
-          return report("history", [...sec.path, i], sec.path.length);
+          // Conversation was truncated or compacted. Every item the request kept is in `stable`
+          // already, so the offset of the array's closing bracket is not added on top (N28).
+          return { ...report("history", [...sec.path, i], sec.path.length), stablePrefixBytes: stable };
         }
-        const d = firstStructuralDiff(pv[i], cv[i], ignore);
-        if (d) return report("history", [...sec.path, i, ...d], sec.path.length + 1);
-        stable += serializedLength(cv[i]);
+        const pm = messageComparable(provider, pv[i]);
+        const cm = messageComparable(provider, cv[i]);
+        const d = firstStructuralDiff(pm, cm, ignore);
+        // A one-part text list and the equal string are one message to Anthropic (see comparableMessage).
+        const asSent =
+          d !== null && provider === "anthropic"
+            ? firstStructuralDiff(messageWithoutBreakpoints(comparableMessage(pv[i])), messageWithoutBreakpoints(comparableMessage(cv[i])), ignore)
+            : d;
+        if (d !== null && asSent !== null) {
+          // When only the content's spelling differs there, the change is elsewhere in the message
+          // (eighth review, R20). comparableMessage rewrites the content only, so the path holds.
+          const at = d[0] === "content" && asSent[0] !== "content" ? asSent : d;
+          return report("history", [...sec.path, i, ...at], sec.path.length + 1);
+        }
+        stable += spanByteLength(currBuf, [...sec.path, i]);
       }
       continue;
     }
@@ -441,16 +579,24 @@ export function findSectionBreak(
   if (hist) {
     const pv = getAt(prevObj, hist.path);
     const cv = getAt(currObj, hist.path);
-    if (Array.isArray(pv) && Array.isArray(cv) && cv.length > pv.length) {
-      const path = [...hist.path, pv.length];
+    // A string the loop above accepted is the Responses shorthand for one item (N26).
+    const prevItems = Array.isArray(pv) ? pv.length : typeof pv === "string" ? hist.startIndex + 1 : null;
+    if (prevItems !== null && Array.isArray(cv) && cv.length > prevItems) {
+      const path = [...hist.path, prevItems];
       const span = locateValueSpan(currBuf, path);
       if (span) {
         result.path = path;
         result.byteOffset = span.start;
         result.jsonPath = formatJsonPath(path);
-        result.currSnippet = sliceUtf8Safe(currBuf, span.start);
+        const currSlice = sliceUtf8SafeWithOffset(currBuf, span.start);
+        result.currSnippet = currSlice.snippet;
+        result.currHighlightOffset = currSlice.highlightOffset;
         const prevHist = locateValueSpan(prevBuf, hist.path);
-        result.prevSnippet = prevHist ? sliceUtf8Safe(prevBuf, Math.max(prevHist.start, prevHist.end - 1)) : "";
+        if (prevHist) {
+          const prevSlice = sliceUtf8SafeWithOffset(prevBuf, Math.max(prevHist.start, prevHist.end - 1));
+          result.prevSnippet = prevSlice.snippet;
+          result.prevHighlightOffset = prevSlice.highlightOffset;
+        }
       }
     }
   }

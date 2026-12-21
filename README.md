@@ -33,9 +33,9 @@ kvdiff sits between your agent and the provider as a local proxy, compares each 
 npx @drod915/kvdiff --demo
 ```
 
-Opens `http://127.0.0.1:4318` with two simulated sessions. The cache hit rates and dollar amounts are illustrative figures from the demo fixture. Actual cache reuse depends on the provider and whether the matching prefix is still warm.
+Prints a link such as `http://127.0.0.1:4318/?token=...` and serves two simulated sessions there. Open that exact link: the token signs this browser in to the local session API (see [Session API access](#session-api-access)). The cache hit rates and dollar amounts are illustrative figures from the demo fixture. Actual cache reuse depends on the provider and whether the matching prefix is still warm.
 
-1. **Claude Code + 15 MCP Tools (16 turns):** The first request starts at 0% in the simulation, followed by turns with a seeded 94% cache hit rate. On **Turn 14**, a simulated `mcp-github` reconnect changes the tool order. `kvdiff` highlights the differing byte and shows an estimated cost from the fixture. **Turn 15** illustrates `--heal` restoring tool order and displays a seeded 97% cache hit rate.
+1. **Claude Code + 15 MCP Tools (17 turns):** The first request starts at 0% in the simulation, followed by turns with a seeded 94% cache hit rate. On **Turn 14**, a simulated `mcp-github` reconnect changes the tool order. `kvdiff` highlights the differing byte and shows an estimated cost from the fixture. **Turn 15** illustrates `--heal` restoring tool order and displays a seeded 97% cache hit rate. **Turn 17** is a `/compact`: 16 messages become a summary plus the next request, the tools and system prompt (78,000 tokens) are still read from cache, and the 4,800 rewritten tokens are cached once more, reported as `COMPACTED` with its one-time cost.
 2. **Antigravity / Gemini 2.5 Pro (5 turns):** Catches a volatile timestamp injected into `$.systemInstruction.parts[0].text` on Turn 4.
 
 
@@ -43,10 +43,11 @@ Opens `http://127.0.0.1:4318` with two simulated sessions. The cache hit rates a
 
 ### What the demo records (checked on the v0.1.0 line)
 
-With the demo running you can read the same data the UI shows from the local API:
+With the demo running you can read the same data the UI shows from the local API, using the token kvdiff wrote at startup:
 
 ```bash
-curl -s http://127.0.0.1:4318/__kvdiff/api/sessions/demo-claude-mcp/turns
+curl -s -H "Authorization: Bearer $(cat ~/.kvdiff/ui-token-4318)" \
+  http://127.0.0.1:4318/__kvdiff/api/sessions/demo-claude-mcp/turns
 ```
 
 Trimmed real output for turn 14 (Windows 11, Node 24.19, built from `main`). The session itself is a seeded fixture, so the token counts and dollar figures are illustrative; the byte diff and classification are computed by kvdiff:
@@ -77,7 +78,7 @@ The demo makes no provider calls and needs no API keys. Stop it with Ctrl+C.
 | Install globally | `npm install -g @drod915/kvdiff` (then run `kvdiff`) |
 | From source | `git clone https://github.com/flipcyde101/kvdiff && cd kvdiff && npm ci && npm run build && node dist/cli.js --help` |
 
-Needs Node 24 or newer (kvdiff uses the built-in `node:sqlite`, so there are no native addons to compile). Traffic is stored locally in `~/.kvdiff/kvdiff.db`; pass `--db <path>` to put it somewhere else.
+Needs Node 24 or newer (kvdiff uses the built-in `node:sqlite`, so there are no native addons to compile). Traffic is stored locally in `~/.kvdiff/kvdiff.db`; pass `--db <path>` to put it somewhere else (a blank path, such as an unset `--db "$KVDIFF_DB"`, is an error rather than a temporary database that would be lost on exit). An option the command does not read is an error (exit 1) rather than ignored: `--demo` takes only `--port`, `--host` and `--heal`, `sessions`, `report` and `prune` take no proxy options, `audit-logs` takes no `--db`, and `serve`, `ui` and wrap mode take no `--json`.
 
 ---
 
@@ -95,8 +96,10 @@ npx @drod915/kvdiff -- codex
 # Gemini CLI / Antigravity API workflows (Google Gemini API)
 npx @drod915/kvdiff -- gemini
 
-# Opt-in deterministic tool-schema healing
-npx @drod915/kvdiff --heal -- claude
+# Opt-in deterministic tool-schema healing, shown with a local model
+# (a request kvdiff cannot read in full is forwarded as sent: see "What --heal leaves alone";
+#  Claude Code's requests are forwarded as sent for now: see "Roadmap")
+npx @drod915/kvdiff serve --heal --upstream-local http://127.0.0.1:8080
 ```
 
 In wrap mode, the host and path of an existing `GOOGLE_GEMINI_BASE_URL` are
@@ -104,6 +107,11 @@ used for the Gemini upstream. If it is unset or empty, `GEMINI_API_BASE_URL`
 is used instead. `--upstream-gemini <url>` takes priority over either
 environment variable. Query parameters embedded in upstream base URLs are not
 currently preserved. Standalone `serve` and `ui` modes use explicit flags.
+Every `--upstream-*` value, and every base URL variable wrap mode reads, must
+be an `http://` or `https://` URL with a host. A blank flag (an unset
+`--upstream-local "$LOCAL_URL"`) or a malformed value such as `localhost:8080`
+stops kvdiff before it listens (exit 1); an empty environment variable is
+treated as unset.
 
 Or run as a persistent local proxy for Antigravity, Cursor, IDE plugins, or local `llama.cpp`/vLLM:
 
@@ -119,6 +127,24 @@ Then point your client base URL:
 - `ANTHROPIC_BASE_URL=http://127.0.0.1:4318`
 - `OPENAI_BASE_URL=http://127.0.0.1:4318/v1`
 - `GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:4318`
+
+### Share a report
+
+Paste a session into a GitHub issue or post it as a page. Share reports are redacted by default.
+
+```bash
+# GitHub-flavoured Markdown on stdout (latest session, or pass a session id;
+# a blank id, such as an unset "$SESSION_ID", is an error, never the latest session)
+npx @drod915/kvdiff report --format md > kvdiff-report.md
+
+# One self-contained HTML page (no scripts, fonts or remote requests), print-friendly
+npx @drod915/kvdiff report run-1a2b3c4d --format html --out cache-report.html
+```
+
+- **Included:** provider, models, turn count, time span (the date to the day only), weighted cache hit rate, spend and dollars lost (or `price unknown`, never a fake $0; approximate figures carry `~` and the reason), and for each break the turn, plain-language kind, byte offset, JSON path, tokens re-read and cost. Incomplete generations (provider error, or generation unfinished: no completion evidence, such as a cut-off stream or a queued background acknowledgement) are counted, labelled and left out of the totals. Also heal notes, the pricing table date, the kvdiff version and a "Made with kvdiff" footer.
+- **Left out:** prompt and response text, diff excerpts, request bodies, the session label and command, endpoints, hostnames, file paths (including the database path), API keys and headers. A model id that is not a recognised public model name prints as `local model` or `unlisted model`. JSON paths keep array indexes and known schema keys; any other key becomes `[…]` (`$.metadata["my key"]` → `$.metadata[…]`). A diagnosis kind the renderer does not know prints a generic sentence, never the stored summary.
+- **Options:** `--out <file>` writes a file (HTML without `--out` goes to `./kvdiff-report-<session>.html`). An existing file is never overwritten without `--force`, and a failed write leaves the previous file intact. On macOS and Linux a new report file is created with mode `0600` (owner only) and `--force` keeps the permission bits of the file it replaces. Windows ignores these modes: the file gets the folder's inherited permissions (ACLs), also under `--force`. The report is written to a temporary file first and published in one atomic step: renamed over the target with `--force`, hard-linked without it. So a report file is either complete or absent, and kvdiff never deletes the destination. Where hard links are unavailable (FAT32, exFAT, some network shares) a new report cannot be published that way: Node has no rename that refuses to replace an existing file, and checking first and then renaming could overwrite a report written in between. There, without `--force`, the export is refused with `publish_unsupported` and nothing is written: pass `--force` (rename, replacing a file already at that path) or choose another `--out` location. An `--out` that names a folder (an existing one, or a path ending in a separator) is `write_failed` with `errno` `EISDIR`, and nothing is written. Other filesystem failures are `write_failed` with the `errno`. `--include-excerpts` adds the before/after excerpt at each break. **These excerpts are raw prompt text**, clipped to 400 characters but not scrubbed: the report, the CLI output and the receipt then say the report is not fully redacted, so read every excerpt before sharing. It is refused (`excerpts_unavailable`) for turns recorded with `--no-store-body`, which have no excerpts.
+- **For scripts:** add `--json` to get a receipt `{"schemaVersion":2,"format","sessionId","path","bytes","redacted","excerpts","excerptsIncluded","excerptCount"}`, with `"redacted":true,"excerpts":"none"` by default and `"redacted":false,"excerpts":"raw"` with `--include-excerpts` (Markdown without `--out` adds `content`). Failures exit 1 with `{"error":{"code":...}}`, where the code is `session_not_found`, `output_exists`, `excerpts_unavailable`, `write_failed` (with `errno`) or `publish_unsupported`. `report --json` (schema v2) is unchanged; `--format json` is the same as `--json`.
 
 ---
 
@@ -165,15 +191,20 @@ kvdiff compares the cache-relevant parts of each request in the order the provid
 
 | Break Kind | What Happened on the Wire | Fix |
 |---|---|---|
-| `TOOL_REORDER` | MCP servers reconnected or registered tools in non-deterministic order | Pass `--heal` to sort `tools[]` (and Gemini `functionDeclarations[]`) deterministically |
+| `TOOL_REORDER` | MCP servers reconnected or registered tools in non-deterministic order | Pass `--heal` to reorder `tools[]` (and Gemini `functionDeclarations[]`) by name, losslessly |
 | `TOOL_MUTATED` | A dynamic tool description or schema field changed mid-session | Pin static tool descriptions outside the cached prefix |
 | `VOLATILE_SYSTEM` | A timestamp, UUID, or mutable status string landed inside `$.system` / `$.systemInstruction` | Move dynamic metadata into the trailing user turn |
-| `HISTORY_MUTATED` | An earlier message was edited, dropped or compacted | Append new turns instead of rewriting old ones |
+| `HISTORY_MUTATED` | An earlier message was edited in place, or the tail was dropped (rewind) | Append new turns instead of rewriting old ones |
+| `COMPACTED` | The agent compacted its context (Claude Code `/compact` or auto-compact, Codex, Gemini CLI): earlier messages were replaced by the agent's summary while tools and system prompt stayed identical, and the token counts prove the unchanged part was read from cache. Shows messages before → after, tokens still cached, tokens not cached and the one-time cost. Without that proof the turn keeps its own kind and carries a "possible compaction" note | Expected once per compaction, not a break. Keep the system prompt and tools byte-stable so they stay cached across it; on Anthropic put a `cache_control` breakpoint at the end of the system prompt. Only repeated misses after a compaction need fixing |
 | `TTL_EXPIRED` | Bytes matched 100%, but the provider's cache lifetime passed (Anthropic 5m, or 1h with `ttl: "1h"`; OpenAI 5m, or 24h with `prompt_cache_retention`) | Keep interactive sessions warm or opt into extended TTL |
 | `LOOKBACK_MISS` | Anthropic: bytes matched but less of the prompt was read from cache than before | Put a `cache_control` breakpoint on the last message (lookback is 20 blocks) |
 | `SLOT_EVICTED` | Local server: bytes matched but almost nothing was reused (local servers have no TTL) | Another request took the KV slot; pin `id_slot` or add `--parallel` slots |
 | `MODEL_CHANGED` | Model name switched mid-session | Keep one model per cache prefix |
 | `PREFIX_TOO_SHORT` | Prompt fell under OpenAI (`1,024`) or Gemini (`1,024`/`2,048`) implicit-cache floor | Expected until context grows past threshold |
+
+A compaction is recognised from the request: the history got shorter, most of the earlier turn's messages are gone, tools and system prompt are byte-identical (apart from Claude Code's billing line in front of the system prompt, which follows the first message), and the first message is the agent's own summary, alone in that message (it opens with Claude Code's, Codex's or Gemini CLI's continuation wording, or is a Responses `compaction` item). An in-place edit or a rewind stays `HISTORY_MUTATED`. It is confirmed as `COMPACTED` only when two more things hold: the request carries a Claude Code session identity, which links it to the turn it compacted, and the cache reads reach an upper bound of the unchanged part's size, which together with the new messages' size must be able to hold the measured prompt. Token counts say how many prompt tokens were read from cache, not where the read ended, so real prompts rarely allow that proof. Most compactions are therefore reported as a **possible compaction**: a turn whose loss is not measured, shown as unknown and never as $0 (a loss on the unchanged part, if there was one, cannot be proven from the counts). kvdiff counts no loss on a compaction, confirmed or possible. OpenAI/Codex, Gemini and local compactions are never confirmed, and a compaction in another form (tools or system prompt changed in the same request, a summary that shares its message with other content) is not recognised at all. A compacted turn still counts in the weighted hit rate with its real cache reads. The [FAQ](./docs/faq.md#why-does-my-cache-miss-after-compaction) has the details and the limits.
+
+**CI gates (wrap mode):** `--fail-on-break` exits 2 on any break but ignores `COMPACTED`, because a compaction is expected. Add `--fail-on-compaction` to fail when kvdiff recognises a compaction, confirmed or not: it exits 2 on a confirmed compaction and on a possible one whose request is the agent's own compaction (only the link to the earlier turn or the cache accounting is unproven), and 3 (insufficient data) when a turn is only shaped like a compaction or is a compaction candidate kvdiff could not judge (the earlier turn's body was gone, for example). A compaction kvdiff does not recognise (see above) does not fail it. Add `--min-hit-rate <pct>` to catch repeated misses. See also the [FAQ](./docs/faq.md).
 
 ---
 
@@ -201,11 +232,42 @@ flowchart LR
     DB --> UI["Localhost Waterfall UI\n127.0.0.1:4318"]
 ```
 
+### Session API access
+
+The UI and its data API (`/__kvdiff/api/sessions`, `/__kvdiff/api/sessions/<id>/turns`, `/__kvdiff/api/events`) are protected by an access token generated fresh on every launch (32 random bytes, base64url), in the same way Jupyter protects its notebook server.
+
+- **Browser:** on a terminal, `kvdiff serve`, `kvdiff ui`, `kvdiff --demo` and wrap mode (on stderr) print `http://127.0.0.1:<port>/?token=<token>`. Opening it sets an `HttpOnly; SameSite=Strict; Path=/__kvdiff/api` cookie (named `kvdiff_token_<port>`) and redirects to `/`, so the token leaves the address bar. Browsers do not separate cookies by port, so the cookie is limited to the session API's path: requests to other paths on the same host name, such as a dev server on another port, do not carry it. A server on another port that is asked for a path under `/__kvdiff/api` on that host name still receives it, because a cookie cannot be tied to a port: while kvdiff runs, open pages from local servers you do not trust in another browser profile. The token ends with the kvdiff process. A page opened without the link shows "This page needs the link kvdiff printed when it started."
+- **Captured output (CI, pipes, files):** when stdout (or stderr, for wrap mode) is not a terminal, kvdiff never prints the token. It prints the plain address and the token file path instead, so retained job logs hold no live credential.
+- **Scripts and agents:** every instance, including wrap mode, writes its token to `~/.kvdiff/ui-token-<port>` (or `$KVDIFF_HOME/ui-token-<port>`; `ui-token-<host>-<port>` when `--host` is not 127.0.0.1, so listeners sharing a port on different addresses keep separate files), readable only by your user (mode 0600 on macOS and Linux; on Windows it sits in your user profile). Send it as `Authorization: Bearer <token>`. Each instance removes only its own file on a clean shutdown (Ctrl+C), so concurrent instances never remove each other's. `~/.kvdiff/ui-token` additionally holds the most recently started instance's token and is removed only by that instance.
+- **Errors:** a missing or wrong token gets HTTP 401 with `{"error":{"code":"unauthorized","message":"..."}}`. A wrong `Host` or `Origin` (anything but the bound address and port, plus `localhost`, `127.0.0.1` and `[::1]` on loopback binds) gets HTTP 403 `{"error":"forbidden_host"}`, also on non-loopback binds. When a browser sends `Origin`, it must equal the requested address exactly (same scheme, host and port), so `http://localhost:4318` cannot read `127.0.0.1:4318`. Recovery for both: open, or read the token from, the link and file of the instance you are talking to; restarting prints a new token and invalidates the old one.
+- **Not gated:** the static UI files (`/`, `/assets/*`) contain no session data and stay public. Proxy traffic from your agent to the providers is never asked for this token. kvdiff's own credentials never travel upstream: the `kvdiff_token_*` cookies and an `Authorization: Bearer` holding the UI token are removed before forwarding, while provider keys (`x-api-key`, `x-goog-api-key`, any other `Authorization`) and other cookies pass through unchanged.
+
 ### Safety & Privacy Guarantees
 - **100% Local:** Binds to `127.0.0.1` by default. Stores traffic only in `~/.kvdiff/kvdiff.db`. Zero telemetry, zero cloud accounts.
 - **Strict Zero-Mutation Default:** Without `--heal`, `kvdiff` forwards your exact raw request bytes and every non-hop-by-hop header (`Authorization`, `x-api-key`, `x-goog-api-key`, `anthropic-beta`, `openai-beta`) unmodified.
+- **Privacy mode (`--no-store-body`):** no request text is written to SQLite or sent over the session API, SSE or `report --json`. Raw bodies live only in memory (the last 32, to diff the next turn), and the diagnosis excerpts (`prevSnippet`, `currSnippet`) are dropped before the turn is saved; the UI shows "Excerpt hidden (privacy mode)" and the diagnosis carries `"excerptRedacted":"privacy"`. What remains per turn: session id, turn index, timestamp, provider, endpoint path (no query string), model, HTTP status, latency, token counts, cost estimate, `--heal` change notes, the break kind, byte offset, JSON path (for example `$.system` or `$.tools[3].name`; object keys in the path come from the request's JSON structure), the generated summary and the baseline turn index. Session labels are the executable name plus a 4-character run id, such as `claude #3c4d`, never arguments (see below).
+- **Wrapped commands and upstream URLs:** `kvdiff -- claude -p "..."` labels the session `claude`: the executable's base name only, never its directory or argument values, in SQLite, the session API, SSE and console output (the console says how many arguments were not shown). Errors and logs name an upstream as its provider label and origin (`openai upstream https://gw.example.com:8443`), without userinfo, path or query string. Sessions recorded by earlier versions keep the labels they were saved with; `kvdiff prune` removes them.
+- **Pruning:** `kvdiff prune --bodies-only` also clears every diagnosis excerpt cut from a body that is no longer stored (its own turn's or its baseline turn's), marks them `"excerptRedacted":"pruned"`, reports `excerptsCleared`, and VACUUMs so the freed pages are gone from the file. It also scrubs excerpts that versions before 0.2 kept in privacy-mode rows.
+- **Known limitation, Responses API lineage:** a continuation (`previous_response_id`) whose parent is still being recorded 5 seconds after the continuation arrived is recorded without that parent as its baseline; kvdiff logs a warning when this happens.
 - **Zero-Buffering SSE:** Streaming responses flush downstream chunk-by-chunk as they arrive from upstream.
-- **Safe `--heal` Invariant:** `--heal` sorts tools and tool-definition keys, normalizes JSON formatting, and keeps the trailing Anthropic cache breakpoint on the final tool after sorting. It **never** reorders `messages[]`, `contents[]`, `parts[]`, `content[]`, `input[]`, or JSON Schema `enum[]`.
+- **Lossless `--heal` Invariant:** `--heal` reorders whole tool definitions (`tools[]`, Gemini `functionDeclarations[]`) by name by moving their original bytes. It never re-serializes the request: schema key order, numbers such as `1.0`, `1e2` or integers beyond 2^53, string escapes and whitespace are forwarded exactly as sent, and requests with nothing to reorder are forwarded byte-for-byte. Each Anthropic `cache_control` breakpoint stays on the last tool position of its segment. It **never** reorders `messages[]`, `contents[]`, `parts[]`, `content[]`, `input[]`, or JSON Schema `enum[]`.
+- **What `--heal` leaves alone:** a request is changed only when kvdiff can read every part of it and each part is one its provider's request format defines (a member kvdiff does not know, or one that adds prompt text it cannot see, such as Gemini `cachedContent` or a Responses `prompt`, counts as unreadable). Anything else is forwarded as sent, the turn says why, and the exit summary counts those requests (`Heal: 0 of 12 requests changed; 12 forwarded as sent, not healed (...)`). Claude Code 2.1.332 sends a system message inside `messages` on every request, a form kvdiff does not heal, so with it `--heal` currently changes nothing. On Claude models that check thinking blocks against their prompt (Fable 5.2 and Mythos, possibly the 5.5 models), keep `--heal` on for a whole conversation or leave it off: when the tools of some requests are sorted and those of others are not, the provider refuses the request. `--heal-timestamps` pins a clock only where that keeps a cache prefix: against an earlier request of the same conversation (a different Responses `conversation` is another conversation), on the same model, and on Anthropic only while the tools, which come before the system prompt, are byte for byte the ones the earlier request forwarded (a moved `cache_control` breakpoint aside). See Known limitations in the [changelog](./CHANGELOG.md).
+
+## Roadmap
+
+What 0.2.0 doesn't do yet, and what comes next. The order can change: [open an issue](https://github.com/flipcyde101/kvdiff/issues) to argue for something.
+
+**Next**
+
+- **`--heal` for Claude Code.** Claude Code sends a system message inside `messages`, which `--heal` doesn't handle yet. Until it does, kvdiff forwards Claude Code's requests unchanged and says so at exit. Measuring and diagnosing Claude Code sessions already works.
+- **Gemini's OpenAI-compatible API** (`/v1beta/openai/...`). kvdiff forwards those requests but doesn't record them yet. Point the client at Gemini's own API to measure it today.
+
+**Later**
+
+- **Tool sorting that is safe for thinking models across a whole conversation.** Claude models check thinking blocks against the tool list that produced them. So kvdiff will sort only conversations it has sorted from their first turn.
+- **A per-launch host name for the inspector** (such as `k-<random>.localhost`). Browsers keep cookies per host name, so the UI's session cookie could then never reach another local server.
+- **Stronger compaction proof.** Most compactions are reported as possible compactions today, and Codex, Gemini and local-model compactions are never confirmed. kvdiff counts no loss it can't prove. Better evidence from the providers should let it confirm more, and recognise the Agent SDK's compaction format too.
+- **Partial cache loss on compactions.** kvdiff counts no loss on a compaction today: a possible compaction's loss is shown as not measured. Once providers report enough to prove which part of a compacted prompt missed the cache, kvdiff can measure that partial loss.
 
 ---
 
