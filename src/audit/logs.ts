@@ -2,7 +2,8 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { estimateCost, PRICING_AS_OF } from "../pricing.js";
-import type { TokenUsage } from "../types.js";
+import { COST_UNCERTAIN_LABEL } from "../report/measure-labels.js";
+import type { CostUncertaintyReason, TokenUsage } from "../types.js";
 import { effectivePromptTokens } from "../usage.js";
 
 export type LogSourceKind = "claude" | "codex";
@@ -88,8 +89,13 @@ export interface LogAuditSourceReport {
   estimatedCacheReadCostUsd: number | null;
   estimatedCacheWriteCostUsd: number | null;
   estimatedUncachedInputCostUsd: number | null;
-  /** Requests whose cost rests on an assumption (e.g. an inferred cache-write TTL split). */
+  /** Requests whose cost rests on an assumption (see costUncertainReasons). */
   costUncertainRequests: number;
+  /**
+   * Those requests per assumption (see CostUncertaintyReason); a request resting on two is counted
+   * under both. Empty when costUncertainRequests is 0.
+   */
+  costUncertainReasons: Partial<Record<CostUncertaintyReason, number>>;
   /** Requests with a verified price; only these are in the dollar estimates. */
   pricedRequests: number;
   /** Requests with no verified price; they are left out of the dollar estimates (not counted as $0). */
@@ -699,6 +705,7 @@ function summarizeSource(
   let estimatedCacheWriteCostUsd = 0;
   let estimatedUncachedInputCostUsd = 0;
   let costUncertainRequests = 0;
+  const uncertainReasonCounts = new Map<CostUncertaintyReason, number>();
   let pricedRequests = 0;
   let unpricedRequests = 0;
   const unpricedModels = new Set<string>();
@@ -717,7 +724,10 @@ function summarizeSource(
     const est = estimateCost(r.model, rowUsage(r), 0, { provider, atMs: r.timestampMs });
     cacheWrite5mTokens += est.billedCacheWrite5mTokens;
     cacheWrite1hTokens += est.billedCacheWrite1hTokens;
-    if (est.uncertain && est.pricingKnown) costUncertainRequests++;
+    if (est.uncertain && est.pricingKnown) {
+      costUncertainRequests++;
+      for (const reason of new Set(est.uncertainReasons)) uncertainReasonCounts.set(reason, (uncertainReasonCounts.get(reason) ?? 0) + 1);
+    }
     if (!est.pricingKnown) {
       unpricedRequests++;
       unpricedModels.add(r.model || "(unknown)");
@@ -837,6 +847,10 @@ function summarizeSource(
     estimatedCacheWriteCostUsd: priced(estimatedCacheWriteCostUsd),
     estimatedUncachedInputCostUsd: priced(estimatedUncachedInputCostUsd),
     costUncertainRequests,
+    // In the order the reasons are declared, so the report does not depend on which request came first.
+    costUncertainReasons: Object.fromEntries(
+      (Object.keys(COST_UNCERTAIN_LABEL) as CostUncertaintyReason[]).filter((r) => uncertainReasonCounts.has(r)).map((r) => [r, uncertainReasonCounts.get(r)!])
+    ),
     pricedRequests,
     unpricedRequests,
     priceCoverage: rows.length > 0 ? pricedRequests / rows.length : null,
@@ -970,7 +984,10 @@ export function formatLogAuditReport(report: LogAuditReport): string {
       );
     }
     if (s.costUncertainRequests > 0) {
-      lines.push(`  Note: ${s.costUncertainRequests} request(s) priced with an inferred cache-write TTL split.`);
+      const reasons = (Object.entries(s.costUncertainReasons) as Array<[CostUncertaintyReason, number]>)
+        .map(([reason, count]) => `${COST_UNCERTAIN_LABEL[reason] ?? reason} (${count})`)
+        .join("; ");
+      lines.push(`  Note: ${s.costUncertainRequests} request(s) priced on an assumption: ${reasons}.`);
     }
     const causeEntries = Object.entries(s.byCause).sort((a, b) => b[1].lostTokens - a[1].lostTokens);
     for (const [cause, info] of causeEntries) {
