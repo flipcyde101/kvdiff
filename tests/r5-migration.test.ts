@@ -145,7 +145,7 @@ describe("a settled development database is recomputed like a 0.1.x upgrade", ()
       );
 
       const first = snapshot(path);
-      expect(raw(path, "PRAGMA user_version")[0].user_version).toBe(11);
+      expect(raw(path, "PRAGMA user_version")[0].user_version).toBe(12);
 
       // Fingerprints: recomputed from the stored body, not the stale columns.
       expect(first.rows[0].fp_version).toBe(FINGERPRINT_VERSION);

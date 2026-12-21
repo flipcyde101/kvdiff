@@ -69,19 +69,21 @@ const ANCESTRY_CANDIDATES = 64;
 /** Pages read before the search is reported as truncated (no reliable comparison). */
 const ANCESTRY_MAX_PAGES = 32;
 /**
- * Schema version this build writes (PRAGMA user_version): 11, the kvdiff 0.2.0 schema. The released
- * builds (0.1.0 to 0.1.2) never set it (0). Versions 1 to 10 were written only by unreleased 0.2
+ * Schema version this build writes (PRAGMA user_version): 12, the kvdiff 0.2.0 schema. The released
+ * builds (0.1.0 to 0.1.2) never set it (0). Versions 1 to 11 were written only by unreleased 0.2
  * development builds (9: key provenance from the heal record and uncompared first turns with an
  * unknown loss, eighth review B8-03, R10; 10: no compaction loss, see retiredCompactionLoss; 11: raw
- * client keys hashed whatever their spelling, Neon T01, and the tenth-round accounting fixes), so
- * there is no per-version upgrade chain: a database below 11 has every derived
+ * client keys hashed whatever their spelling, Neon T01, and the tenth-round accounting fixes; 12:
+ * fingerprint version 8, the eleventh-round conversation identity fixes, Neon U01 and U14, Astra
+ * B11-03), so there is no per-version upgrade chain: a database below 10 has every derived
  * field (fingerprints, hashed conversation keys and history hashes, prices, losses, hit rates, legacy
  * compaction downgrades, quarantine, excerpt provenance) recomputed once from its stored bodies, usage and diagnoses, by
  * the same passes a 0.1.x database gets. Those passes are a fixed point over their own output, so a
  * development build's settled rows (including what an earlier migration already transformed) end
- * up exactly as a 0.1.x upgrade leaves them.
+ * up exactly as a 0.1.x upgrade leaves them. Databases at 10 and 11 keep their settled bodyless rows
+ * (see migrateSchema), and one at 11 keeps its cost pass too.
  */
-const SCHEMA_VERSION = 11;
+const SCHEMA_VERSION = 12;
 /** A row that still holds its request body (plain or compressed). */
 const HAS_STORED_BODY = "(length(raw_request_body) > 0 OR COALESCE(length(raw_request_body_gz), 0) > 0)";
 /**
@@ -745,11 +747,18 @@ export class KvStore {
       // storedKeyId), so only those whose key that build kept as written are taken again (Neon T01).
       // A bodyless row is one with no stored body, whatever its fp_version: --no-store-body and a
       // prune leave that build's own version (6) on it, not 0 (Neon U04).
+      // A schema-11 database is settled by this build's rules except for fingerprints (version 8):
+      // those are recomputed from every stored body, and its bodyless rows are kept as above. Its
+      // cost pass is not re-run: the rows it re-evaluated cannot be re-evaluated again from what it
+      // wrote, and a second pass would withdraw that build's own confirmations whose bodies are gone.
+      const keepSettledBodyless = `UPDATE turns SET fp_version = NULL WHERE fp_version IS NOT NULL AND (${HAS_STORED_BODY} OR explicit_key LIKE '${UNPROVEN_KEY_PREFIX}%');`;
       this.db.exec(
-        version === 10
-          ? `UPDATE turns SET fp_version = NULL WHERE fp_version IS NOT NULL AND (${HAS_STORED_BODY} OR explicit_key LIKE '${UNPROVEN_KEY_PREFIX}%');
-             UPDATE turns SET cost_version = NULL WHERE cost_version IS NOT NULL;`
-          : "UPDATE turns SET fp_version = NULL, cost_version = NULL WHERE fp_version IS NOT NULL OR cost_version IS NOT NULL;"
+        version === 11
+          ? keepSettledBodyless
+          : version === 10
+            ? `${keepSettledBodyless}
+               UPDATE turns SET cost_version = NULL WHERE cost_version IS NOT NULL;`
+            : "UPDATE turns SET fp_version = NULL, cost_version = NULL WHERE fp_version IS NOT NULL OR cost_version IS NOT NULL;"
       );
     }
     this.quarantineUnreadableRows();
@@ -949,7 +958,7 @@ export class KvStore {
     // withdrawn to a possible compaction (Astra R04, historical part). This build's own rows are
     // priced when recorded and only come back here after a schema reset, which re-confirms them while
     // their bodies are stored; one recorded without bodies would be withdrawn, so a later reset must
-    // leave settled rows out, as the reset to schema 11 leaves out settled bodyless keys.
+    // leave settled rows out, as the step from schema 11 to 12 leaves out the whole cost pass.
     // Astra B11-01: one whose requests this build reads as no compaction at all (a structural gap, or
     // no compaction shape) is an ordinary history change, rebuilt like a downgrade with the gaps found.
     const recheck = downgrade ? null : this.recheckConfirmation(r, diagnosis);

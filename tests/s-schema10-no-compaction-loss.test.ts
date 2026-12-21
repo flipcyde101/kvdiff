@@ -80,7 +80,7 @@ describe("schema 10: no compaction loss in stored rows", () => {
     const path = devDb("NONE", diag("NONE", { wastedUsd: 0, wastedTokens: 0 }));
     open(path).close();
     const db = new DatabaseSync(path);
-    expect((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(11);
+    expect((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(12);
     db.close();
   });
 

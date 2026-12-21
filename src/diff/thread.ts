@@ -30,8 +30,11 @@ export interface ConversationFingerprint {
 /**
  * Version of the fingerprint and history-hash algorithm. Stored per row (fp_version); a row written
  * by another version, or by an older build into a migrated database, is recomputed from its body.
+ * 8: a dropped injected key keeps a Responses `conversation` (Neon U01), both Gemini system
+ * instruction spellings are read (Neon U14), and a blank conversation id is hashed as given (Astra
+ * B11-03).
  */
-export const FINGERPRINT_VERSION = 7;
+export const FINGERPRINT_VERSION = 8;
 
 /**
  * Comparable history of a request:

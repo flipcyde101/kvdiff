@@ -53,7 +53,7 @@ describe("R10: an uncompared first turn stored at $0 by an earlier build", () =>
     expect(s.wasteUnknownTurnCount).toBe(1);
     expect(store.getLiveSessionSummary("p")).toEqual(s);
     const version = (store as unknown as { db: DatabaseSync }).db.prepare("PRAGMA user_version").get() as { user_version: number };
-    expect(version.user_version).toBe(11);
+    expect(version.user_version).toBe(12);
     store.close();
     const again = new KvStore(path);
     cleanups.push(() => again.close());
