@@ -114,7 +114,8 @@ describe("N21: --host needs a value that is an address", () => {
   });
 
   it("keeps the addresses that worked", () => {
-    for (const host of ["127.0.0.1", "0.0.0.0", "localhost", "::", "::1", "[::1]", "build-box.local", "192.168.1.20", "fe80::1%eth0"]) {
+    // A zoned address (fe80::1%eth0) never worked: every request was refused (Neon round 3 S11).
+    for (const host of ["127.0.0.1", "0.0.0.0", "localhost", "::", "::1", "[::1]", "build-box.local", "192.168.1.20", "fe80::1"]) {
       expect(parseArgs(["serve", "--host", host]).host).toBe(host);
     }
   });

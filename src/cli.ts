@@ -539,17 +539,24 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env):
 /**
  * --host: a host name or an IP address (IPv6 with or without brackets), never blank, a URL or a
  * host:port pair (N21). A blank host used to start a listener whose UI refused every request.
+ * S11 (round 3): never an IPv6 zone (`fe80::1%eth0`). No URL carries one as written: WHATWG URL
+ * parsers (browsers, Node's fetch, the SDKs) reject `http://[fe80::1%eth0]:4318`, and kvdiff's
+ * own Host and Origin checks read the header the same way, so every request was refused.
  */
 function parseHostOption(raw: string): string {
   const value = raw.trim();
   const bracketed = value.startsWith("[") && value.endsWith("]");
   const bare = bracketed ? value.slice(1, -1) : value;
-  // R07: brackets only around an IPv6 address, whose zone after "%" is a plain interface name or
-  // number. A name or IPv4 address in brackets, or URL characters in a zone, cannot be listened on.
-  const [address, zone, ...rest] = bare.split("%");
-  const valid = bare.includes(":")
-    ? isIPv6(address) && rest.length === 0 && (zone === undefined || /^[A-Za-z0-9._-]+$/.test(zone))
-    : !bracketed && /^[A-Za-z0-9._-]+$/.test(bare);
+  // R07: brackets only around an IPv6 address. A name or IPv4 address in brackets cannot be
+  // listened on.
+  const [address, ...zone] = bare.split("%");
+  if (bare.includes(":") && isIPv6(address) && zone.length > 0) {
+    throw new Error(
+      `Invalid --host ${JSON.stringify(raw)}: an IPv6 zone ("%${zone.join("%")}") cannot be used, because clients cannot reach a ` +
+        `zoned address by URL. Use the address without the zone, a global or loopback address (::1), or :: for every interface.`
+    );
+  }
+  const valid = bare.includes(":") ? isIPv6(bare) : !bracketed && /^[A-Za-z0-9._-]+$/.test(bare);
   if (!valid) {
     throw new Error(`Invalid --host ${JSON.stringify(raw)}: expected a host name or IP address, e.g. 127.0.0.1, localhost or ::1`);
   }

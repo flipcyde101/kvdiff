@@ -25,7 +25,8 @@ describe("R07: --host brackets and zones", () => {
     }
   );
 
-  it.each(["[::1]", "[::]", "::1", "fe80::1%eth0", "[fe80::1%eth0]", "fe80::1%12"])("keeps %s", (host) => {
+  // Neon round 3 S11: a zone is refused now (no URL can carry it); see r9-s11-host-zone.test.ts.
+  it.each(["[::1]", "[::]", "::1", "fe80::1"])("keeps %s", (host) => {
     expect(parseArgs(["serve", "--host", host]).host).toBe(host);
   });
 
