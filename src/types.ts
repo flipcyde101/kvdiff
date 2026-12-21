@@ -170,7 +170,8 @@ export type CompactionEvidenceGap =
  *   continues that conversation (a compaction's summary is new).
  * - not_compaction: against that turn the request is not structured like a compaction at all.
  * - evidence_incomplete: it is shaped like one, but a structural check failed (see evidenceGaps).
- * - not_judged: it was recorded without a diagnosis that could judge the candidate.
+ * - not_judged: it could not be judged: the candidate's request body, this turn's measured usage or a
+ *   diagnosis to judge it with was not available.
  */
 export type CompactionRejectionReason = "opener_sent_before" | "not_compaction" | "evidence_incomplete" | "not_judged";
 
@@ -206,7 +207,8 @@ export interface CompactionCandidateRejection {
  * compaction, nothing shows it is one, and the turn keeps ordinary miss accounting with the facts as
  * a note. Read wastedUsd, not the facts, to tell a measured zero from an unknown loss.
  * With predecessorTurnIndex set the turn was not compared with that turn at all: it is only a
- * possible predecessor (no conversation identity links them), so the facts are a note, nothing is
+ * possible predecessor (no conversation identity links them, or their histories under one identity
+ * do not form one chain: B8-05), so the facts are a note, nothing is
  * counted, and on a turn with no other comparison (FIRST_TURN) the loss is unmeasured (wastedUsd null).
  */
 export interface CompactionFacts {
@@ -265,7 +267,9 @@ export interface CompactionFacts {
   evidenceGaps?: CompactionEvidenceGap[];
   /**
    * Set only on a note about a possible predecessor (evidenceGaps is ["baseline_not_proven"]): the
-   * turn this request may be a compaction of. The request was not compared with it (see
+   * turn this request may be a compaction of, whose link to it could not be proved, because no
+   * conversation identity links the two requests or because their histories do not form one chain
+   * under the same identity (Astra B8-05). The request was not compared with it (see
    * CacheDiagnosis.prevTurnIndex for the comparison, if any), messagesBefore and replacedMessages
    * describe that turn, and prefixService is absent.
    */

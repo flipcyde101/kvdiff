@@ -141,7 +141,11 @@ describe("a rejected compaction candidate is recorded on the turn", () => {
       compactionRejectedNote({ compactionCandidateRejected: { candidateTurnIndex: 7, link: "predecessor", reason } })?.detail;
     expect(note("opener_sent_before")).toMatch(/an earlier turn starts with this request's first message, so it continues that conversation/);
     expect(note("not_compaction")).toMatch(/compared with turn #7, the request is not structured like a compaction/);
-    expect(note("not_judged")).toMatch(/recorded without a diagnosis that could judge it/);
+    // Neon S17: cause-neutral, since a missing body or unmeasured usage leaves it unjudged too.
+    expect(note("not_judged")).toMatch(
+      /it could not be judged: that turn's request body, this turn's measured usage or a diagnosis to judge it with was not available\./
+    );
+    expect(note("not_judged")).not.toMatch(/recorded without a diagnosis/);
     expect(compactionRejectedNote({})).toBeNull();
     // Astra 8A05: only a judged answer says "not a compaction"; an unjudged or incomplete one is neutral.
     const title = (reason: "opener_sent_before" | "not_compaction" | "not_judged" | "evidence_incomplete") =>

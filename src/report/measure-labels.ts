@@ -266,7 +266,8 @@ export function compactionRejectedNote(
       : r.reason === "not_compaction"
         ? `compared with ${n}, the request is not structured like a compaction.`
         : r.reason === "not_judged"
-          ? "it was recorded without a diagnosis that could judge it."
+          ? // Cause-neutral (Neon S17): a body that is not stored or unmeasured usage leaves it unjudged too.
+            "it could not be judged: that turn's request body, this turn's measured usage or a diagnosis to judge it with was not available."
           : `the request is shaped like a compaction of it, but the evidence is missing` +
             `${evidenceGapsText(r.evidenceGaps) ? ` (${evidenceGapsText(r.evidenceGaps)})` : ""}.`;
   return {
