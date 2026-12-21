@@ -1015,12 +1015,16 @@ export function evaluateCiGates(
   }
   if (opts.failOnCompaction) {
     // Astra 8A03 (round 11): only the session's own turns count, each recorded turn (row) once.
-    const own = turns?.filter((t) => typeof summary?.id !== "string" || t.sessionId === summary.id);
+    // Neon V15: deduplicated once, so the coverage count and the possible compactions agree.
+    const own =
+      turns === undefined
+        ? undefined
+        : [...new Map(turns.filter((t) => typeof summary?.id !== "string" || t.sessionId === summary.id).map((t) => [t.id, t])).values()];
     const possible = possibleCompactionTurns(own ?? []);
     // 8A03: without the turns no possible compaction can be seen, so a pass would prove nothing.
     // Round 9: the same for a list that misses some of the recorded turns.
     if (summary && summary.turnCount > 0 && summary.compactionCount === 0) {
-      const supplied = own === undefined ? null : new Set(own.map((t) => t.id)).size;
+      const supplied = own === undefined ? null : own.length;
       if (supplied === null) {
         insufficient.push("--fail-on-compaction cannot be checked: the session's turns were not supplied");
       } else if (supplied < summary.turnCount) {
