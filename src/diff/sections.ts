@@ -118,6 +118,11 @@ function leadingSystemCount(arr: unknown): number {
 }
 
 /** A Responses API continuation: a non-empty previous_response_id. */
+/** A completion prompt (text or token ids), as opposed to a Responses stored-prompt reference. */
+function isRawPrompt(v: unknown): boolean {
+  return typeof v === "string" || Array.isArray(v);
+}
+
 function continuesResponse(obj: Record<string, unknown>): boolean {
   return typeof obj.previous_response_id === "string" && obj.previous_response_id.length > 0;
 }
@@ -164,13 +169,18 @@ function cacheSections(
     return sections;
   }
 
-  if ("input" in currObj || "instructions" in currObj || "input" in prevObj || "instructions" in prevObj) {
+  const responses =
+    "input" in currObj || "instructions" in currObj || "input" in prevObj || "instructions" in prevObj ||
+    continuesResponse(prevObj) || continuesResponse(currObj);
+  if (responses) {
     const sections: Section[] = [{ type: "fixed", section: "system", path: ["instructions"] }];
     // With previous_response_id the server keeps the earlier input items, leading system and
     // developer items included, and the body carries only new ones: when either request is such a
     // continuation their `input` arrays are not two versions of one history, so only
     // `instructions` and `tools`, which every request sends in full, are compared (N11).
     if (continuesResponse(prevObj) || continuesResponse(currObj)) {
+      // A stored prompt template (`prompt: { id }`) renders in front of the input, like instructions (V18).
+      if (!isRawPrompt(prevObj.prompt) && !isRawPrompt(currObj.prompt)) sections.push({ type: "fixed", section: "system", path: ["prompt"] });
       sections.push({ type: "fixed", section: "tools", path: ["tools"] });
       return sections;
     }

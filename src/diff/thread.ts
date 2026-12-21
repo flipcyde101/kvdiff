@@ -309,7 +309,9 @@ export function extractConversationFingerprint(
     return { explicitKey, firstUserHash, systemHash, messageCount: nonSys.length, history };
   }
 
-  if ("input" in parsed || "instructions" in parsed) {
+  // A continuation may send neither input nor instructions (a stored prompt, Neon V18).
+  const continues = typeof parsed.previous_response_id === "string" && parsed.previous_response_id.length > 0;
+  if ("input" in parsed || "instructions" in parsed || continues) {
     const input = parsed.input;
     const sysParts: unknown[] = [];
     if (parsed.instructions !== undefined) {

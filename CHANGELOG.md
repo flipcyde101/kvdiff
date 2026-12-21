@@ -126,6 +126,7 @@ All notable changes to kvdiff are recorded here. The format follows [Keep a Chan
 - Re-evaluating a compaction an earlier development build confirmed, whose requests this release finds are not structured as one, applies the ordinary healthy-hit rule. A turn that read its baseline's prompt from cache, or fell short by less than the tolerated margin, is a cache hit with a measured $0 instead of a history change (one token short used to count a one-token loss). A turn past the margin is still an ordinary history change with its rebuilt loss.
 - `--fail-on-compaction` counts a recorded turn supplied twice as one possible compaction, as its coverage check already did, instead of reporting it twice ("turns 5, 5").
 - A buffered Gemini `streamGenerateContent` response (a JSON array without `alt=sse`) keeps its `responseId`, as the server-sent-events form of the same response already did.
+- A Responses continuation that sends a stored prompt (`prompt: {"id": ...}`) with neither `input` nor `instructions` keeps its `previous_response_id`, so it is compared with its parent, or has an unknown loss when the parent was not recorded, instead of being a measured $0 first turn. A change of stored prompt between such requests is located as a system change, not as a raw completion prompt.
 
 ### Known limitations
 
