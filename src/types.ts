@@ -235,7 +235,10 @@ export interface CompactionFacts {
    * prompt, kept items); absent on rows recorded before this field existed.
    * - served: the kept part's token bound from its bytes is known and above 0, the baseline reported
    *   prompt tokens, the cache reads reach the smaller of the two (Neon S04), and that bound and the
-   *   new items' bytes together can hold the measured prompt (Astra R04).
+   *   new items' bytes together can hold the measured prompt (Astra R04). That last check is left
+   *   out when the new items carry content their bytes do not bound (media, a file reference,
+   *   encrypted reasoning: CompactionShape.opaqueNewContent), since their size cannot contradict the
+   *   counts (Astra B10-06).
    * - unknown: that cannot be shown from the counts, nothing kept included. Never a reason to count
    *   a loss, and never a confirmation.
    */
