@@ -391,16 +391,20 @@ export function reconcileCacheWriteSplit(
   usage: Pick<TokenUsage, "cacheWriteTokens" | "cacheWrite5mTokens" | "cacheWrite1hTokens">,
   defaultTo1h = false
 ): { write5mTokens: number; write1hTokens: number; reasons: CostUncertaintyReason[] } {
-  const total = Math.max(0, usage.cacheWriteTokens || 0);
-  const has5m = usage.cacheWrite5mTokens !== undefined;
-  const has1h = usage.cacheWrite1hTokens !== undefined;
+  // A NaN, infinite or negative counter is no count: absent, not 0 (Neon T10).
+  const count = (v: number | undefined): number | undefined => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined);
+  const total = count(usage.cacheWriteTokens) ?? 0;
+  const b5 = count(usage.cacheWrite5mTokens);
+  const b1 = count(usage.cacheWrite1hTokens);
+  const has5m = b5 !== undefined;
+  const has1h = b1 !== undefined;
   if (!has5m && !has1h) {
     return defaultTo1h
       ? { write5mTokens: 0, write1hTokens: total, reasons: [] }
       : { write5mTokens: total, write1hTokens: 0, reasons: [] };
   }
-  const w5 = Math.max(0, usage.cacheWrite5mTokens ?? 0);
-  const w1 = Math.max(0, usage.cacheWrite1hTokens ?? 0);
+  const w5 = b5 ?? 0;
+  const w1 = b1 ?? 0;
   const sum = w5 + w1;
   if (sum > total) {
     return { write5mTokens: w5, write1hTokens: w1, reasons: ["CACHE_WRITE_SPLIT_ABOVE_TOTAL"] };
@@ -441,19 +445,23 @@ export interface CostEstimate {
   outputCostUsd: number;
 }
 
-/** The usage with every token counter a finite count, zero or more. */
+/** Counters every usage has: an invalid one is a 0. */
+const REQUIRED_COUNTERS = ["inputTokens", "cacheReadTokens", "cacheWriteTokens", "outputTokens", "totalPromptTokens"] as const;
+/** Counters a provider may leave out: an invalid one is absent, as if not reported (Neon T10). */
+const OPTIONAL_COUNTERS = ["cacheWrite5mTokens", "cacheWrite1hTokens", "toolUsePromptTokens", "effectivePromptTokens"] as const;
+
+/**
+ * The usage with every token counter a finite count, zero or more. An invalid optional counter is
+ * removed, not set to 0: a TTL bucket read as 0 would make the other bucket the inferred remainder
+ * and bill every write at the opposite lifetime (Neon T10).
+ */
 function nonNegativeUsage(usage: TokenUsage): TokenUsage {
-  const keys = [
-    "inputTokens", "cacheReadTokens", "cacheWriteTokens", "cacheWrite5mTokens", "cacheWrite1hTokens",
-    "outputTokens", "totalPromptTokens", "toolUsePromptTokens", "effectivePromptTokens",
-  ] as const;
   // NaN and infinities are no counts either (Neon S14): `v < 0` is false for both.
   const bad = (v: unknown): boolean => typeof v === "number" && (!Number.isFinite(v) || v < 0);
-  if (!keys.some((k) => bad(usage[k]))) return usage;
+  if (![...REQUIRED_COUNTERS, ...OPTIONAL_COUNTERS].some((k) => bad(usage[k]))) return usage;
   const out: TokenUsage = { ...usage };
-  for (const k of keys) {
-    if (bad(out[k])) (out as unknown as Record<string, number>)[k] = 0;
-  }
+  for (const k of REQUIRED_COUNTERS) if (bad(out[k])) out[k] = 0;
+  for (const k of OPTIONAL_COUNTERS) if (bad(out[k])) delete out[k];
   return out;
 }
 

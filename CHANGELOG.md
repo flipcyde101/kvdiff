@@ -105,6 +105,7 @@ All notable changes to kvdiff are recorded here. The format follows [Keep a Chan
 - A generation the provider did not complete no longer keeps a compaction note's claims. Whatever the turn's kind, the note's kept-part service is `unknown` with no re-cache, a confirmed compaction downgraded for it loses its `attribution`, and a hit's "no loss is recorded" wording is replaced, since the loss of such a turn is unknown.
 - Content a provider holds or renders by something other than its bytes (assistant audio, encrypted reasoning, media, file references) is recognized only where the provider defines it. A tool schema property or a tool call argument named `audio`, `url` or `inlineData` is plain text, so it no longer removes the kept part's bound and with it a compaction's confirmation.
 - An Anthropic `cache_control` breakpoint inside a `tool_result`'s content blocks counts for the cache lifetime: a `ttl: "1h"` there prices cache writes at the 1-hour rate and sets the 1-hour expiry, and a request whose only breakpoint sits there writes a cache, so `TTL_EXPIRED` is still detected after it.
+- An invalid optional token counter (NaN, infinite or negative), such as one cache-write TTL bucket, is treated as not reported rather than as 0, so the other bucket is no longer inferred as the whole write and priced at the opposite lifetime. The prompt size every rate uses is always a finite number.
 
 ### Known limitations
 

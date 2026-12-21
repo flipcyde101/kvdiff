@@ -29,15 +29,14 @@ export function usageCounters(u: TokenUsage): UsageCounters {
  * (see estimateCost), so every rate uses it too (N05). The reported total stays in totalPromptTokens.
  */
 export function effectivePromptTokens(u: TokenUsage): number {
-  if (typeof u.effectivePromptTokens === "number" && u.effectivePromptTokens > 0) return u.effectivePromptTokens;
-  const input = Math.max(0, u.inputTokens || 0);
-  const read = Math.max(0, u.cacheReadTokens || 0);
-  const total = Math.max(0, u.cacheWriteTokens || 0);
-  const reported = u.totalPromptTokens > 0 ? u.totalPromptTokens : input + read + total;
-  const split =
-    u.cacheWrite5mTokens !== undefined || u.cacheWrite1hTokens !== undefined
-      ? Math.max(0, u.cacheWrite5mTokens ?? 0) + Math.max(0, u.cacheWrite1hTokens ?? 0)
-      : 0;
+  // A NaN, infinite or negative counter is no count, so the size is always finite (Neon T10).
+  const count = (v: number | undefined): number => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0);
+  if (count(u.effectivePromptTokens) > 0) return u.effectivePromptTokens!;
+  const input = count(u.inputTokens);
+  const read = count(u.cacheReadTokens);
+  const total = count(u.cacheWriteTokens);
+  const reported = count(u.totalPromptTokens) > 0 ? u.totalPromptTokens : input + read + total;
+  const split = count(u.cacheWrite5mTokens) + count(u.cacheWrite1hTokens);
   return Math.max(reported, input + read + Math.max(total, split));
 }
 
