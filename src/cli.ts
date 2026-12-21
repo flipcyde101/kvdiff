@@ -276,7 +276,8 @@ Options:
   --json                          Machine-readable JSON output (sessions, report, prune, audit-logs)
   --format <fmt>                  For report: text (default), md, html, or json (same as --json)
   --out <file>                    For report --format md|html: write to <file> (Markdown otherwise goes
-                                  to stdout; HTML defaults to ./kvdiff-report-<session>.html)
+                                  to stdout; HTML defaults to ./kvdiff-report-<session>.html); a folder
+                                  is an error (write_failed, EISDIR)
   --force                         For report --format md|html: overwrite an existing --out file
   --include-excerpts              For report --format md|html: add raw before/after prompt excerpts
                                   at every break (clipped to 400 characters, NOT scrubbed; the report

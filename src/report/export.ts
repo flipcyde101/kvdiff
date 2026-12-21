@@ -41,6 +41,7 @@ import {
   lstatSync,
   openSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeSync,
 } from "node:fs";
@@ -151,6 +152,15 @@ const ABSENT = new Set(["ENOENT", "ENOTDIR"]);
  * absence is "no"; any other inspection failure (EIO, EACCES, ...) is thrown, so it is reported as
  * the write_failed it is instead of a location without hard links.
  */
+/** An existing folder at `path`; any other answer (absent, a file, unreadable) is left to the write. */
+function isFolder(path: string): boolean {
+  try {
+    return statSync(path, { throwIfNoEntry: false })?.isDirectory() === true;
+  } catch {
+    return false;
+  }
+}
+
 function pathTaken(io: ShareExportIo, path: string): boolean {
   try {
     // Called on its adapter: a stateful adapter's inspect may read `this` (Astra 10A01).
@@ -268,6 +278,15 @@ export function exportShareReport(
         ? resolve(opts.cwd ?? process.cwd(), defaultShareFileName(report.session.id, "html"))
         : null;
   if (target === null) return { ...base, path: null };
+  // Neon V14: a path that names a folder (a trailing separator, which resolving drops, or an existing
+  // folder) is refused before anything is written, not published as a file beside or in place of it.
+  const trailing = process.platform === "win32" ? /[\\/]$/ : /\/$/;
+  if ((opts.outPath !== undefined && trailing.test(opts.outPath)) || isFolder(target)) {
+    throw new ShareReportError("write_failed", `Could not write ${target}: --out names a folder, not a file. Nothing was written.`, {
+      path: target,
+      errno: "EISDIR",
+    });
+  }
 
   const io = opts.io ?? defaultShareExportIo;
   // The temp file this call owns until it is published by rename (then the name is no longer ours).

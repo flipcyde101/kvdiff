@@ -128,6 +128,7 @@ All notable changes to kvdiff are recorded here. The format follows [Keep a Chan
 - A buffered Gemini `streamGenerateContent` response (a JSON array without `alt=sse`) keeps its `responseId`, as the server-sent-events form of the same response already did.
 - A Responses continuation that sends a stored prompt (`prompt: {"id": ...}`) with neither `input` nor `instructions` keeps its `previous_response_id`, so it is compared with its parent, or has an unknown loss when the parent was not recorded, instead of being a measured $0 first turn. A change of stored prompt between such requests is located as a system change, not as a raw completion prompt.
 - Re-evaluating an older database keeps a turn on a local model named with an `ollama/`, `local/` or `vllm/` prefix under another provider as local inference ($0), as live pricing does, instead of making it unmeasured or legacy when its usage is incomplete.
+- `kvdiff report --out` that names a folder (an existing folder such as `.`, or a path ending in a separator such as `reports/`) is refused with `write_failed` (`errno` `EISDIR`) before anything is written. A trailing separator used to be dropped, writing a file named `reports`; an existing folder left a temporary file in its parent and was reported as `output_exists` with advice to pass `--force`.
 
 ### Known limitations
 
