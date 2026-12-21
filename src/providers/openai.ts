@@ -1,5 +1,5 @@
 import type { TokenUsage } from "../types.js";
-import { errorLabel, type StreamOutcome, type UsageAccumulator } from "./anthropic.js";
+import { errorLabel, isCount, type StreamOutcome, type UsageAccumulator } from "./anthropic.js";
 
 function asRecord(v: unknown): Record<string, unknown> | null {
   return v !== null && typeof v === "object" && !Array.isArray(v)
@@ -8,12 +8,11 @@ function asRecord(v: unknown): Record<string, unknown> | null {
 }
 
 function num(v: unknown): number {
-  return typeof v === "number" && Number.isFinite(v) ? v : 0;
+  return isCount(v) ? v : 0;
 }
 
-function isFiniteNum(v: unknown): v is number {
-  return typeof v === "number" && Number.isFinite(v);
-}
+/** A counter (see isCount): a negative or non-finite one is unreported (Neon U07). */
+const isFiniteNum = isCount;
 
 export function createOpenAiUsageAccumulator(): UsageAccumulator {
   let totalPrompt = 0;

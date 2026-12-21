@@ -53,6 +53,14 @@ export function errorLabel(...candidates: unknown[]): string {
   return "error";
 }
 
+/**
+ * A token counter: finite and not below zero. Anything else (a gateway's -500, NaN) is no count, so
+ * the field is unreported and the turn unmeasured, never a measured negative (Neon U07).
+ */
+export function isCount(v: unknown): v is number {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0;
+}
+
 export function createAnthropicUsageAccumulator(): UsageAccumulator {
   let inputTokens = 0;
   let cacheReadTokens = 0;
@@ -72,25 +80,25 @@ export function createAnthropicUsageAccumulator(): UsageAccumulator {
 
   const applyUsage = (u: AnthropicUsageShape | null | undefined): void => {
     if (!u) return;
-    if (typeof u.input_tokens === "number") {
+    if (isCount(u.input_tokens)) {
       inputTokens = u.input_tokens;
       sawInput = true;
     }
-    if (typeof u.cache_read_input_tokens === "number") {
+    if (isCount(u.cache_read_input_tokens)) {
       cacheReadTokens = u.cache_read_input_tokens;
       sawCacheRead = true;
     }
-    if (typeof u.cache_creation_input_tokens === "number") {
+    if (isCount(u.cache_creation_input_tokens)) {
       cacheWriteTokens = u.cache_creation_input_tokens;
       sawWriteAggregate = true;
     }
     const cc = asRecord(u.cache_creation) as AnthropicCacheCreationShape | null;
     if (cc) {
-      if (typeof cc.ephemeral_5m_input_tokens === "number") {
+      if (isCount(cc.ephemeral_5m_input_tokens)) {
         cacheWrite5mTokens = cc.ephemeral_5m_input_tokens;
         saw5m = true;
       }
-      if (typeof cc.ephemeral_1h_input_tokens === "number") {
+      if (isCount(cc.ephemeral_1h_input_tokens)) {
         cacheWrite1hTokens = cc.ephemeral_1h_input_tokens;
         saw1h = true;
       }
@@ -98,7 +106,7 @@ export function createAnthropicUsageAccumulator(): UsageAccumulator {
         cacheWriteTokens = (cacheWrite5mTokens ?? 0) + (cacheWrite1hTokens ?? 0);
       }
     }
-    if (typeof u.output_tokens === "number") {
+    if (isCount(u.output_tokens)) {
       outputTokens = Math.max(outputTokens, u.output_tokens);
       sawOutput = true;
     }

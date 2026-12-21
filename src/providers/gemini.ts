@@ -1,5 +1,5 @@
 import type { TokenUsage, UsageConflict } from "../types.js";
-import { errorLabel, type StreamOutcome, type UsageAccumulator } from "./anthropic.js";
+import { errorLabel, isCount, type StreamOutcome, type UsageAccumulator } from "./anthropic.js";
 
 function asRecord(v: unknown): Record<string, unknown> | null {
   return v !== null && typeof v === "object" && !Array.isArray(v)
@@ -8,12 +8,11 @@ function asRecord(v: unknown): Record<string, unknown> | null {
 }
 
 function num(v: unknown): number {
-  return typeof v === "number" && Number.isFinite(v) ? v : 0;
+  return isCount(v) ? v : 0;
 }
 
-function isFiniteNum(v: unknown): v is number {
-  return typeof v === "number" && Number.isFinite(v);
-}
+/** A counter (see isCount): a negative or non-finite one is unreported (Neon U07). */
+const isFiniteNum = isCount;
 
 /**
  * The model part of a Gemini route, as the proxy records generations (GENERATION_ROUTES.gemini in
@@ -133,9 +132,15 @@ export function createGeminiUsageAccumulator(): UsageAccumulator {
         }
       } else if (sawPrompt && totalTokens !== undefined) {
         // No candidates count (an empty or blocked answer, or thoughts only): output, thoughts
-        // included, is what the total leaves over.
-        sawOutput = true;
-        outputTokens = Math.max(thoughtsTokens, totalTokens - totalPrompt - toolUsePromptTokens);
+        // included, is what the total leaves over. A total too small to hold the prompt and the
+        // thoughts explains nothing (Neon U07, as above).
+        const leftOver = totalTokens - totalPrompt - toolUsePromptTokens;
+        if (leftOver < thoughtsTokens) {
+          conflict = { code: "TOTAL_TOKENS_UNEXPLAINED", reported: totalTokens, used: totalPrompt + toolUsePromptTokens + thoughtsTokens };
+        } else {
+          sawOutput = true;
+          outputTokens = leftOver;
+        }
       }
       // Thoughts alone with no total: the candidates part is unknown, so output stays unreported.
       // Gemini omits cachedContentTokenCount when nothing came from cache, so a reported prompt
