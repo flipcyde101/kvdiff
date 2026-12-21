@@ -123,7 +123,11 @@ export function createGeminiUsageAccumulator(): UsageAccumulator {
       return { terminal: terminal && providerError === null, providerError };
     },
     finish(): TokenUsage {
-      const inputTokens = Math.max(0, totalPrompt - cacheRead);
+      // Neon V05: reads larger than the whole prompt contradict it; neither is a measurement.
+      const readAbovePrompt = sawPrompt && !badPrompt && cacheRead > totalPrompt;
+      const readsReported = cacheRead;
+      const reads = readAbovePrompt ? totalPrompt : cacheRead;
+      const inputTokens = Math.max(0, totalPrompt - reads);
       // Gemini bills thoughtsTokenCount at the output token rate outside candidatesTokenCount.
       // totalTokenCount = prompt + tool-use prompt + candidates + thoughts.
       let outputTokens = 0;
@@ -158,10 +162,10 @@ export function createGeminiUsageAccumulator(): UsageAccumulator {
       // also reports the cache read, unless it sent an invalid one (Neon V04); there is no separate
       // cache-write counter.
       const promptOk = sawPrompt && !badPrompt;
-      const reported = { prompt: promptOk, cacheRead: promptOk && !badCacheRead, cacheWrite: true, output: sawOutput && !badOutput };
+      const reported = { prompt: promptOk, cacheRead: promptOk && !badCacheRead && !readAbovePrompt, cacheWrite: true, output: sawOutput && !badOutput };
       const result: TokenUsage = {
         inputTokens,
-        cacheReadTokens: cacheRead,
+        cacheReadTokens: reads,
         cacheWriteTokens: 0,
         outputTokens,
         totalPromptTokens: totalPrompt,
@@ -173,7 +177,10 @@ export function createGeminiUsageAccumulator(): UsageAccumulator {
       if (sawToolUse) result.toolUsePromptTokens = toolUsePromptTokens;
       // Gemini reports no cache-write counter; writes are billed inside the prompt tokens.
       result.cacheWriteImplied = true;
-      if (conflict) result.conflicts = [conflict];
+      const conflicts: UsageConflict[] = [];
+      if (readAbovePrompt) conflicts.push({ code: "CACHE_READ_ABOVE_PROMPT", reported: readsReported, used: totalPrompt });
+      if (conflict) conflicts.push(conflict);
+      if (conflicts.length > 0) result.conflicts = conflicts;
       return result;
     },
   };

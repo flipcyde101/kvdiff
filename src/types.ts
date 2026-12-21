@@ -90,9 +90,12 @@ export interface TokenUsage {
  *   unreported, so the price and the cache measurement are unavailable.
  * - TOTAL_TOKENS_UNEXPLAINED: a total the reported categories do not add up to (Gemini); used is
  *   the sum of the categories, and the output counter is unreported, so the price is unavailable.
+ * - CACHE_READ_ABOVE_PROMPT: a cache-read count larger than the whole prompt (Gemini, OpenAI,
+ *   llama.cpp); the reads are capped at the prompt and the cache-read counter is unreported, so the
+ *   price and the cache measurement are unavailable (Neon V05).
  */
 export interface UsageConflict {
-  code: "CACHE_WRITE_ABOVE_PROMPT" | "TOTAL_TOKENS_UNEXPLAINED";
+  code: "CACHE_WRITE_ABOVE_PROMPT" | "TOTAL_TOKENS_UNEXPLAINED" | "CACHE_READ_ABOVE_PROMPT";
   reported: number;
   used: number;
 }

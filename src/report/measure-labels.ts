@@ -312,6 +312,7 @@ export function messageCountsText(c: Pick<CompactionFacts, "messagesBefore" | "m
 export const USAGE_CONFLICT_LABEL: Record<UsageConflict["code"], string> = {
   CACHE_WRITE_ABOVE_PROMPT: "cache-write count above the prompt left after cache reads",
   TOTAL_TOKENS_UNEXPLAINED: "total tokens not explained by the reported categories",
+  CACHE_READ_ABOVE_PROMPT: "cache-read count above the prompt",
 };
 
 /**

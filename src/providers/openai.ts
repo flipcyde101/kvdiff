@@ -1,4 +1,4 @@
-import type { TokenUsage } from "../types.js";
+import type { TokenUsage, UsageConflict } from "../types.js";
 import { errorLabel, isCount, isInvalidCount, type StreamOutcome, type UsageAccumulator } from "./anthropic.js";
 
 function asRecord(v: unknown): Record<string, unknown> | null {
@@ -173,20 +173,24 @@ export function createOpenAiUsageAccumulator(): UsageAccumulator {
         sawPrompt = true;
         totalPrompt = cacheN + promptEvalTokens;
       }
-      const writes = Math.min(cacheWrite, Math.max(0, totalPrompt - cacheRead));
-      const inputTokens = Math.max(0, totalPrompt - cacheRead - writes);
+      // Neon V05: reads larger than the whole prompt contradict it; neither is a measurement.
+      const readAbovePrompt = sawPrompt && !badPrompt && cacheRead > totalPrompt;
+      const readsReported = cacheRead;
+      const reads = readAbovePrompt ? totalPrompt : cacheRead;
+      const writes = Math.min(cacheWrite, Math.max(0, totalPrompt - reads));
+      const inputTokens = Math.max(0, totalPrompt - reads - writes);
       // Without a write count, writes are inside the prompt tokens (implied, never a gap); a model
       // with a write premium is then priced with CACHE_WRITE_UNREPORTED (see estimateCost).
       // An invalid write count is neither a count nor a sign that writes are implied (Neon V04).
       const reported = {
         prompt: sawPrompt && !badPrompt,
-        cacheRead: sawCacheRead && !badCacheRead,
+        cacheRead: sawCacheRead && !badCacheRead && !readAbovePrompt,
         cacheWrite: !badCacheWrite,
         output: sawOutput && !badOutput,
       };
       const result: TokenUsage = {
         inputTokens,
-        cacheReadTokens: cacheRead,
+        cacheReadTokens: reads,
         cacheWriteTokens: writes,
         outputTokens,
         totalPromptTokens: totalPrompt,
@@ -197,11 +201,14 @@ export function createOpenAiUsageAccumulator(): UsageAccumulator {
       // An explicit write count larger than the prompt left after reads cannot all be writes, and
       // which counter is wrong is unknown: keep both values, and treat the write counter as
       // unreported so neither the price nor the cache measurement is stated as exact (R11).
-      if (sawCacheWrite && cacheWrite > writes) {
-        result.conflicts = [{ code: "CACHE_WRITE_ABOVE_PROMPT", reported: cacheWrite, used: writes }];
+      const conflicts: UsageConflict[] = [];
+      if (readAbovePrompt) conflicts.push({ code: "CACHE_READ_ABOVE_PROMPT", reported: readsReported, used: totalPrompt });
+      if (sawCacheWrite && cacheWrite > writes && !readAbovePrompt) {
+        conflicts.push({ code: "CACHE_WRITE_ABOVE_PROMPT", reported: cacheWrite, used: writes });
         result.reported = { ...reported, cacheWrite: false };
         result.usageAvailable = false;
       }
+      if (conflicts.length > 0) result.conflicts = conflicts;
       if (reasoningTokens !== undefined) result.reasoningTokens = reasoningTokens;
       if (promptMs !== undefined) result.promptMs = promptMs;
       if (promptEvalTokens !== undefined) result.promptEvalTokens = promptEvalTokens;
