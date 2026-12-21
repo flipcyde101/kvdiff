@@ -423,9 +423,9 @@ function breakQualifiers(t: TurnSummary): string[] {
   if (possible) {
     const counts = messageCountsText(possible);
     const gaps = evidenceGapsText(possible.evidenceGaps);
-    out.push(
-      `possible compaction${counts ? ` (${counts})` : ""}, evidence partial${gaps ? `: ${gaps}` : ""}; counted as an ordinary miss`
-    );
+    // An incomplete generation is listed but not counted (see above), so it was not counted as a miss.
+    const accounting = isIncomplete(t) ? "not an expected re-cache" : "counted as an ordinary miss";
+    out.push(`possible compaction${counts ? ` (${counts})` : ""}, evidence partial${gaps ? `: ${gaps}` : ""}; ${accounting}`);
   }
   const assumed = costUncertainNote(t.costUncertainReasons);
   if (assumed) out.push(assumed);

@@ -86,19 +86,24 @@ export function turnTags(t: TurnSummary): Array<{ text: string; tone: TurnTagTon
 export const POSSIBLE_COMPACTION_LABEL = "Possible compaction";
 
 /**
- * An ordinary turn whose history is shaped like a compaction but whose evidence is partial. The
- * turn keeps its miss accounting; a confirmed compaction (COMPACTED) has no such note.
+ * A turn whose history is shaped like a compaction but whose evidence is partial; a confirmed
+ * compaction (COMPACTED) has no such note. The last sentence is the turn's own accounting: only a
+ * turn that counts as a break was counted as a miss. A cache hit, a turn with no comparison and an
+ * incomplete generation can carry the same note, and count none.
  */
-export function possibleCompactionNote(d: TurnSummary["diagnosis"]): { title: string; detail: string } | null {
-  const c = possibleCompactionFacts(d);
+export function possibleCompactionNote(t: TurnSummary): { title: string; detail: string } | null {
+  const c = possibleCompactionFacts(t.diagnosis);
   if (!c) return null;
   const counts = messageCountsText(c);
   const gaps = evidenceGapsText(c.evidenceGaps);
+  const accounting = isBreakTurn(t)
+    ? "kvdiff counts it as an ordinary miss, not an expected re-cache."
+    : "kvdiff does not treat it as an expected re-cache, and counts no miss on this turn.";
   return {
     title: POSSIBLE_COMPACTION_LABEL,
     detail:
       `The history is shaped like a context compaction${counts ? ` (${counts})` : ""}, but the evidence is partial` +
-      `${gaps ? `: ${gaps}` : ""}. kvdiff counts it as an ordinary miss, not an expected re-cache.`,
+      `${gaps ? `: ${gaps}` : ""}. ${accounting}`,
   };
 }
 

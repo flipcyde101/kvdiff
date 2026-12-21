@@ -11,7 +11,7 @@ import { confirmed, conflictUsage, possible, turn } from "./helpers/field-fixtur
 
 describe("UI: possible compaction", () => {
   it("an ordinary miss with partial evidence gets a possible-compaction note naming the gaps", () => {
-    const note = possibleCompactionNote(turn(5, { compaction: possible }).diagnosis);
+    const note = possibleCompactionNote(turn(5, { compaction: possible }));
     expect(note?.title).toBe("Possible compaction");
     expect(note?.detail).toContain("12 → 4 messages");
     expect(note?.detail).toContain("no compaction summary marker");
@@ -22,13 +22,13 @@ describe("UI: possible compaction", () => {
 
   it("a confirmed compaction has no possible note and keeps its tags", () => {
     const t = turn(17, { kind: "COMPACTED", compaction: confirmed });
-    expect(possibleCompactionNote(t.diagnosis)).toBeNull();
+    expect(possibleCompactionNote(t)).toBeNull();
     expect(turnTags(t).map((x) => x.text)).toEqual(["Context compacted"]);
   });
 
   it("an older downgraded compaction (no confidence set before 0.2) still reads as possible on a miss", () => {
     const legacy = { ...possible, confidence: undefined, uncachedTokens: undefined, newContentTokens: undefined, evidenceGaps: undefined };
-    expect(possibleCompactionNote(turn(5, { compaction: legacy }).diagnosis)?.detail).toContain("evidence is partial");
+    expect(possibleCompactionNote(turn(5, { compaction: legacy }))?.detail).toContain("evidence is partial");
   });
 });
 

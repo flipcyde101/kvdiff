@@ -48,8 +48,8 @@ export function DiffInspector({ turn }: Props) {
   const hit = inspectorHitText(turn);
   const cost = turnCostLabel(turn);
   const compaction = d.kind === "COMPACTED" ? d.compaction : undefined;
-  // An ordinary miss shaped like a compaction, with partial evidence: a note, not an expected re-cache.
-  const possible = possibleCompactionNote(d);
+  // A turn shaped like a compaction, with partial evidence: a note, not an expected re-cache.
+  const possible = possibleCompactionNote(turn);
   const possibleFacts = possibleCompactionFacts(d);
   const conflict = usageConflictNote(turn.usage);
   const loss = turnLossLabel(turn);
