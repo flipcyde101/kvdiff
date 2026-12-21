@@ -201,9 +201,9 @@ export interface CompactionCandidateRejection {
  * kvdiff counts no miss on a compaction (owner decision for 0.2.0). With no gaps, or only
  * baseline_not_proven, the structure is an agent's own compaction that is not confirmed: a possible
  * compaction. Nothing is counted for it, for the kept part, the summary and what follows alike, and
- * its loss is not measured (kind NONE, wastedTokens 0, wastedUsd null), except on a healthy hit (no
- * more uncached than the ordinary margin), which records a measured zero (kind NONE, wastedTokens 0,
- * wastedUsd 0) like any hit (B8-06). With a structural gap the history is only shaped like a
+ * its loss is not measured (kind NONE, wastedTokens 0, wastedUsd null), within the ordinary hit
+ * margin too: a possible compaction's loss is never a measured zero (owner decision, Astra B10-03).
+ * With a structural gap the history is only shaped like a
  * compaction, nothing shows it is one, and the turn keeps ordinary miss accounting with the facts as
  * a note. Read wastedUsd, not the facts, to tell a measured zero from an unknown loss.
  * With predecessorTurnIndex set the turn was not compared with that turn at all: it is only a

@@ -100,6 +100,26 @@ describe("schema 10: no compaction loss in stored rows", () => {
     expectUnmeasured(devDb("COMPACTED", diag("COMPACTED", { compaction, wastedUsd: 0.0034, wastedTokens: 200 })));
   });
 
+  it("a possible compaction an earlier build recorded as a hit with a measured $0 is unmeasured (Astra B10-03)", () => {
+    const compaction = { ...base, confidence: "possible", expected: false, evidenceGaps: [], prefixService: "unknown", recacheUsd: null };
+    const t = expectUnmeasured(devDb("NONE", diag("NONE", { compaction, wastedUsd: 0, wastedTokens: 0, summary: "Cache hit (100%): prefix stayed stable." })));
+    expect(t.diagnosis.summary).not.toMatch(/counted loss/);
+    expect(t.diagnosis.summary).toMatch(/as a cache hit/);
+  });
+
+  it("control: a hit with a structural-gap note and a possible-predecessor note keep their measured $0", () => {
+    for (const compaction of [
+      { ...base, confidence: "possible", expected: false, evidenceGaps: ["no_summary_marker"], prefixService: "unknown", recacheUsd: null },
+      { ...base, confidence: "possible", expected: false, evidenceGaps: ["baseline_not_proven"], recacheUsd: null, predecessorTurnIndex: 1 },
+    ]) {
+      const store = open(devDb("NONE", diag("NONE", { compaction, wastedUsd: 0, wastedTokens: 0 })));
+      const t = store.getSessionTurns("p")[1];
+      expect(t.diagnosis.kind).toBe("NONE");
+      expect(t.diagnosis.wastedUsd).toBe(0);
+      store.close();
+    }
+  });
+
   it("a confirmed compaction with a kept part keeps its one-time re-cache", () => {
     const compaction = { ...base, confidence: "confirmed", expected: true, evidenceGaps: [], prefixService: "served", recacheUsd: 0.0034, attribution: "estimated" };
     const path = devDb("COMPACTED", diag("COMPACTED", { compaction, wastedUsd: 0.0034, wastedTokens: 200 }));

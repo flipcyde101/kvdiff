@@ -91,12 +91,18 @@ describe("no miss loss on a possible compaction", () => {
     expectPossibleUnmeasured(d);
   });
 
-  it("within the ordinary hit margin it stays a hit with a measured zero", () => {
+  it("within the ordinary hit margin its loss is still not measured, never $0 (Astra B10-03)", () => {
     const tiny = { role: "user", content: `${CC_OPENING}done.` };
     const d = diagnose("anthropic", claude, prev("anthropic", claude, body(history(30)), usage(19_000, 20_000)), body([tiny]), usage(19_990, 20_060));
+    expectPossibleUnmeasured(d);
+  });
+
+  it("control: an ordinary healthy hit with no compaction shape keeps its measured zero", () => {
+    const h = history(30);
+    const d = diagnose("anthropic", claude, prev("anthropic", claude, body(h), usage(19_000, 20_000)), body([...h, { role: "user", content: "One more." }]), usage(19_990, 20_060));
     expect(d.kind).toBe("NONE");
     expect(d.wastedUsd).toBe(0);
-    expect(d.compaction).toMatchObject({ confidence: "possible", prefixService: "unknown" });
+    expect(d.compaction).toBeUndefined();
   });
 });
 
@@ -126,11 +132,9 @@ describe("Neon S04: confirm strictly", () => {
     const b = (messages: unknown[]) => ({ model: claude, system: "You are a coding agent.", tools, messages });
     const p = prev("anthropic", claude, b(history(20)), usage(9_000, 10_000));
     expect(detectCompaction("anthropic", JSON.parse(p.rawRequestBody), b([summary]))!.keptTokenBound).toBeNull();
-    // Reads that reach the baseline's prompt are a hit: a measured zero, never a confirmation.
-    const d = diagnose("anthropic", claude, p, b([summary]), usage(10_000, 10_400));
-    expect(d.kind).toBe("NONE");
-    expect(d.wastedUsd).toBe(0);
-    expect(d.compaction).toMatchObject({ confidence: "possible", prefixService: "unknown" });
+    // Reads that reach the baseline's prompt are never a confirmation, and the loss of the possible
+    // compaction is not measured, hit margin or not (Astra B10-03).
+    expectPossibleUnmeasured(diagnose("anthropic", claude, p, b([summary]), usage(10_000, 10_400)));
     // Below it, the loss is not measured.
     expectPossibleUnmeasured(diagnose("anthropic", claude, p, b([summary]), usage(9_000, 12_000)));
   });

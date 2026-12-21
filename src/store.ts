@@ -438,8 +438,13 @@ function retiredCompactionLoss(d: Partial<CacheDiagnosis>): boolean {
   const c = d.compaction as Record<string, unknown> | undefined;
   if (typeof c !== "object" || c === null || Array.isArray(c)) return false;
   if (d.kind === "COMPACTED") return c.keptPrefixEmpty === true;
-  if (d.kind !== "HISTORY_MUTATED" || c.confidence !== "possible" || !Array.isArray(c.evidenceGaps)) return false;
-  return c.evidenceGaps.every((g) => g === RETIRED_GAP || CONTINUITY_GAPS.has(g as string));
+  if (c.confidence !== "possible" || !Array.isArray(c.evidenceGaps)) return false;
+  const agentsOwn = c.evidenceGaps.every((g) => g === RETIRED_GAP || CONTINUITY_GAPS.has(g as string));
+  if (d.kind === "HISTORY_MUTATED") return agentsOwn;
+  // A possible compaction recorded as a hit with a measured $0 (the healthy-hit exception this build
+  // retired, Astra B10-03). A possible-predecessor note sits on a turn compared with its own
+  // baseline, so its hit stands; an unknown loss is already this build's form.
+  return d.kind === "NONE" && agentsOwn && c.predecessorTurnIndex === undefined && typeof d.wastedUsd === "number";
 }
 
 /**
@@ -460,12 +465,13 @@ function withoutRetiredFacts(c: Record<string, unknown>): Record<string, unknown
 }
 
 /** The explanation of a stored compaction loss that is no longer counted (see retiredCompactionLoss). */
-function retiredCompactionSummary(c: Record<string, unknown>): string {
+function retiredCompactionSummary(c: Record<string, unknown>, formerKind: string | undefined): string {
   const before = c.messagesBefore;
   const after = c.messagesAfter;
   const counts = Number.isFinite(before) && Number.isFinite(after) ? ` (${String(before)} → ${String(after)} messages)` : "";
+  const recorded = formerKind === "NONE" ? "as a cache hit with a measured $0" : "with a counted loss";
   return (
-    `Possible context compaction${counts}, recorded by an earlier kvdiff build with a counted loss. ` +
+    `Possible context compaction${counts}, recorded by an earlier kvdiff build ${recorded}. ` +
     "kvdiff counts no miss on a compaction and confirms one only when the cache reads cover a known, nonempty kept part, " +
     "so no loss is counted and the turn's loss is not measured: it counts as unmeasured, not as $0."
   );
@@ -1017,7 +1023,7 @@ export class KvStore {
         const c = cleaned ?? stored;
         sets.push("'$.kind', 'NONE'", "'$.wastedTokens', 0", "'$.summary', ?", "'$.compaction', json(?)");
         params.push(
-          retiredCompactionSummary(c),
+          retiredCompactionSummary(c, diagnosis.kind),
           JSON.stringify({ ...c, confidence: "possible", expected: false, prefixService: "unknown", recacheUsd: null })
         );
         diagnosisExpr = "json_remove(diagnosis_json, '$.wastedMs')";

@@ -246,17 +246,18 @@ describe("an unserved kept part is no counted loss", () => {
   });
 });
 
-describe("unknown service on a healthy hit stays a hit with a measured zero", () => {
-  it("less than the ordinary margin uncached: NONE, $0, and a note", () => {
+describe("unknown service on a healthy hit: a possible compaction whose loss is not measured (Astra B10-03)", () => {
+  it("less than the ordinary margin uncached: NONE, an unknown loss, never $0", () => {
     const tiny = { role: "user", content: `${CC_OPENING}done.` };
     const d = diagnose("anthropic", claude, n09Prev, { model: claude, system: system64k, tools: tools16k, messages: [tiny] }, {
       inputTokens: 5, cacheReadTokens: 20_000, cacheWriteTokens: 55, outputTokens: 50, totalPromptTokens: 20_060,
     });
     expect(d.kind).toBe("NONE");
     expect(d.wastedTokens).toBe(0);
-    expect(d.wastedUsd).toBe(0);
+    expect(d.wastedUsd).toBeNull();
     expect(d.compaction).toMatchObject({ confidence: "possible", expected: false, evidenceGaps: [], prefixService: "unknown" });
-    expect(d.summary).toMatch(/Possibly a context compaction/);
-    expect(d.summary).toMatch(/no loss is recorded/);
+    expect(d.summary).toMatch(/Possible context compaction/);
+    expect(d.summary).toMatch(/not measured/);
+    expect(d.summary).not.toMatch(/no loss is recorded/);
   });
 });

@@ -691,9 +691,9 @@ export function diagnoseCacheBreak(params: {
       // An agent's own compaction (every structural check passed) whose link to the turn it compacted
       // or whose kept part's service is unproven: a possible compaction. kvdiff counts no miss on a
       // compaction, so nothing is counted for the kept part, the summary or the request behind it,
-      // and the loss is not measured (owner decision, 2026-12-20). Within the ordinary margin it is a
-      // plain hit with a measured zero, handled below.
-      if (gaps.every((g) => g === "baseline_not_proven") && !isHealthyHit) {
+      // and the loss is not measured (owner decision, 2026-12-20), within the ordinary hit margin
+      // too: a possible compaction's loss is never a measured $0 (Astra B10-03).
+      if (gaps.every((g) => g === "baseline_not_proven")) {
         const why = notConfirmedReasons(compactionShape, expectedCacheable, totalPrompt, gaps, service);
         return {
           ...base,
