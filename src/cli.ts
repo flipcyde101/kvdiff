@@ -255,7 +255,8 @@ Options:
                                   compaction, COMPACTED, is expected and does not count)
   --fail-on-compaction            Wrap mode CI gate: exit 2 if the agent compacted its context,
                                   whether kvdiff confirmed it (COMPACTED) or reports it as a possible
-                                  compaction; exit 3 if a turn is only shaped like one
+                                  compaction; exit 3 if a turn is only shaped like one or could
+                                  not be judged
   --min-hit-rate <pct>            Wrap mode CI gate: exit 2 if weighted hit rate < pct (0-100);
                                   exit 3 (insufficient data) if no turn after warm-up had measured usage
   --json                          Machine-readable JSON output (sessions, report, prune, audit-logs)
@@ -345,7 +346,8 @@ CI gate exit codes (wrap mode, when the wrapped command exits 0):
      or a measured hit rate below --min-hit-rate
   3  insufficient data: --min-hit-rate had no turn to judge (only warm-ups, or no usage reported),
      --fail-on-break or --fail-on-compaction had no recorded turn at all, --fail-on-compaction met
-     a turn shaped like a compaction whose evidence is partial, a turn was still being recorded
+     a turn shaped like a compaction whose evidence is partial or a compaction candidate kvdiff
+     could not judge, a turn was still being recorded
      10 s after the command exited, storing a turn failed, or a successful (2xx) response could
      not be read
   The hit rate is token-weighted over every turn except warm-ups (FIRST_TURN) and turns without
@@ -877,16 +879,28 @@ export interface CiGateOptions {
  * - shown: the request is an agent's own compaction (see compactionStructureShown); only the link
  *   to the turn it compacted, or the cache service, is unproven.
  * - partial: the history is shaped like a compaction, but a structural check failed or was not
- *   recorded. It may be one; the gate cannot tell.
+ *   recorded. It may be one; the gate cannot tell. A compaction candidate the store did not use
+ *   because its evidence was incomplete (reason evidence_incomplete) is partial too (R05).
+ * - unjudged: a compaction candidate nothing could judge (reason not_judged), for example because
+ *   the earlier turn's body was no longer available. It may have been one (R05).
+ * The other rejection reasons (opener_sent_before, not_compaction) are judged answers: not one.
  */
-function possibleCompactionTurns(turns: readonly TurnSummary[]): { shown: number[]; partial: number[] } {
+function possibleCompactionTurns(turns: readonly TurnSummary[]): { shown: number[]; partial: number[]; unjudged: number[] } {
   const shown: number[] = [];
   const partial: number[] = [];
+  const unjudged: number[] = [];
   for (const t of turns) {
     const facts = possibleCompactionFacts(t.diagnosis);
-    if (facts) (compactionStructureShown(facts) ? shown : partial).push(t.turnIndex);
+    if (facts) {
+      (compactionStructureShown(facts) ? shown : partial).push(t.turnIndex);
+      continue;
+    }
+    // Compared as a string: a stored row can carry a value the type of the build reading it does not list.
+    const reason: string | undefined = t.diagnosis.compactionCandidateRejected?.reason;
+    if (reason === "evidence_incomplete") partial.push(t.turnIndex);
+    else if (reason === "not_judged") unjudged.push(t.turnIndex);
   }
-  return { shown, partial };
+  return { shown, partial, unjudged };
 }
 
 /**
@@ -914,6 +928,10 @@ export function evaluateCiGates(
   }
   if (opts.failOnCompaction) {
     const possible = possibleCompactionTurns(turns ?? []);
+    // 8A03: without the turns no possible compaction can be seen, so a pass would prove nothing.
+    if (turns === undefined && summary && summary.turnCount > 0 && summary.compactionCount === 0) {
+      insufficient.push("--fail-on-compaction cannot be checked: the session's turns were not supplied");
+    }
     const count = (summary?.compactionCount ?? 0) + possible.shown.length;
     if (count > 0) {
       const n = possible.shown.length;
@@ -926,6 +944,12 @@ export function evaluateCiGates(
       insufficient.push(
         `--fail-on-compaction cannot be checked: ${turnList(possible.partial)} ${possible.partial.length === 1 ? "is" : "are"} ` +
           "shaped like a context compaction, but the evidence is partial (possible compaction)"
+      );
+    }
+    if (possible.unjudged.length > 0) {
+      insufficient.push(
+        `--fail-on-compaction cannot be checked: ${turnList(possible.unjudged)} may be a context compaction that could not be judged ` +
+          "(kvdiff could not compare it with the earlier turn)"
       );
     }
   }
