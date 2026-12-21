@@ -912,11 +912,14 @@ const responsesEvidence: Classifier = (obj, known) => {
  * hide among them), each index an integer from 0 below that count, none repeated. A choice
  * without an `index` member takes its position; an explicit `index: null` is not a position.
  */
+/** R18: a terminal reason is a nonempty string, as the streaming accumulators require. */
+const isReason = (v: unknown): boolean => typeof v === "string" && v.length > 0;
+
 const choicesEvidence: Classifier = (obj, _known, requestedChoices) => {
   if (!("choices" in obj) && obj.object !== "chat.completion" && obj.object !== "text_completion") return null;
   const choices = Array.isArray(obj.choices) ? obj.choices.map(asObj) : null;
   if (choices === null || choices.length === 0) return "unterminated";
-  if (!choices.every((c) => c !== null && typeof c.finish_reason === "string")) return "unterminated";
+  if (!choices.every((c) => c !== null && isReason(c.finish_reason))) return "unterminated";
   const expected = requestedChoices ?? choices.length;
   if (choices.length !== expected) return "unterminated";
   const indexes = new Set<number>();
@@ -937,15 +940,15 @@ const anthropicEvidence: Classifier = (obj) => {
   if (!("content" in obj) && !("stop_reason" in obj) && obj.type !== "message") return null;
   const contentOk = obj.content === undefined || Array.isArray(obj.content);
   const envelope = contentOk && (obj.type === "message" || (obj.type === undefined && Array.isArray(obj.content)));
-  return envelope && typeof obj.stop_reason === "string" ? "complete" : "unterminated";
+  return envelope && isReason(obj.stop_reason) ? "complete" : "unterminated";
 };
 
 const geminiEvidence: Classifier = (obj) => {
-  if (typeof asObj(obj.promptFeedback)?.blockReason === "string") return "complete";
+  if (isReason(asObj(obj.promptFeedback)?.blockReason)) return "complete";
   if (!("candidates" in obj)) return null;
   const candidates = Array.isArray(obj.candidates) ? obj.candidates.map(asObj) : null;
   if (candidates === null || candidates.length === 0) return "unterminated";
-  return candidates.every((c) => c !== null && typeof c.finishReason === "string") ? "complete" : "unterminated";
+  return candidates.every((c) => c !== null && isReason(c.finishReason)) ? "complete" : "unterminated";
 };
 
 const llamaEvidence: Classifier = (obj) => (typeof obj.stop === "boolean" ? (obj.stop ? "complete" : "unterminated") : null);
@@ -966,13 +969,30 @@ const PROVIDER_OPERATIONS: Record<ProviderKind, HealOperation[]> = {
   "local-openai": ["openai.responses", "openai.chat", "llamacpp.completion"],
 };
 
-/** 7A01: the operation a response names itself, by its own discriminator; null when it names none. */
-function namedOperation(obj: JsonObj): HealOperation | null {
-  if (obj.object === "response") return "openai.responses";
-  if (obj.object === "chat.completion") return "openai.chat";
-  if (obj.object === "text_completion") return "openai.completions";
-  if (obj.type === "message") return "anthropic.messages";
-  return null;
+/**
+ * 8A02 / R18: the operations a body may name for itself under each provider: its own, plus the
+ * legacy Completions API on the OpenAI-shaped ones.
+ */
+const NAMEABLE_OPERATIONS: Record<ProviderKind, ReadonlySet<HealOperation>> = {
+  anthropic: new Set(PROVIDER_OPERATIONS.anthropic),
+  gemini: new Set(PROVIDER_OPERATIONS.gemini),
+  openai: new Set([...PROVIDER_OPERATIONS.openai, "openai.completions"]),
+  "local-openai": new Set([...PROVIDER_OPERATIONS["local-openai"], "openai.completions"]),
+};
+
+/**
+ * 7A01: the operation a response names itself, by its own discriminator; null when it names none.
+ * 8A02 / R18: only one of the provider's own counts, so another provider's discriminator (a
+ * gateway's `object` beside an Anthropic message) never picks the classifier.
+ */
+function namedOperation(provider: ProviderKind, obj: JsonObj): HealOperation | null {
+  const named: Array<HealOperation | null> = [
+    obj.object === "response" ? "openai.responses" : null,
+    obj.object === "chat.completion" ? "openai.chat" : null,
+    obj.object === "text_completion" ? "openai.completions" : null,
+    obj.type === "message" ? "anthropic.messages" : null,
+  ];
+  return named.find((op): op is HealOperation => op !== null && NAMEABLE_OPERATIONS[provider].has(op)) ?? null;
 }
 
 /**
@@ -994,7 +1014,7 @@ function bufferedObjectStatus(provider: ProviderKind, operation: HealOperation |
   const status = typeof obj.status === "string" ? obj.status.toLowerCase() : null;
   if (status !== null && FAILED_STATUS.has(status)) return "provider_error";
   if (status !== null && NONTERMINAL_STATUS.has(status)) return "unterminated";
-  const established = operation ?? namedOperation(obj);
+  const established = operation ?? namedOperation(provider, obj);
   const operations = established !== null ? [established] : PROVIDER_OPERATIONS[provider];
   for (const op of operations) {
     const evidence = CLASSIFIERS[op](obj, established !== null, requestedChoices);
