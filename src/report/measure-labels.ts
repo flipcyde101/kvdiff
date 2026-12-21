@@ -170,7 +170,7 @@ export const EVIDENCE_GAP_LABEL: Record<CompactionEvidenceGap, string> = {
   small_history: "history too short",
   few_replaced: "too few messages replaced",
   too_many_new_items: "too many new messages after it",
-  context_changed: "tools or system prompt changed too",
+  context_changed: "context in front of the history changed too",
   baseline_not_proven: "baseline not the proven predecessor",
 };
 

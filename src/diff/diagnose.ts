@@ -486,7 +486,8 @@ const GAP_TEXT: Record<CompactionEvidenceGap, string> = {
   small_history: "the previous request had too few messages",
   few_replaced: "less than half of the earlier history was replaced",
   too_many_new_items: "too many new messages follow the replacement",
-  context_changed: "the tools or system prompt changed too",
+  // Everything rendered in front of the history, not only tools and system prompt (Astra B10-05).
+  context_changed: "what renders in front of the history changed too (tools, system prompt, an output schema or other context)",
   baseline_not_proven: "the baseline is not the proven predecessor of this request",
 };
 

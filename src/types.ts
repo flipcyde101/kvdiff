@@ -152,7 +152,9 @@ export type LocationUnavailableReason =
  * - small_history: the previous request had too few conversation items to be compacted.
  * - few_replaced: less than half of the previous history (or fewer than 3 items) was replaced.
  * - too_many_new_items: more new items follow the replacement than a compaction produces.
- * - context_changed: the tools or system prompt differ (the caller's section break says history).
+ * - context_changed: what renders in front of the history differs: the tools, the system prompt, or
+ *   a structured-output schema, legacy functions, web search options, a stored prompt, MCP servers
+ *   or a context cache (the caller's section break says history).
  * - baseline_not_proven: the baseline is not the proven predecessor of this request in its conversation.
  * Unproven cache service of the kept part is not a gap: see CompactionFacts.prefixService.
  */
