@@ -195,7 +195,7 @@ function conversationKey(provider: ProviderKind, parsed: Record<string, unknown>
  * in two server conversations are two conversations whatever their bodies share, so the id is part
  * of the key (Neon T02): a turn of one is never the other's baseline, and --heal-timestamps never
  * pins one with the other's clock. Hashed like a client cache key, which still partitions within
- * it. Any other value present is hashed as it is, so it partitions too. Not a conversation identity
+ * it. Any other value present, a blank id included, is hashed as it is, so it partitions too. Not a conversation identity
  * for compaction linking (identifiesConversation): that stays Claude Code's session only.
  */
 function withServerConversation(provider: ProviderKind, conversation: unknown, cacheKey: string | null): string | null {
@@ -206,8 +206,8 @@ function withServerConversation(provider: ProviderKind, conversation: unknown, c
       : isRecord(conversation) && typeof conversation.id === "string"
         ? conversation.id.trim()
         : null;
-  if (id !== null && id.length === 0) return cacheKey;
-  const conv = id !== null ? `id:${id}` : `value:${hashValue(conversation)}`;
+  // A blank id is no id: the value is hashed as it is, like any other value (Astra B11-03).
+  const conv = id !== null && id.length > 0 ? `id:${id}` : `value:${hashValue(conversation)}`;
   const digest = createHash("sha256").update(`kvdiff:responses-conversation:${conv}:${cacheKey ?? ""}`, "utf8").digest("hex");
   return `${CACHE_KEY_NAMESPACE}${digest.slice(0, 32)}`;
 }
