@@ -1934,7 +1934,9 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
               candidate !== null &&
               candidate.baselineRelation === "ancestor" &&
               operation !== null &&
-              healOperationForRoute(provider, generationPath(candidate.endpoint, opts.routePrefix)) === operation
+              healOperationForRoute(provider, generationPath(candidate.endpoint, opts.routePrefix)) === operation &&
+              // T09: another model shares no cache with the baseline (Gemini names it in the URL).
+              candidate.model === extractModelFromRequest(provider, normalized, safeParseJsonObject(inspectReqBuf))
                 ? candidate
                 : null;
             // A08: the message follows the baseline actually selected, not the wait alone.

@@ -1,4 +1,5 @@
 import type { ProviderKind } from "../types.js";
+import { listWithoutBreakpoints } from "../diff/anthropic-forms.js";
 import {
   applyEdits,
   findMember,
@@ -1385,13 +1386,19 @@ function pinEdits(curr: Buffer, span: JsonSpan, currText: string, pins: Array<{ 
  * differs in anything but a clock value, or holds a clock value that cannot be rewritten ends the
  * walk: the cache prefix ends there, and pinning a later block would save nothing and hand the
  * model a stale clock.
+ *
+ * Neon T09: the same holds in front of the system text. A request on another model shares no cache
+ * with the baseline, and Anthropic renders the tools before the system prompt, so tools that differ
+ * from the baseline's (per-tool breakpoints aside, in sorted order when this heal sorts them) end the
+ * prefix before any clock: nothing is pinned.
  */
 function timestampEdits(
   provider: ProviderKind,
   operation: HealOperation,
   curr: Buffer,
   currRoot: JsonObjectSpans,
-  baselineBody: string
+  baselineBody: string,
+  toolsSorted: boolean
 ): ByteEdit[] {
   // N34: the baseline is read on its own. One that cannot be read safely (a duplicate key inside
   // a system block throws) gives no pin; it must not stop the other transformations of the
@@ -1399,7 +1406,9 @@ function timestampEdits(
   let base: Buffer;
   let baseBlocks: SystemBlock[];
   try {
-    JSON.parse(baselineBody);
+    const baseObj = JSON.parse(baselineBody) as unknown;
+    const currObj = JSON.parse(curr.toString("utf8")) as unknown;
+    if (!samePrefixInFront(provider, baseObj, currObj, toolsSorted)) return [];
     base = Buffer.from(baselineBody, "utf8");
     const baseStart = skipWs(base, 0);
     if (!isObjectAt(base, { start: baseStart, end: base.length })) return [];
@@ -1434,6 +1443,26 @@ function timestampEdits(
     edits.push(...blockEdits);
   }
   return edits;
+}
+
+/**
+ * Whether what renders in front of the system text is the same in the baseline and the current
+ * request as it will be forwarded (see timestampEdits): the model, and on Anthropic the tools.
+ */
+function samePrefixInFront(provider: ProviderKind, base: unknown, curr: unknown, toolsSorted: boolean): boolean {
+  const rec = (v: unknown): Record<string, unknown> | null => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null);
+  const b = rec(base);
+  const c = rec(curr);
+  if (!b || !c) return false;
+  if (JSON.stringify(b.model) !== JSON.stringify(c.model)) return false;
+  if (provider !== "anthropic") return true;
+  const tools = (v: unknown): string[] | string => {
+    const list = listWithoutBreakpoints(v);
+    if (!Array.isArray(list)) return JSON.stringify(list ?? null);
+    const items = list.map((t) => JSON.stringify(t));
+    return toolsSorted ? items.sort() : items;
+  };
+  return JSON.stringify(tools(b.tools)) === JSON.stringify(tools(c.tools));
 }
 
 /** Throws on any malformed sequence; a byte order mark stays in the text, where JSON refuses it. */
@@ -1479,12 +1508,15 @@ export function healRequestPayload(
     const changes: string[] = [];
 
     const toolsMember = findMember(root, "tools");
+    // Whether the forwarded tools are in sorted order: the clock pin compares them that way (T09).
+    let toolsSorted = false;
     if (options?.sortTools !== false && toolsMember && isArrayAt(rawBody, toolsMember.value)) {
       const toolsArr = readArray(rawBody, toolsMember.value.start);
       // Validated above: every tool is a definition of the operation. Gemini groups are sorted one
       // by one; elsewhere the list is sorted only when every tool is a named function (a built-in
       // tool such as `{"type":"web_search"}` keeps the list as sent).
       if (toolsSortable(rawBody, root, operation)) {
+        toolsSorted = true;
         if (provider === "gemini") {
           let declCount = 0;
           for (const entry of toolsArr.elements) {
@@ -1514,7 +1546,7 @@ export function healRequestPayload(
     }
 
     if (options?.healTimestamps && options.baselineBody) {
-      const tsEdits = timestampEdits(provider, operation, rawBody, root, options.baselineBody);
+      const tsEdits = timestampEdits(provider, operation, rawBody, root, options.baselineBody, toolsSorted);
       if (tsEdits.length > 0) {
         edits.push(...tsEdits);
         changes.push("pinned volatile system timestamp to baseline");
