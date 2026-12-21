@@ -2017,6 +2017,8 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
       // S06: set when the upstream response has ended; a client that leaves before then cuts it.
       let upstreamEnded = false;
       let clientLeftEarly = false;
+      // Neon V01: the response, once it arrives, so a client that leaves can cut it directly.
+      let upstreamResponse: http.IncomingMessage | null = null;
       const upstreamReq = transport.request(
         upstreamUrl,
         {
@@ -2026,6 +2028,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
         },
         (upstreamRes) => {
           gotResponse = true;
+          upstreamResponse = upstreamRes;
           const statusCode = upstreamRes.statusCode ?? 502;
           res.writeHead(statusCode, buildResponseHeaders(upstreamRes.headers));
 
@@ -2312,7 +2315,9 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
           });
 
           upstreamRes.on("close", () => {
-            if (!upstreamRes.complete) {
+            // V01: gated on "end", not on `complete`: a response destroyed after its last byte
+            // arrived but before it was read to its end is complete and still never ends.
+            if (!upstreamEnded) {
               // "end" never fires for a cut stream, so nothing is left to record.
               settleRecording();
               upstreamErrored = true;
@@ -2344,7 +2349,14 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
       // Abort upstream immediately if client cancels/disconnects mid-stream
       res.on("close", () => {
         if (!res.writableFinished) {
-          if (!upstreamEnded) clientLeftEarly = true;
+          if (!upstreamEnded) {
+            clientLeftEarly = true;
+            // V01: a response paused for this client is cut here. Destroying the request alone
+            // does not reach it once the upstream has closed its connection (Node then counts
+            // the request as destroyed already), and it would stay paused, never end, and never
+            // settle its recording.
+            upstreamResponse?.destroy();
+          }
           upstreamReq.destroy();
         }
       });
