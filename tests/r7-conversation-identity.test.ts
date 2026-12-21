@@ -140,7 +140,10 @@ describe("N15: the client's prompt_cache_key is kept as a hash only", () => {
     // The pre-heal request (no key) of the next turn finds the healed turn: the injected key is no partition.
     const next = { model: "gpt-5.4", messages: [{ role: "system", content: "sys" }, { role: "user", content: "one" }, { role: "assistant", content: "ok" }, { role: "user", content: "two" }] };
     expect(store.findBaselineTurn("s", "openai", fp("openai", next))?.turnIndex).toBe(first.turnIndex);
-    expect(store.findBaselineTurn("s", "openai", fp("openai", { ...next, prompt_cache_key: "kvdiff-s" }))?.turnIndex).toBe(first.turnIndex);
+    // The healed request's own fingerprint is the caller's to clear (the proxy compares the raw
+    // member with the key it injected): the store does not read provenance from the key's spelling
+    // (eighth review, B8-03), so with the key left in it partitions apart.
+    expect(store.findBaselineTurn("s", "openai", { ...fp("openai", { ...next, prompt_cache_key: "kvdiff-s" }), explicitKey: null })?.turnIndex).toBe(first.turnIndex);
     const keys = (store as unknown as { db: DatabaseSync }).db.prepare("SELECT explicit_key FROM turns").all() as Array<{ explicit_key: string | null }>;
     expect(keys.map((k) => k.explicit_key)).toEqual([null]);
   });
@@ -351,7 +354,10 @@ describe("upgrade: keys an earlier 0.2 development build stored raw are rehashed
     const rows = (store as unknown as { db: DatabaseSync }).db
       .prepare("SELECT turn_index, explicit_key, fp_version FROM turns ORDER BY turn_index")
       .all() as Array<{ turn_index: number; explicit_key: string | null; fp_version: number | null }>;
-    expect(rows.map((r) => r.explicit_key)).toEqual([promptCacheKeyId(SECRET_KEY), promptCacheKeyId(SECRET_KEY), sessionKey, null]);
+    // Row 3's hash-spelled key cannot show it was hashed (a client may have sent that value raw), and
+    // without its body nothing can tell, so it is dropped (eighth review, B8-03, R21).
+    expect(sessionKey).toMatch(/^anthropic-session:/);
+    expect(rows.map((r) => r.explicit_key)).toEqual([promptCacheKeyId(SECRET_KEY), promptCacheKeyId(SECRET_KEY), null, null]);
     expect(rows.map((r) => r.fp_version)).toEqual([FINGERPRINT_VERSION, 0, 0, 0]);
     const version = (store as unknown as { db: DatabaseSync }).db.prepare("PRAGMA user_version").get() as { user_version: number };
     expect(version.user_version).toBe(8);

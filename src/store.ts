@@ -680,8 +680,8 @@ export class KvStore {
   }
 
   /** Runs `fn` in one transaction (rolled back on error). */
-  private inTransaction(fn: () => void): void {
-    this.db.exec("BEGIN");
+  private inTransaction(fn: () => void, immediate = false): void {
+    this.db.exec(immediate ? "BEGIN IMMEDIATE" : "BEGIN");
     try {
       fn();
       this.db.exec("COMMIT");
@@ -702,35 +702,46 @@ export class KvStore {
    */
   private recomputeFingerprints(): void {
     const select = this.db.prepare(`
-      SELECT id, session_id, provider, healed, explicit_key, raw_request_body, raw_request_body_gz FROM turns
+      SELECT id, session_id, provider, healed, heal_changes_json, explicit_key, raw_request_body, raw_request_body_gz FROM turns
       WHERE fp_version IS NULL AND id > ? ORDER BY id LIMIT ${MIGRATION_BATCH}
     `);
+    // Only rows still pending: another process may have settled one since this batch was read (R21).
     const recomputed = this.db.prepare(`
       UPDATE turns SET explicit_key = ?, first_user_hash = ?, system_hash = ?, message_count = ?,
         previous_response_id = COALESCE(?, previous_response_id), history_hashes = ?, fp_version = ?
-      WHERE id = ?
+      WHERE id = ? AND fp_version IS NULL
     `);
-    const bodiless = this.db.prepare("UPDATE turns SET fp_version = 0, explicit_key = ? WHERE id = ?");
+    // A bodyless row's history hashes come from an older algorithm and prove nothing (R21).
+    const bodiless = this.db.prepare(
+      "UPDATE turns SET fp_version = 0, explicit_key = ?, history_hashes = NULL WHERE id = ? AND fp_version IS NULL"
+    );
     let after = 0;
     for (;;) {
-      const rows = select.all(after) as unknown as Array<{
+      let rows: Array<{
         id: number;
         session_id: string;
         provider: string;
         healed: number;
+        heal_changes_json: string;
         explicit_key: string | null;
         raw_request_body: string;
         raw_request_body_gz: Uint8Array | null;
-      }>;
-      if (rows.length === 0) return;
+      }> = [];
+      // The batch is read and written in one write transaction (R21).
       this.inTransaction(() => {
+        rows = select.all(after) as unknown as typeof rows;
         for (const r of rows) {
+          const injected = keyInjected(r.healed === 1, parseHealChanges(r.heal_changes_json));
           const body = decodeStoredBody(r.raw_request_body, r.raw_request_body_gz);
           if (body === null || body.length === 0) {
-            bodiless.run(storedKeyId(r.explicit_key, r.session_id), r.id);
+            bodiless.run(storedKeyId(r.explicit_key, r.session_id, injected), r.id);
             continue;
           }
-          const fp = withoutInjectedKey(r.session_id, extractConversationFingerprint(r.provider as ProviderKind, Buffer.from(body, "utf8")));
+          const fp = withoutInjectedKey(
+            r.session_id,
+            extractConversationFingerprint(r.provider as ProviderKind, Buffer.from(body, "utf8")),
+            injected
+          );
           recomputed.run(
             fp.explicitKey,
             fp.firstUserHash,
@@ -742,8 +753,9 @@ export class KvStore {
             r.id
           );
         }
-      });
-      after = rows[rows.length - 1].id;
+      }, true);
+      if (rows.length === 0) return;
+      after = rows[rows.length - 1]!.id;
     }
   }
 
@@ -1043,7 +1055,8 @@ export class KvStore {
   ): TurnRecord {
     const fp = withoutInjectedKey(
       turn.sessionId,
-      fingerprint ?? extractConversationFingerprint(turn.provider, Buffer.from(turn.rawRequestBody, "utf8"))
+      fingerprint ?? extractConversationFingerprint(turn.provider, Buffer.from(turn.rawRequestBody, "utf8")),
+      keyInjected(turn.healed, turn.healChanges)
     );
     // Derived counts are recomputed once from the counters, never trusted from the caller (D05); the
     // same object is priced, persisted, folded into the live aggregate and returned.
@@ -1304,7 +1317,9 @@ export class KvStore {
    *    chain.
    * 2. Otherwise only turns with the same key qualify (see ConversationFingerprint.explicitKey;
    *    null-safe: a keyed request never matches another key's or an unkeyed turn, and back). The key
-   *    kvdiff injects is never one (see withoutInjectedKey).
+   *    kvdiff injects is never one: the caller passes the fingerprint without it (the proxy compares
+   *    the request's raw member with the key it injected), and the stored row drops it on the
+   *    turn's own heal record (see keyInjected).
    * 3. Same first user message, no more messages than this request. With one such turn it is the
    *    baseline. With several (concurrent subagents and helpers often share an opener), see
    *    chooseAncestor(): a proven ancestor, or no reliable comparison at all, never the newest guess.
@@ -1367,7 +1382,6 @@ export class KvStore {
      */
     openerSeenBefore?: boolean;
   } {
-    fp = withoutInjectedKey(sessionId, fp);
     const startedBefore = opts.startedAtMs !== undefined ? `AND ${STARTED} < ?` : "";
     const startParams: number[] = opts.startedAtMs !== undefined ? [opts.startedAtMs] : [];
     const eligible = `
@@ -2143,10 +2157,32 @@ function compactionLink(kind: string, compactionJson: string | null): boolean {
 
 /**
  * The key --heal-cache-key injects (`kvdiff-<session id>`) routes the cache of a whole session: it is
- * never a conversation key, whoever reads the fingerprint (the proxy's own check compares raw values).
+ * never a conversation key. Whether it was injected is the turn's own record, never the key's
+ * spelling (eighth review, B8-03): a client may send that value itself.
  */
-function withoutInjectedKey(sessionId: string, fp: ConversationFingerprint): ConversationFingerprint {
-  return fp.explicitKey !== null && fp.explicitKey === injectedKeyId(sessionId) ? { ...fp, explicitKey: null } : fp;
+function withoutInjectedKey(sessionId: string, fp: ConversationFingerprint, injected: boolean): ConversationFingerprint {
+  return injected && fp.explicitKey !== null && fp.explicitKey === injectedKeyId(sessionId) ? { ...fp, explicitKey: null } : fp;
+}
+
+/** The heal note the proxy records when it injected the key (src/heal/canonicalize.ts). */
+const INJECTED_KEY_NOTE = "injected stable prompt_cache_key";
+
+/**
+ * Whether kvdiff injected the request's cache key: only a healed turn can carry one, and a healed
+ * turn says so in its heal changes. A healed row with no recorded changes (an older build's) is
+ * taken as injected, as the previous builds did.
+ */
+function keyInjected(healed: boolean, healChanges: readonly string[]): boolean {
+  return healed && (healChanges.length === 0 || healChanges.some((c) => c.startsWith(INJECTED_KEY_NOTE)));
+}
+
+function parseHealChanges(json: string | null): string[] {
+  try {
+    const v = JSON.parse(json ?? "[]") as unknown;
+    return Array.isArray(v) ? v.filter((c): c is string => typeof c === "string") : [];
+  } catch {
+    return [];
+  }
 }
 
 function injectedKeyId(sessionId: string): string {
@@ -2154,13 +2190,17 @@ function injectedKeyId(sessionId: string): string {
 }
 
 /**
- * The key of a row without a body, in this build's form (N15): an injected key is dropped, a key
- * already hashed is kept, and a client key an earlier build stored raw is replaced by its hash.
+ * The key of a row without a body, in this build's form (N15): an injected key is dropped, and a
+ * client key an earlier build stored raw is replaced by its hash. A key spelled like a hash cannot
+ * show whether an earlier build hashed it or a client sent that value raw, and without the body
+ * nothing can tell, so it is dropped (eighth review, B8-03, R21): never promoted into a namespace,
+ * a conversation identity included, it may not belong to.
  */
-function storedKeyId(key: string | null, sessionId: string): string | null {
-  if (key === null || key === `kvdiff-${sessionId}`) return null;
-  const id = /^(?:anthropic-session|prompt-cache-key):[0-9a-f]{32}$/.test(key) ? key : promptCacheKeyId(key);
-  return id === injectedKeyId(sessionId) ? null : id;
+function storedKeyId(key: string | null, sessionId: string, injected: boolean): string | null {
+  if (key === null) return null;
+  if (injected && (key === `kvdiff-${sessionId}` || key === injectedKeyId(sessionId))) return null;
+  if (/^(?:anthropic-session|prompt-cache-key):[0-9a-f]{32}$/.test(key)) return null;
+  return promptCacheKeyId(key);
 }
 
 /**
