@@ -13,7 +13,9 @@ The fix for a content change is on the server side: make the MCP server emit a s
 
 Coding agents compact long conversations: Claude Code `/compact` and auto-compact, Codex compaction and Gemini CLI compression replace the earlier messages with a summary and continue. The tools and system prompt usually stay identical, so that part of the cache still hits, but the rewritten history has never been cached and must be written once.
 
-kvdiff reports such a turn as `COMPACTED` (shown as "Context compacted"), not as a break. The diagnosis says how many messages were replaced (messages before → after), how many prompt tokens were still read from cache (tools, system prompt and any kept messages), how many tokens were cached again, and what that one-time re-cache cost (`Price unknown` when the model has no verified rate). The same facts are in the turn's JSON as `diagnosis.compaction`:
+kvdiff recognises the compacted request from its structure: the history got shorter, most of the earlier turn's messages are gone, the tools and system prompt are byte-identical, and the first message is the agent's own summary. It then reports one of two things.
+
+**`COMPACTED`** (shown as "Context compacted") is a confirmed compaction: not a break and not a loss. Confirming needs proof that the unchanged part (tools, system prompt and any kept messages) was read from cache in full, and a provider only reports how many prompt tokens were read from cache, not where the read ended. So kvdiff confirms only when the cache reads reach an upper bound of that part's size (the smaller of the earlier prompt's token count and the part's size in bytes), and only for a request that carries a Claude Code session identity (`metadata.user_id`), which links it to the turn it compacted. The diagnosis says how many messages were replaced (messages before → after), how many prompt tokens were still read from cache, how many were not, and what processing those cost once over reading them from cache (`Price unknown` when the model has no verified rate). When more messages follow the summary, that figure also holds them and reads "at most". The same facts are in the turn's JSON as `diagnosis.compaction`:
 
 ```json
 {
@@ -22,18 +24,36 @@ kvdiff reports such a turn as `COMPACTED` (shown as "Context compacted"), not as
   "keptMessages": 0,
   "replacedMessages": 16,
   "keptPrefixTokens": 78000,
+  "uncachedTokens": 4800,
+  "cacheWriteTokens": 4640,
+  "prefixService": "served",
   "rewrittenTokens": 4800,
+  "attribution": "upper_bound",
   "recacheUsd": 0.01644,
+  "confidence": "confirmed",
   "expected": true
 }
 ```
+
+**A possible compaction** is a note on a turn that keeps its own kind (`"confidence": "possible"`, `"expected": false`, `"recacheUsd": null`). Real prompts run about four bytes per token, so the proof above is rarely possible, and this is how a real compaction normally appears. No loss is counted unless the counts prove a miss:
+
+- The counts cannot tell (`"prefixService": "unknown"`, `"evidenceGaps": []`), the usual outcome for a recognised compaction with a Claude Code session identity: the turn is a hit (`NONE`) whose loss is unknown (`wastedUsd: null`), because a loss on the unchanged part, if there was one, cannot be measured.
+- The counts prove a shortfall (`"prefixService": "short"`, `"evidenceGaps": ["prefix_not_served"]`): nothing was read from cache, or more tokens stayed uncached than the new messages can hold. This is an ordinary, counted miss that carries the note.
+- There is no conversation identity (`"evidenceGaps": ["baseline_not_proven"]`, `predecessorTurnIndex`): OpenAI/Codex, Gemini and local requests carry none, and a `prompt_cache_key` routes a cache without naming a conversation. The request keeps its ordinary result, usually a first turn with no reliable comparison, and the note names the turn it may have compacted. These compactions are never confirmed.
+
+The UI tags such a turn "Possible compaction"; the terminal summary, `kvdiff report` and the share report list the turns.
 
 One miss per compaction is expected. Only repeated misses on the turns after it are a problem; those show up as their own break kinds. To keep the miss small:
 
 - Keep the system prompt and tools byte-stable, so they stay cached across the compaction.
 - On Anthropic, put a `cache_control` breakpoint at the end of the system prompt. Tools render before the system prompt, so that one breakpoint keeps both cached when the history changes.
-- On OpenAI, set `prompt_cache_key` so the compacted conversation is routed to the same cache.
+- On OpenAI, set `prompt_cache_key` so the compacted conversation is routed to the same cache. (The key helps the provider's cache; kvdiff does not use it to link a compaction to its conversation.)
 
-In CI, `--fail-on-break` does not fail on a compaction. Use `--fail-on-compaction` if you want a run that compacts to fail: it exits 2 whether kvdiff confirmed the compaction or reports it as a possible one (the request is the agent's own compaction, and only the link to the earlier turn or the cache accounting is unproven), and it exits 3 (insufficient data), never 0, when a turn is only shaped like a compaction. Use `--min-hit-rate` to catch a session whose cache keeps missing. A compacted turn still counts in the weighted hit rate with its real cache reads.
+In CI, `--fail-on-break` does not fail on a compaction. Use `--fail-on-compaction` if you want a run that compacts to fail: it exits 2 whether kvdiff confirmed the compaction or reports it as a possible one (the request is the agent's own compaction, and only the link to the earlier turn or the cache accounting is unproven), and it exits 3 (insufficient data), never 0, when a turn is only shaped like a compaction. It can only fail on a compaction kvdiff recognises (see Limits). Use `--min-hit-rate` to catch a session whose cache keeps missing. A compacted turn still counts in the weighted hit rate with its real cache reads.
 
-Limits: kvdiff recognizes a compaction from the request structure, so it needs the previous turn's request body; when that body was pruned, or under `--no-store-body` once it has left kvdiff's memory, the turn is diagnosed from token counts only. A compacted request that carries only one message with a new first message cannot be told apart from a new conversation, so it is shown as a warm-up (`FIRST_TURN`) instead.
+Limits:
+
+- kvdiff reads the compaction from the request structure, so it needs the earlier turn's request body. When that body was pruned, or under `--no-store-body` once it has left kvdiff's memory (a restart, or many turns later), the turn is diagnosed from token counts only.
+- The summary must be the first message and alone in it: one text part that opens with the agent's own continuation wording, or a Responses `compaction` item. A summary with other wording, behind kept messages, or sharing its message with another part (a context reminder in front of it, for example) is not recognised. Neither is a compaction whose request also changes the tools or the system prompt.
+- A compaction kvdiff does not recognise is read like any other request: usually as a first turn with no reliable comparison turn, or as the continuation of an earlier, shorter turn. It gets no note, no loss is counted for the rewritten history, and `--fail-on-compaction` does not fail on it.
+- A session's compaction count and re-cache figure cover confirmed compactions only.
