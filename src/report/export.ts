@@ -41,7 +41,6 @@ import {
   lstatSync,
   openSync,
   renameSync,
-  statSync,
   unlinkSync,
   writeSync,
 } from "node:fs";
@@ -149,12 +148,16 @@ function pathTaken(path: string): boolean {
   }
 }
 
-/** B01: the permission bits to give the report: those of the file it replaces, else 0600. */
-function reportMode(target: string, force: boolean): number {
+/**
+ * B01: the permission bits to give the report: those of the file it replaces, else 0600. R09: the
+ * target itself is read (lstat), so a symlink there gives 0600 rather than its target's bits, and
+ * only the permission bits are kept, never setuid, setgid or sticky. Exported for its tests.
+ */
+export function reportMode(target: string, force: boolean): number {
   if (!force) return NEW_REPORT_MODE;
   try {
-    const st = statSync(target);
-    return st.isFile() ? st.mode & 0o7777 : NEW_REPORT_MODE;
+    const st = lstatSync(target);
+    return st.isFile() ? st.mode & 0o777 : NEW_REPORT_MODE;
   } catch {
     return NEW_REPORT_MODE;
   }
