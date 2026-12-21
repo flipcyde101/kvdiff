@@ -10,7 +10,7 @@ import { removeAccessTokenFile, writeAccessTokenFile } from "./proxy/auth.js";
 import { seedDemoSession } from "./demo/fixture.js";
 import { runWrappedCommand } from "./launcher/spawn.js";
 import { formatExitSummary, formatTurnLine } from "./launcher/hud.js";
-import { PARTIAL_LOSS_NOTE } from "./report/measure-labels.js";
+import { compactionStructureShown, PARTIAL_LOSS_NOTE, possibleCompactionFacts } from "./report/measure-labels.js";
 import { auditLocalLogs, formatLogAuditReport, LOG_AUDIT_SCHEMA_VERSION, LogAuditError } from "./audit/logs.js";
 import type { SessionSummary, TurnSummary } from "./types.js";
 import { exportShareReport } from "./report/export.js";
@@ -242,7 +242,9 @@ Options:
                                   (bodies and diff excerpts stay in memory; offsets/paths kept)
   --fail-on-break                 Wrap mode CI gate: exit 2 if any cache break occurs (a context
                                   compaction, COMPACTED, is expected and does not count)
-  --fail-on-compaction            Wrap mode CI gate: exit 2 if the agent compacted its context
+  --fail-on-compaction            Wrap mode CI gate: exit 2 if the agent compacted its context,
+                                  whether kvdiff confirmed it (COMPACTED) or reports it as a possible
+                                  compaction; exit 3 if a turn is only shaped like one
   --min-hit-rate <pct>            Wrap mode CI gate: exit 2 if weighted hit rate < pct (0-100);
                                   exit 3 (insufficient data) if no turn after warm-up had measured usage
   --json                          Machine-readable JSON output (sessions, report, prune, audit-logs)
@@ -331,9 +333,10 @@ CI gate exit codes (wrap mode, when the wrapped command exits 0):
   2  a gate failed: a cache break under --fail-on-break, a compaction under --fail-on-compaction,
      or a measured hit rate below --min-hit-rate
   3  insufficient data: --min-hit-rate had no turn to judge (only warm-ups, or no usage reported),
-     --fail-on-break or --fail-on-compaction had no recorded turn at all, a turn was still being
-     recorded 10 s after the command exited, storing a turn failed, or a successful (2xx) response
-     could not be read
+     --fail-on-break or --fail-on-compaction had no recorded turn at all, --fail-on-compaction met
+     a turn shaped like a compaction whose evidence is partial, a turn was still being recorded
+     10 s after the command exited, storing a turn failed, or a successful (2xx) response could
+     not be read
   The hit rate is token-weighted over every turn except warm-ups (FIRST_TURN) and turns without
   measured usage. A failure outranks insufficient data; a non-zero command exit is passed through.`);
 }
@@ -774,7 +777,8 @@ export type CiGateStatus = "passed" | "failed" | "insufficient_data";
 
 /**
  * Wrap-mode exit codes when a gate does not pass (the wrapped command exited 0):
- * 2 = a gate failed on measured data; 3 = --min-hit-rate had no measured turns to judge.
+ * 2 = a gate failed on measured data; 3 = a gate could not be judged (no measured turns, a recording
+ * that is missing, or under --fail-on-compaction a turn that is only shaped like a compaction).
  * A failure outranks missing data. A non-zero exit from the wrapped command is passed through.
  */
 export const CI_GATE_EXIT_CODES = { failed: 2, insufficient_data: 3 } as const;
@@ -817,15 +821,56 @@ function failingRateText(rate: number, percent: number): string {
   return text;
 }
 
+export interface CiGateOptions {
+  failOnBreak: boolean;
+  failOnCompaction?: boolean;
+  minHitRate?: number;
+}
+
+/** No more turn numbers than this are named in one gate reason. */
+const MAX_TURNS_NAMED = 8;
+
+/** "turn 5", "turns 5, 9", and past MAX_TURNS_NAMED numbers "turns 1, 2, ... and 14 more". */
+function turnList(indexes: readonly number[]): string {
+  const rest = indexes.length - MAX_TURNS_NAMED;
+  return (
+    `${indexes.length === 1 ? "turn" : "turns"} ${indexes.slice(0, MAX_TURNS_NAMED).join(", ")}` + (rest > 0 ? ` and ${rest} more` : "")
+  );
+}
+
+/**
+ * The turns with a possible-compaction note, for --fail-on-compaction. The session's
+ * compactionCount counts confirmed compactions only (kind COMPACTED): those whose cache accounting
+ * is proven. The gate asks something else, whether the agent compacted at all, and a real
+ * compaction is usually reported as a possible one, because a provider's token counts rarely show
+ * that the kept part was served from cache.
+ * - shown: the request is an agent's own compaction (see compactionStructureShown); only the link
+ *   to the turn it compacted, or the cache service, is unproven.
+ * - partial: the history is shaped like a compaction, but a structural check failed or was not
+ *   recorded. It may be one; the gate cannot tell.
+ */
+function possibleCompactionTurns(turns: readonly TurnSummary[]): { shown: number[]; partial: number[] } {
+  const shown: number[] = [];
+  const partial: number[] = [];
+  for (const t of turns) {
+    const facts = possibleCompactionFacts(t.diagnosis);
+    if (facts) (compactionStructureShown(facts) ? shown : partial).push(t.turnIndex);
+  }
+  return { shown, partial };
+}
+
 /**
  * Judge the requested gates. `recording` is the proxy's drain result: a turn still in progress,
  * a recording that failed and a 2xx response kvdiff could not read all mean the session data is
- * incomplete, so an otherwise passing gate reports insufficient data instead.
+ * incomplete, so an otherwise passing gate reports insufficient data instead. `turns` are the
+ * session's turns: --fail-on-compaction reads their possible-compaction notes, so a run that
+ * compacted never passes because its compaction could not be confirmed (see possibleCompactionTurns).
  */
 export function evaluateCiGates(
   summary: SessionSummary | null,
-  opts: { failOnBreak: boolean; failOnCompaction?: boolean; minHitRate?: number },
-  recording?: DrainResult
+  opts: CiGateOptions,
+  recording?: DrainResult,
+  turns?: readonly TurnSummary[]
 ): CiGateResult {
   const failures: string[] = [];
   const insufficient: string[] = [];
@@ -838,10 +883,20 @@ export function evaluateCiGates(
     }
   }
   if (opts.failOnCompaction) {
-    if (summary && summary.compactionCount > 0) {
-      failures.push(`context compactions detected (${summary.compactionCount} > 0)`);
+    const possible = possibleCompactionTurns(turns ?? []);
+    const count = (summary?.compactionCount ?? 0) + possible.shown.length;
+    if (count > 0) {
+      const n = possible.shown.length;
+      const unconfirmed = n > 0 ? `; ${n} reported as ${n === 1 ? "a possible compaction" : "possible compactions"}: ${turnList(possible.shown)}` : "";
+      failures.push(`context compactions detected (${count} > 0${unconfirmed})`);
     } else if (!summary || summary.turnCount === 0) {
       insufficient.push("--fail-on-compaction cannot be checked: no turns were recorded");
+    }
+    if (possible.partial.length > 0) {
+      insufficient.push(
+        `--fail-on-compaction cannot be checked: ${turnList(possible.partial)} ${possible.partial.length === 1 ? "is" : "are"} ` +
+          "shaped like a context compaction, but the evidence is partial (possible compaction)"
+      );
     }
   }
   if (opts.minHitRate !== undefined) {
@@ -868,6 +923,15 @@ export function evaluateCiGates(
   }
   const status: CiGateStatus = failures.length > 0 ? "failed" : insufficient.length > 0 ? "insufficient_data" : "passed";
   return { status, passed: status === "passed", reasons: [...failures, ...insufficient] };
+}
+
+/**
+ * Wrap mode's gates, judged on the stored session. --fail-on-compaction also needs the session's
+ * turns, where a compaction that could not be confirmed is recorded (see evaluateCiGates).
+ */
+export function evaluateSessionGates(store: KvStore, sessionId: string, opts: CiGateOptions, recording?: DrainResult): CiGateResult {
+  const turns = opts.failOnCompaction ? store.getSessionTurnSummaries(sessionId) : undefined;
+  return evaluateCiGates(store.getSessionSummary(sessionId), opts, recording, turns);
 }
 
 function runPrune(store: KvStore, args: ParsedArgs): void {
@@ -1310,8 +1374,9 @@ export async function main(
 
       if (exitCode === 0 && (args.failOnBreak || args.failOnCompaction || args.minHitRate !== undefined)) {
         // A pass judged without every turn is not a pass: the drain result goes into the gate.
-        const gate = evaluateCiGates(
-          store.getSessionSummary(sessionId),
+        const gate = evaluateSessionGates(
+          store,
+          sessionId,
           { failOnBreak: args.failOnBreak, failOnCompaction: args.failOnCompaction, minHitRate: args.minHitRate },
           recordingDrain
         );

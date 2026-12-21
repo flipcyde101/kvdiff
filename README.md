@@ -196,7 +196,7 @@ kvdiff compares the cache-relevant parts of each request in the order the provid
 
 `COMPACTED` is detected from structure, not wording: the first change is in the conversation history (tools and system prompt byte-identical), at most half of the earlier messages from that point survive, the history got shorter, and the replacement starts the history (or, when an agent keeps context items in front, reads like a summary). An in-place edit or a rewind stays `HISTORY_MUTATED`. The turn still counts in the weighted hit rate with its real cache reads.
 
-**CI gates (wrap mode):** `--fail-on-break` exits 2 on any break but ignores `COMPACTED`, because a compaction is expected. Add `--fail-on-compaction` to fail when the agent compacted at all, and `--min-hit-rate <pct>` to catch repeated misses. See also the [FAQ](./docs/faq.md).
+**CI gates (wrap mode):** `--fail-on-break` exits 2 on any break but ignores `COMPACTED`, because a compaction is expected. Add `--fail-on-compaction` to fail when the agent compacted at all: it exits 2 on a confirmed compaction and on a possible one whose request is the agent's own compaction (only the link to the earlier turn or the cache accounting is unproven), and 3 (insufficient data) when a turn is only shaped like a compaction. Add `--min-hit-rate <pct>` to catch repeated misses. See also the [FAQ](./docs/faq.md).
 
 ---
 

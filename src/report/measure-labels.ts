@@ -151,6 +151,17 @@ export function possibleCompactionFacts(d: Pick<CacheDiagnosis, "kind" | "compac
   return c;
 }
 
+/**
+ * Whether a possible-compaction note still shows an agent's own compaction: every structural check
+ * passed, so all that is missing is the link to the turn it compacted (baseline_not_proven) or the
+ * cache service of the kept part (prefix_not_served, or no gap at all where that service is only
+ * unproven). False when a structural check failed, and when the gaps were not recorded: an absent
+ * list proves nothing.
+ */
+export function compactionStructureShown(c: Pick<CompactionFacts, "evidenceGaps">): boolean {
+  return Array.isArray(c.evidenceGaps) && c.evidenceGaps.every((g) => g === "baseline_not_proven" || g === "prefix_not_served");
+}
+
 /** "12 → 4 messages", or null when the counts are not numbers. */
 export function messageCountsText(c: Pick<CompactionFacts, "messagesBefore" | "messagesAfter">): string | null {
   if (!Number.isFinite(c.messagesBefore) || !Number.isFinite(c.messagesAfter)) return null;
