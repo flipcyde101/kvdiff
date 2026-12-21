@@ -8,6 +8,7 @@ import {
   splitHealNotes,
   turnList,
   UPPER_BOUND_PREFIX,
+  ceilFixed,
 } from "../report/measure-labels.js";
 import { effectivePromptTokens } from "../usage.js";
 
@@ -36,8 +37,9 @@ function isComplete(turn: TurnSummary): boolean {
 function formatCompaction(d: CacheDiagnosis): string {
   const c = d.compaction;
   if (!c) return "COMPACTED (expected one-time re-cache)";
-  const cost = c.recacheUsd === null ? "price unknown" : `$${c.recacheUsd.toFixed(4)}`;
   const bound = recacheIsUpperBound(c) ? UPPER_BOUND_PREFIX : "";
+  // 8A06: a bound is rounded up, so the figure shown still bounds the share.
+  const cost = c.recacheUsd === null ? "price unknown" : `$${bound ? ceilFixed(c.recacheUsd, 4) : c.recacheUsd.toFixed(4)}`;
   return (
     `COMPACTED: ${fmtInt(c.messagesBefore)} → ${fmtInt(c.messagesAfter)} messages, ${fmtInt(c.keptPrefixTokens)} tok still cached, ` +
     `one-time re-cache ${bound}${fmtInt(c.rewrittenTokens)} tok (${cost}), expected`

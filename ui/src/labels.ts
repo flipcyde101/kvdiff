@@ -17,6 +17,8 @@ import {
   sessionWastedLabel,
   splitHealNotes,
   UPPER_BOUND_PREFIX,
+  ceilFixed,
+  formatUsdUpperBound,
   usageConflictLines,
 } from "../../src/report/measure-labels.js";
 
@@ -143,7 +145,9 @@ export function compactionFigures(c: CompactionFacts): Array<{ label: string; va
   }
   if (confirmed) {
     const bound = recacheIsUpperBound(c) ? UPPER_BOUND_PREFIX : "";
-    figs.push({ label: "One-time cost", value: c.recacheUsd === null ? "Price unknown" : `${bound}$${c.recacheUsd.toFixed(4)}` });
+    // 8A06: a bound is rounded up, so the figure shown still bounds the share.
+    const usd = c.recacheUsd === null ? null : bound ? ceilFixed(c.recacheUsd, 4) : c.recacheUsd.toFixed(4);
+    figs.push({ label: "One-time cost", value: usd === null ? "Price unknown" : `${bound}$${usd}` });
   }
   return figs;
 }
@@ -343,7 +347,7 @@ function costFigure(t: TurnSummary): string | null {
   const d = t.diagnosis;
   if (d.kind === "COMPACTED") {
     const bound = recacheIsUpperBound(d.compaction) ? CELL_UPPER_BOUND : "";
-    if (d.wastedUsd !== null && d.wastedUsd > 0) return `${bound}${formatUsd(d.wastedUsd)} re-cache`;
+    if (d.wastedUsd !== null && d.wastedUsd > 0) return `${bound}${bound ? formatUsdUpperBound(d.wastedUsd) : formatUsd(d.wastedUsd)} re-cache`;
     const rewritten = d.compaction?.rewrittenTokens ?? d.wastedTokens ?? 0;
     if (rewritten > 0) return `${bound}${formatTokens(rewritten)} tok re-cache`;
   }

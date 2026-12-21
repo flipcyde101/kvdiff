@@ -20,6 +20,21 @@ export function formatUsd(n: number): string {
   return `$${n.toFixed(n >= 1 ? 2 : 4)}`;
 }
 
+/**
+ * `n` at `places` decimals, rounded up (8A06): a figure shown after "at most" must not fall below
+ * the bound it stands for. toFixed rounds to the nearest; one rounded down is raised by one unit.
+ */
+export function ceilFixed(n: number, places: number): string {
+  const unit = 10 ** -places;
+  const nearest = Number(n.toFixed(places));
+  return (nearest < n - unit * 1e-6 ? nearest + unit : nearest).toFixed(places);
+}
+
+/** formatUsd for a figure that bounds a value from above: rounded up at the shown precision. */
+export function formatUsdUpperBound(n: number): string {
+  return `$${ceilFixed(n, n >= 1 ? 2 : 4)}`;
+}
+
 export function formatTokens(n: number): string {
   return Math.round(n).toLocaleString("en-US");
 }

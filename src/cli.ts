@@ -21,6 +21,7 @@ import {
   sessionRecacheIsUpperBound,
   turnList,
   UPPER_BOUND_PREFIX,
+  ceilFixed,
 } from "./report/measure-labels.js";
 import { auditLocalLogs, formatLogAuditReport, LOG_AUDIT_SCHEMA_VERSION, LogAuditError } from "./audit/logs.js";
 import type { SessionSummary, TurnSummary } from "./types.js";
@@ -739,7 +740,10 @@ export function formatNotBreakLines(report: SessionReportPayload): string[] {
     const bound = sessionRecacheIsUpperBound(s) ? UPPER_BOUND_PREFIX : "";
     const tokens = `${s.compactionRecacheTokens.toLocaleString("en-US")} tok`;
     const recache =
-      s.compactionRecacheUsd === null ? `price unknown, ${bound}${tokens}` : `${bound}$${s.compactionRecacheUsd.toFixed(4)}, ${tokens}`;
+      s.compactionRecacheUsd === null
+        ? `price unknown, ${bound}${tokens}`
+        : // 8A06: a bound is rounded up, so the figure shown still bounds the share.
+          `${bound}$${bound ? ceilFixed(s.compactionRecacheUsd, 4) : s.compactionRecacheUsd.toFixed(4)}, ${tokens}`;
     lines.push(
       `  ${s.compactionCount} context ${s.compactionCount === 1 ? "compaction" : "compactions"} (expected, not a break; one-time re-cache ${recache})`
     );

@@ -24,6 +24,7 @@ import {
   sessionWastedLabel,
   splitHealNotes,
   UPPER_BOUND_PREFIX,
+  formatUsdUpperBound,
   usageConflictLines,
 } from "./measure-labels.js";
 
@@ -416,7 +417,9 @@ function recacheText(s: SessionSummary): string | null {
   const tokens = s.compactionRecacheTokens ?? 0;
   // An upper bound of the compactions' own share when new items followed a summary.
   const bound = sessionRecacheIsUpperBound(s) ? UPPER_BOUND_PREFIX : "";
-  return `${bound}${usd > 0 || tokens <= 0 ? formatUsd(usd) : `${fmtInt(tokens)} tok`}`;
+  // 8A06: a bound is rounded up, so the figure shown still bounds the share.
+  const dollars = bound ? formatUsdUpperBound(usd) : formatUsd(usd);
+  return `${bound}${usd > 0 || tokens <= 0 ? dollars : `${fmtInt(tokens)} tok`}`;
 }
 
 function breakCost(t: TurnSummary): { text: string; unknown: boolean } {
