@@ -147,10 +147,12 @@ export function createAnthropicUsageAccumulator(): UsageAccumulator {
         providerError ??= errorLabel(err?.type, err?.message);
         return;
       }
-      if (rec.type === "message_stop" || rec.type === "message") {
-        // message_stop ends a stream; a non-streaming body is one whole message.
-        terminal = true;
-      }
+      // message_stop ends a stream. A whole message (a JSON-array body) ends only with its stop_reason
+      // and a content list, as the buffered classifier requires (Neon V07).
+      const wholeMessage =
+        rec.type === "message" && typeof rec.stop_reason === "string" && rec.stop_reason.length > 0 &&
+        (rec.content === undefined || Array.isArray(rec.content));
+      if (rec.type === "message_stop" || wholeMessage) terminal = true;
       if (rec.type === "message_start") {
         const msg = asRecord(rec.message);
         applyUsage(asRecord(msg?.usage) as AnthropicUsageShape | null);

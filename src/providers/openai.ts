@@ -31,6 +31,8 @@ export function createOpenAiUsageAccumulator(): UsageAccumulator {
   const choicesFinished = new Set<number>();
   /** Choices the request asked for (n), when the caller knows it. */
   let expectedChoices = 1;
+  /** expectChoices() named the request's choice count, so an index at or past it is no choice. */
+  let choicesKnown = false;
   let sawPrompt = false;
   let sawCacheRead = false;
   let sawOutput = false;
@@ -69,15 +71,21 @@ export function createOpenAiUsageAccumulator(): UsageAccumulator {
       for (const choice of obj.choices) {
         const rec = asRecord(choice);
         if (!rec) continue;
-        const index = typeof rec.index === "number" && Number.isFinite(rec.index) ? rec.index : 0;
+        // A choice without an index member is the first; any other index must be a whole number from
+        // 0, and below the requested count when one is known (Neon V07). Anything else is no choice.
+        const index = rec.index === undefined ? 0 : rec.index;
+        if (typeof index !== "number" || !Number.isInteger(index) || index < 0) continue;
+        if (choicesKnown && index >= expectedChoices) continue;
         choicesSeen.add(index);
         if (typeof rec.finish_reason === "string" && rec.finish_reason) choicesFinished.add(index);
       }
     }
     // llama.cpp native /completion streams end with stop: true; non-streaming bodies are whole.
     if (obj.stop === true) terminal = true;
-    if (obj.object === "chat.completion" || obj.object === "response") {
-      if (obj.object !== "response" || obj.status === "completed" || obj.status === "incomplete") terminal = true;
+    // A whole Responses object ends with its terminal status and an output list. A chat.completion
+    // object ends like any chunk, by its choices' finish_reason (Neon V07).
+    if (obj.object === "response" && (obj.status === "completed" || obj.status === "incomplete")) {
+      if (obj.output === undefined || Array.isArray(obj.output)) terminal = true;
     }
   };
 
@@ -151,7 +159,10 @@ export function createOpenAiUsageAccumulator(): UsageAccumulator {
       done = true;
     },
     expectChoices(n: number): void {
-      if (Number.isInteger(n) && n > 1) expectedChoices = n;
+      if (Number.isInteger(n) && n > 1) {
+        expectedChoices = n;
+        choicesKnown = true;
+      }
     },
     outcome(): StreamOutcome {
       // Every choice seen has finished, and as many choices as the request asked for were seen (M3).

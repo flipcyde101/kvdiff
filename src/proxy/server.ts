@@ -892,6 +892,8 @@ export function parseProviderBody(
   const acc = createUsageAccumulator(provider);
   const items: unknown[] = Array.isArray(payload) ? payload : [payload];
   const isStream = Array.isArray(payload);
+  // A JSON-array body is a stream: it is held to the requested choices, as an SSE stream is (Neon V07).
+  if (isStream && typeof requestedChoices === "number" && requestedChoices > 1) acc.expectChoices?.(requestedChoices);
   for (const item of items) acc.push(item);
   const outcome = acc.outcome();
   const operation = generationRoute === undefined ? null : healOperationForRoute(provider, generationRoute);
