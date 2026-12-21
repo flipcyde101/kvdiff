@@ -24,6 +24,7 @@ describe("a refresh whose turns load was replaced", () => {
     let active: string | null = null;
     const target: RefreshTarget = {
       fetchSessions: () => sessions.promise,
+      cancelTurns: () => {},
       loadTurns: () => turns.promise,
       getActiveSessionId: () => active,
       setActiveSessionId: (id) => void (active = id),

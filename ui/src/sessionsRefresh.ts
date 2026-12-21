@@ -6,6 +6,8 @@ export interface RefreshTarget {
   fetchSessions(signal: AbortSignal): Promise<SessionSummary[]>;
   /** Load a session's turns; null when a newer load replaced this one (see `TurnsLoader.load`). */
   loadTurns(sessionId: string | null): Promise<SessionTurnsView | null>;
+  /** Cancel a turns load in flight, a session chosen by hand included (see `TurnsLoader.cancel`). */
+  cancelTurns(): void;
   getActiveSessionId(): string | null;
   setActiveSessionId(id: string | null): void;
   setSessions(sessions: SessionSummary[]): void;
@@ -93,9 +95,12 @@ export function createSessionsRefresher(t: RefreshTarget): SessionsRefresher {
     let ambiguous: boolean | null = null;
     const replaced = () => request !== ctrl || ctrl.signal.aborted;
     // R19: a server that refused the token gets no more refreshes until the user signs in again.
+    // Neon U11: nor does a turns load sent to it earlier (a session chosen by hand) get to clear the
+    // notice with its pre-restart turns when it resolves late.
     const signInNeeded = () => {
       ambiguous = null;
       t.reconcile.cancel();
+      t.cancelTurns();
       t.setAuthNeeded(true);
     };
     try {

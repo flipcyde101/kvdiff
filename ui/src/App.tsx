@@ -99,6 +99,7 @@ export function App() {
     refresherRef.current = createSessionsRefresher({
       fetchSessions,
       loadTurns: (id) => loader.load(id),
+      cancelTurns: () => loader.cancel(),
       getActiveSessionId: () => activeSessionIdRef.current,
       setActiveSessionId: (id) => {
         activeSessionIdRef.current = id;

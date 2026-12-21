@@ -44,6 +44,7 @@ function screen() {
       sessionsCalls.push(d);
       return d.promise;
     },
+    cancelTurns: () => {},
     loadTurns: (sessionId) => {
       const answer = deferred<SessionTurnsView | null>();
       turnsCalls.push({ sessionId, answer });

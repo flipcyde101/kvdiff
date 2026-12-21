@@ -26,6 +26,7 @@ function harness() {
         signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })));
         void sessions.promise.then(resolve);
       }),
+    cancelTurns: () => {},
     loadTurns: async (id) => {
       log.push(`loadTurns:${String(id)}`);
       return { sessionId: id, turns: [], status: "ready", error: null } as unknown as SessionTurnsView;

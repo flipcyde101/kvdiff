@@ -21,6 +21,7 @@ function screen(active: string | null, sessions: SessionSummary[]) {
   const state = { active, filterResets: 0, activeAtReset: [] as Array<string | null> };
   const target: RefreshTarget = {
     fetchSessions: async () => sessions,
+    cancelTurns: () => {},
     loadTurns: async (sessionId) => ready(sessionId ?? ""),
     getActiveSessionId: () => state.active,
     setActiveSessionId: (id) => void (state.active = id),
