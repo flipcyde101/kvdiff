@@ -173,9 +173,25 @@ function batchFileCommand(batchPath: string, args: string[]): string[] {
   return ["/e:ON", "/v:OFF", "/d", "/s", "/c", `"${line}"`];
 }
 
-/** cmd.exe by its full path: a bare name would also be looked up in the current directory. */
+/** A Windows environment variable by name: the names are case-insensitive there, object keys are not. */
+function windowsEnv(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  if (env[name]) return env[name];
+  const wanted = name.toLowerCase();
+  for (const [key, value] of Object.entries(env)) {
+    if (value && key.toLowerCase() === wanted) return value;
+  }
+  return undefined;
+}
+
+/**
+ * Windows' own cmd.exe, by its full path. Not %ComSpec%: the quoting above is cmd.exe's, and
+ * ComSpec can name another command processor, which reads the same line differently (N01). Not a
+ * bare name either, which is also looked up in the current directory.
+ */
 function commandProcessor(env: NodeJS.ProcessEnv): string {
-  return env.ComSpec || env.COMSPEC || join(env.SystemRoot || env.SYSTEMROOT || env.windir || "C:\\Windows", "System32", "cmd.exe");
+  const root =
+    windowsEnv(env, "SystemRoot") || windowsEnv(process.env, "SystemRoot") || windowsEnv(env, "windir") || "C:\\Windows";
+  return join(root, "System32", "cmd.exe");
 }
 
 /** Exit status of a command a signal ended: 128 + the signal's number, as a shell reports it (N19). */

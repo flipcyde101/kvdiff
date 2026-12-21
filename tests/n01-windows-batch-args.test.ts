@@ -190,4 +190,16 @@ describe.runIf(WIN)("N01: arguments reach the program behind a Windows batch fil
     writeFileSync(failing, "@echo off\r\nexit /b 7\r\n");
     expect(await run(failing, ["%KVDIFF_TEST_SECRET%"])).toBe(7);
   });
+
+  it("runs a batch file with Windows' own cmd.exe, whatever ComSpec names", async () => {
+    // The quoting is cmd.exe's. ComSpec can name another command processor (a replacement shell
+    // sets it for everything started from it), and that one reads the same line differently.
+    const args = hostile();
+    const env: NodeJS.ProcessEnv = { ...process.env, KV_ARGS_OUT: out, KVDIFF_TEST_SECRET: SECRET };
+    for (const key of Object.keys(env)) if (key.toLowerCase() === "comspec") delete env[key];
+    env.ComSpec = process.execPath;
+    expect(await runWrappedCommand({ command: [plainCmd, ...args], proxyUrl: "http://127.0.0.1:1", sessionId: "s-n01", env })).toBe(0);
+    expect(JSON.parse(readFileSync(out, "utf8"))).toEqual(args);
+    expect(existsSync(pwned)).toBe(false);
+  });
 });
