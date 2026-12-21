@@ -61,8 +61,11 @@ export function encodeHistory(h: HistoryProof | undefined): string | null {
 
 /**
  * How a stored history relates to the current request: `ancestor` when the stored history is a
- * prefix of the current one, and the number of leading messages they share. Null when the stored
- * value is missing, of another version or of another shape: nothing is proven.
+ * prefix of the current one, its `length` and how much of it the two share: in messages, or for a
+ * prompt completion in characters (all of the prompt when it is a prefix, else 0: a hash shows no
+ * partial overlap). Lengths are compared only among candidates of one shape, so the longest proven
+ * ancestor can be told from a shorter one (N33). Null when the stored value is missing, of another
+ * version or of another shape: nothing is proven.
  */
 export function compareHistory(
   stored: string | null | undefined,
@@ -90,7 +93,7 @@ export function compareHistory(
     if (!m) return null;
     const length = Number(m[1]);
     const ancestor = current.text.length >= length && hashValue(current.text.slice(0, length)) === m[2];
-    return { ancestor, shared: ancestor ? 1 : 0, length: 1 };
+    return { ancestor, shared: ancestor ? length : 0, length };
   }
   return null;
 }
