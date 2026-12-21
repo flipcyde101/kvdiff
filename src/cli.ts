@@ -11,6 +11,7 @@ import { seedDemoSession } from "./demo/fixture.js";
 import { runWrappedCommand } from "./launcher/spawn.js";
 import { formatExitSummary, formatTurnLine } from "./launcher/hud.js";
 import {
+  compactionRejectedShortText,
   compactionStructureShown,
   PARTIAL_LOSS_NOTE,
   POSSIBLE_COMPACTION_NOTE,
@@ -723,8 +724,8 @@ function isIncompleteGeneration(t: Pick<TurnSummary, "generationStatus">): boole
 
 /**
  * Text-report lines for the turns the break list leaves out (N12): compactions, with their one-time
- * re-cache, possible compactions (a note on a turn of another kind, so no count names them), and
- * incomplete generations.
+ * re-cache, possible compactions (a note on a turn of another kind, so no count names them),
+ * compaction candidates the store did not use (with the reason), and incomplete generations.
  */
 export function formatNotBreakLines(report: SessionReportPayload): string[] {
   const s = report.session;
@@ -744,6 +745,16 @@ export function formatNotBreakLines(report: SessionReportPayload): string[] {
     lines.push(
       `  ${possible.length} possible context ${possible.length === 1 ? "compaction" : "compactions"} (${turnList(possible)}: ${POSSIBLE_COMPACTION_NOTE})`
     );
+  }
+  // Turns checked as a compaction of an earlier turn and not compared with it, with the reason.
+  const rejected = report.turns.filter((t) => t.diagnosis.compactionCandidateRejected);
+  if (rejected.length > 0) {
+    const shown = rejected
+      .slice(0, 8)
+      .map((t) => `turn ${t.turnIndex}: ${compactionRejectedShortText(t.diagnosis.compactionCandidateRejected!)}`)
+      .join("; ");
+    const more = rejected.length > 8 ? `; and ${rejected.length - 8} more` : "";
+    lines.push(`  ${rejected.length} compaction ${rejected.length === 1 ? "candidate" : "candidates"} not used (${shown}${more})`);
   }
   const incomplete = report.turns.filter(isIncompleteGeneration).length;
   if (incomplete > 0) {

@@ -7,7 +7,10 @@ import type {
   BaselineRelation,
   BodyStatus,
   CacheDiagnosis,
+  CompactionCandidateRejection,
+  CompactionEvidenceGap,
   CompactionFacts,
+  CompactionRejectionReason,
   CostStatus,
   CostUncertaintyReason,
   GenerationStatus,
@@ -1197,12 +1200,30 @@ export class KvStore {
       const turnIndex = this.getNextTurnIndex(sessionId);
       // The builder runs once, against the final baseline (S02): a provisional compaction comparison
       // is resolved first with the caller's pure diagnosis, and without one it is not offered.
-      const prevTurn = options?.diagnose ? resolveBaseline(selection, options.diagnose) : selection.turn;
-      const note =
-        options?.diagnose && selection.possiblePredecessor && prevTurn === selection.turn && !openerSentBefore(selection)
-          ? possiblePredecessorNote(options.diagnose(selection.possiblePredecessor), selection.possiblePredecessor)
-          : null;
+      const judged = options?.diagnose
+        ? judgeCompactionCandidate(selection, options.diagnose)
+        : {
+            turn: selection.turn,
+            // Without the pure diagnosis the candidate is not judged at all (F01, see `unjudged` below).
+            rejection: selection.compactionCandidate
+              ? candidateRejection(selection.compactionCandidate, "predecessor", openerSentBefore(selection) ? "opener_sent_before" : "not_judged")
+              : null,
+          };
+      const prevTurn = judged.turn;
+      let rejection = judged.rejection;
+      let note: CompactionFacts | null = null;
+      const possible = selection.possiblePredecessor;
+      if (options?.diagnose && possible && prevTurn === selection.turn) {
+        if (openerSentBefore(selection)) {
+          rejection = candidateRejection(possible, "unproven", "opener_sent_before");
+        } else {
+          const against = options.diagnose(possible);
+          note = possiblePredecessorNote(against, possible);
+          if (!note) rejection = rejectionFromDiagnosis(against, possible, "unproven");
+        }
+      }
       let built = buildTurn(prevTurn, turnIndex);
+      if (rejection) built = { ...built, diagnosis: { ...built.diagnosis, compactionCandidateRejected: rejection } };
       // A truncated search is recorded whatever the diagnosis (R10).
       if (selection.searchTruncated) built = { ...built, diagnosis: { ...built.diagnosis, baselineSearchTruncated: true } };
       if (unreliableCandidates !== null && prevTurn === null && built.diagnosis.kind === "FIRST_TURN") {
@@ -2151,10 +2172,43 @@ export function resolveBaseline(
   sel: { turn: TurnRecord | null; compactionCandidate: TurnRecord | null; unreliableCandidates?: number | null },
   diagnose: (prevTurn: TurnRecord | null) => CacheDiagnosis
 ): TurnRecord | null {
-  if (sel.compactionCandidate && !openerSentBefore(sel) && keepsCompactionComparison(diagnose(sel.compactionCandidate))) {
-    return sel.compactionCandidate;
-  }
-  return sel.turn;
+  return judgeCompactionCandidate(sel, diagnose).turn;
+}
+
+/**
+ * resolveBaseline() with the reason a provisional compaction comparison was not kept, when there was
+ * one (see CompactionCandidateRejection).
+ */
+function judgeCompactionCandidate(
+  sel: { turn: TurnRecord | null; compactionCandidate: TurnRecord | null; unreliableCandidates?: number | null },
+  diagnose: (prevTurn: TurnRecord | null) => CacheDiagnosis
+): { turn: TurnRecord | null; rejection: CompactionCandidateRejection | null } {
+  const candidate = sel.compactionCandidate;
+  if (!candidate) return { turn: sel.turn, rejection: null };
+  if (openerSentBefore(sel)) return { turn: sel.turn, rejection: candidateRejection(candidate, "predecessor", "opener_sent_before") };
+  const against = diagnose(candidate);
+  if (keepsCompactionComparison(against)) return { turn: candidate, rejection: null };
+  return { turn: sel.turn, rejection: rejectionFromDiagnosis(against, candidate, "predecessor") };
+}
+
+function candidateRejection(
+  candidate: TurnRecord,
+  link: CompactionCandidateRejection["link"],
+  reason: CompactionRejectionReason,
+  evidenceGaps?: CompactionEvidenceGap[]
+): CompactionCandidateRejection {
+  return { candidateTurnIndex: candidate.turnIndex, link, reason, ...(evidenceGaps ? { evidenceGaps } : {}) };
+}
+
+/** Why the diagnosis against a candidate did not make it a compaction comparison (or a note). */
+function rejectionFromDiagnosis(
+  against: CacheDiagnosis,
+  candidate: TurnRecord,
+  link: CompactionCandidateRejection["link"]
+): CompactionCandidateRejection {
+  const c = against.compaction;
+  if (!c) return candidateRejection(candidate, link, "not_compaction");
+  return candidateRejection(candidate, link, "evidence_incomplete", [...(c.evidenceGaps ?? [])]);
 }
 
 /**

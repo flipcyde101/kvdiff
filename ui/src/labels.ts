@@ -3,6 +3,7 @@ import { highlightSnippetAt } from "../../src/diff/highlight.js";
 import type { CompactionFacts, LocationUnavailableReason, UsageCounters } from "../../src/types.js";
 import {
   BASELINE_INFERRED_LABEL,
+  compactionRejectedNote,
   COST_UNCERTAIN_LABEL,
   costUncertainNote,
   evidenceGapsText,
@@ -22,6 +23,7 @@ import {
 // One formatter per figure, shared with the share reports (src/report/measure-labels.ts).
 export {
   BASELINE_INFERRED_LABEL,
+  compactionRejectedNote,
   COST_UNCERTAIN_LABEL,
   formatTokens,
   formatUsd,

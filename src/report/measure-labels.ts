@@ -5,6 +5,7 @@
  */
 import type {
   CacheDiagnosis,
+  CompactionCandidateRejection,
   CompactionEvidenceGap,
   CompactionFacts,
   CostUncertaintyReason,
@@ -184,6 +185,44 @@ export const POSSIBLE_COMPACTION_NOTE = "not confirmed, so not counted as an exp
 /** "turns 5, 9 (not confirmed, so not counted as an expected re-cache)": turn numbers and fixed words only. */
 export function possibleCompactionsText(indexes: readonly number[]): string {
   return `${turnList(indexes)} (${POSSIBLE_COMPACTION_NOTE})`;
+}
+
+/** The few words a text report gives for why a compaction candidate was not used. */
+export function compactionRejectedShortText(r: CompactionCandidateRejection): string {
+  const reason =
+    r.reason === "opener_sent_before"
+      ? "an earlier turn starts with its first message"
+      : r.reason === "not_compaction"
+        ? "not structured like a compaction"
+        : r.reason === "not_judged"
+          ? "not judged"
+          : evidenceGapsText(r.evidenceGaps) || "evidence incomplete";
+  return `not a compaction of turn ${r.candidateTurnIndex}: ${reason}`;
+}
+
+/**
+ * The note for a turn the store checked as a compaction of an earlier turn and did not compare with
+ * it (see CompactionCandidateRejection); null when there is none. Fixed words and turn numbers only.
+ */
+export function compactionRejectedNote(
+  d: Pick<CacheDiagnosis, "compactionCandidateRejected">
+): { title: string; detail: string } | null {
+  const r = d.compactionCandidateRejected;
+  if (!r) return null;
+  const n = `turn #${r.candidateTurnIndex}`;
+  const why =
+    r.reason === "opener_sent_before"
+      ? "an earlier turn starts with this request's first message, so it continues that conversation."
+      : r.reason === "not_compaction"
+        ? `compared with ${n}, the request is not structured like a compaction.`
+        : r.reason === "not_judged"
+          ? "it was recorded without a diagnosis that could judge it."
+          : `the request is shaped like a compaction of it, but the evidence is missing` +
+            `${evidenceGapsText(r.evidenceGaps) ? ` (${evidenceGapsText(r.evidenceGaps)})` : ""}.`;
+  return {
+    title: `Not a compaction of ${n}`,
+    detail: `kvdiff checked whether this request compacts ${n} and did not compare it with that turn: ${why}`,
+  };
 }
 
 /** In front of a re-cache figure that bounds a compaction's own share from above. */

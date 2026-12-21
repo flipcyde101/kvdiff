@@ -8,6 +8,7 @@ import {
   hitLabel,
   inspectorHitText,
   inspectorLocation,
+  compactionRejectedNote,
   isBreakTurn,
   lossIsHot,
   possibleCompactionFacts,
@@ -51,6 +52,8 @@ export function DiffInspector({ turn }: Props) {
   // A turn shaped like a compaction, with partial evidence: a note, not an expected re-cache.
   const possible = possibleCompactionNote(turn);
   const possibleFacts = possibleCompactionFacts(d);
+  // A compaction candidate the store did not use, and why.
+  const rejected = compactionRejectedNote(d);
   const conflict = usageConflictNote(turn.usage);
   const loss = turnLossLabel(turn);
   // A11: an unavailable location (or unreliable baseline) hides stray stored coordinates too.
@@ -166,6 +169,12 @@ export function DiffInspector({ turn }: Props) {
             ))}
           </dl>
         </section>
+      )}
+
+      {rejected && (
+        <p class="gen-note" role="note">
+          <strong>{rejected.title}:</strong> {rejected.detail}
+        </p>
       )}
 
       {conflict && (

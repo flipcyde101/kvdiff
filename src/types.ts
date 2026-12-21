@@ -169,6 +169,33 @@ export type CompactionEvidenceGap =
   | "prefix_not_served";
 
 /**
+ * Why a request was not compared with the turn the store checked it against as a compaction:
+ * - opener_sent_before: an earlier turn starts with this request's first message, so the request
+ *   continues that conversation (a compaction's summary is new).
+ * - not_compaction: against that turn the request is not structured like a compaction at all.
+ * - evidence_incomplete: it is shaped like one, but a structural check failed (see evidenceGaps).
+ * - not_judged: it was recorded without a diagnosis that could judge the candidate.
+ */
+export type CompactionRejectionReason = "opener_sent_before" | "not_compaction" | "evidence_incomplete" | "not_judged";
+
+/**
+ * A compaction candidate the store did not use for this turn. A note only: the turn keeps its own
+ * comparison and accounting.
+ */
+export interface CompactionCandidateRejection {
+  /** The earlier turn this request was checked as a compaction of. */
+  candidateTurnIndex: number;
+  /**
+   * How that turn was found: "predecessor" (the same conversation identity, one chain), or
+   * "unproven" (nothing identifies the conversation, so it could have been a note at most).
+   */
+  link: "predecessor" | "unproven";
+  reason: CompactionRejectionReason;
+  /** With evidence_incomplete: the evidence the diagnosis against that turn found missing. */
+  evidenceGaps?: CompactionEvidenceGap[];
+}
+
+/**
  * What a context compaction replaced and what it cost to process again (uncachedTokens, newContentTokens,
  * attribution and confidence are absent on rows recorded before kvdiff 0.2.0). On a COMPACTED turn the
  * evidence is confirmed (`confidence: "confirmed"`, `expected: true`) and the turn is kept out of
@@ -317,6 +344,8 @@ export interface CacheDiagnosis {
   ttlUncertain?: boolean;
   /** Set on COMPACTED turns; see CompactionFacts. */
   compaction?: CompactionFacts;
+  /** Set when the store checked this request as a compaction of an earlier turn and did not use it. */
+  compactionCandidateRejected?: CompactionCandidateRejection;
   /**
    * FIRST_TURN only: earlier requests share this conversation's opening message but none is a
    * proven ancestor, so no comparison was made (rather than guessing the most recent one).
