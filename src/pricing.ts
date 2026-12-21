@@ -441,12 +441,29 @@ export interface CostEstimate {
   outputCostUsd: number;
 }
 
+/** The usage with every token counter at zero or more. */
+function nonNegativeUsage(usage: TokenUsage): TokenUsage {
+  const keys = [
+    "inputTokens", "cacheReadTokens", "cacheWriteTokens", "cacheWrite5mTokens", "cacheWrite1hTokens",
+    "outputTokens", "totalPromptTokens", "toolUsePromptTokens", "effectivePromptTokens",
+  ] as const;
+  if (!keys.some((k) => typeof usage[k] === "number" && (usage[k] as number) < 0)) return usage;
+  const out: TokenUsage = { ...usage };
+  for (const k of keys) {
+    const v = out[k];
+    if (typeof v === "number" && v < 0) (out as unknown as Record<string, number>)[k] = 0;
+  }
+  return out;
+}
+
 export function estimateCost(
   model: string,
   usage: TokenUsage,
   expectedCacheableTokens = 0,
   options?: { provider?: ProviderKind; ttl1h?: boolean; atMs?: number }
 ): CostEstimate {
+  // A count below zero is no count: nothing is priced from it (eighth review, R14).
+  usage = nonNegativeUsage(usage);
   const reportedPrompt =
     usage.totalPromptTokens > 0
       ? usage.totalPromptTokens

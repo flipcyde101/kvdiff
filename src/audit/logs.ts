@@ -307,10 +307,13 @@ interface PromptEvidence {
   inputTokens?: number;
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
+  /** Claude: the TTL buckets a sparse copy reported (eighth review, T03). */
+  cacheWrite5mTokens?: number;
+  cacheWrite1hTokens?: number;
   /** Codex: the whole prompt (its input_tokens holds reads and writes too). */
   totalPromptTokens?: number;
 }
-const EVIDENCE_KEYS = ["inputTokens", "cacheReadTokens", "cacheWriteTokens", "totalPromptTokens"] as const;
+const EVIDENCE_KEYS = ["inputTokens", "cacheReadTokens", "cacheWriteTokens", "cacheWrite5mTokens", "cacheWrite1hTokens", "totalPromptTokens"] as const;
 
 function promptEvidence(counters: PromptEvidence): PromptEvidence | undefined {
   const out: PromptEvidence = {};
@@ -321,9 +324,24 @@ function promptEvidence(counters: PromptEvidence): PromptEvidence | undefined {
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-/** Two copies of one request name different values for the same prompt counter. */
-function evidenceConflicts(a: PromptEvidence | undefined, b: PromptEvidence | undefined): boolean {
-  return a !== undefined && b !== undefined && EVIDENCE_KEYS.some((k) => a[k] !== undefined && b[k] !== undefined && a[k] !== b[k]);
+/**
+ * Two copies of one request name different values for the same prompt counter. A measured copy
+ * without a write count of its own (cacheWriteImplied) reports no writes to compare.
+ */
+function evidenceConflicts(
+  a: (PromptEvidence & { cacheWriteImplied?: boolean }) | undefined,
+  b: (PromptEvidence & { cacheWriteImplied?: boolean }) | undefined
+): boolean {
+  if (a === undefined || b === undefined) return false;
+  const implied = a.cacheWriteImplied === true || b.cacheWriteImplied === true;
+  return EVIDENCE_KEYS.some(
+    (k) => !(implied && k === "cacheWriteTokens") && a[k] !== undefined && b[k] !== undefined && a[k] !== b[k]
+  );
+}
+
+/** A counter a log reported below zero: no count, and no measurement of the request (R14). */
+function negativeCounter(...values: unknown[]): boolean {
+  return values.some((v) => typeof v === "number" && v < 0);
 }
 
 /** Where a request without enough cache counters sat in its stream (it bounds the comparisons around it). */
@@ -545,6 +563,10 @@ function parseClaudeFile(out: SourceRows, scan: ScanState, logFile: LogFile): vo
       const w1 = optNum(cc.ephemeral_1h_input_tokens);
       const aggregate = optNum(usage.cache_creation_input_tokens);
       const writeMeasured = aggregate !== undefined || (w5 !== undefined && w1 !== undefined);
+      if (negativeCounter(usage.input_tokens, usage.cache_read_input_tokens, aggregate, w5, w1, usage.output_tokens)) {
+        putUnmeasured(out, dedupeKey, { timestampMs: ts, streamKey, model, contradictory: true }, false);
+        continue;
+      }
       // Without both cache counters the hit rate and any loss are unknown, not 0. Any record with a
       // token in it counts (zero ordinary input with many reads is still a request).
       // Missing ordinary input is not a zero either (M4).
@@ -556,6 +578,8 @@ function parseClaudeFile(out: SourceRows, scan: ScanState, logFile: LogFile): vo
             inputTokens: optNum(usage.input_tokens),
             cacheReadTokens: optNum(usage.cache_read_input_tokens),
             cacheWriteTokens: aggregate,
+            cacheWrite5mTokens: w5,
+            cacheWrite1hTokens: w1,
           });
           putUnmeasured(out, dedupeKey, { timestampMs: ts, streamKey, model, outputTokens: num(usage.output_tokens), reported }, false);
         }
@@ -634,12 +658,22 @@ function parseCodexFile(out: SourceRows, scan: ScanState, logFile: LogFile): voi
       if (ts === null) continue;
 
       const prompt = num(last.input_tokens);
+      const dedupeKey = `${file}::${num(tot.input_tokens)}:${num(tot.cached_input_tokens)}:${num(tot.output_tokens)}:${num(tot.total_tokens)}`;
+      // A negative counter is no count (R14), and writes above the whole prompt are impossible
+      // whatever the reads were (T03): checked before a copy without reads is taken as sparse.
+      const reportedWrites = optNum(last.cache_write_input_tokens);
+      if (
+        negativeCounter(last.input_tokens, last.cached_input_tokens, last.cache_write_input_tokens, last.output_tokens) ||
+        (reportedWrites !== undefined && reportedWrites > prompt)
+      ) {
+        putUnmeasured(out, dedupeKey, { timestampMs: ts, streamKey: file, model: currentModel, contradictory: true }, true);
+        continue;
+      }
       if (prompt === 0) continue;
 
-      const dedupeKey = `${file}::${num(tot.input_tokens)}:${num(tot.cached_input_tokens)}:${num(tot.output_tokens)}:${num(tot.total_tokens)}`;
       if (optNum(last.cached_input_tokens) === undefined) {
         // No cache-read counter: the hit rate and any loss are unknown, not 0.
-        const reported = promptEvidence({ totalPromptTokens: prompt });
+        const reported = promptEvidence({ totalPromptTokens: prompt, cacheWriteTokens: reportedWrites });
         putUnmeasured(out, dedupeKey, { timestampMs: ts, streamKey: file, model: currentModel, outputTokens: num(last.output_tokens), reported }, true);
         continue;
       }
@@ -894,7 +928,9 @@ export function auditLocalLogs(options: AuditLogsOptions = {}): LogAuditReport {
   };
   const has = (r: SourceRows): boolean => r.rows.size > 0 || r.unmeasured.size > 0;
 
-  if (options.path) {
+  // An empty path (an unset shell variable) is a path that does not exist, never the default
+  // locations (eighth review, R14).
+  if (options.path !== undefined) {
     const claude = newSourceRows();
     const codex = newSourceRows();
     const read = load(options.path, true, [(f) => parseClaudeFile(claude, scan, f), (f) => parseCodexFile(codex, scan, f)]);
