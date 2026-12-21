@@ -1199,26 +1199,61 @@ interface SystemBlock {
   marker?: true;
 }
 
-/** Members that do not change what the model reads: where a cache breakpoint is set. */
-const NOT_PROMPT_MEMBERS = new Set(["cache_control"]);
+/**
+ * S05: how deep a system block's other members may nest and still be compared. Real metadata (a
+ * `name`, a `thought`, citations, video offsets) is a few levels deep; a block nested past this
+ * cannot be compared, so the walk ends there and no later clock is pinned.
+ */
+const META_MAX_DEPTH = 64;
 
 /**
- * R15 / 8A01: every member of an object besides `omit` and the cache markers, as one stable
- * string (keys sorted at every level), so the walk sees a changed `name`, `role`, `thought`,
- * `citations` or part `type` next to an unchanged text.
+ * One JSON value as a stable string, read from its bytes: object keys sorted, whitespace dropped,
+ * and every scalar exactly as sent (number spellings, integers beyond 2^53 and string escapes are
+ * not parsed, so values the provider may read differently never compare equal). Null when the
+ * value cannot be compared: it nests deeper than `META_MAX_DEPTH`, an object names a key twice,
+ * or (Gemini) an object carries both spellings of one field (N34). Recursion is bounded by the
+ * depth check, so a deeply nested value can never overflow the stack (S05).
  */
-function metaKey(buf: Buffer, obj: JsonObjectSpans, omit: readonly string[]): string {
-  const sorted = (v: unknown): unknown =>
-    Array.isArray(v)
-      ? v.map(sorted)
-      : v !== null && typeof v === "object"
-        ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted((v as Record<string, unknown>)[k])]))
-        : v;
-  const kept = obj.members
-    .filter((m) => !omit.includes(m.key) && !NOT_PROMPT_MEMBERS.has(m.key))
-    .map((m) => [m.key, sorted(JSON.parse(buf.toString("utf8", m.value.start, m.value.end)))] as const)
-    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-  return kept.length === 0 ? "" : JSON.stringify(Object.fromEntries(kept));
+function stableJson(buf: Buffer, span: JsonSpan, gemini: boolean, depth: number): string | null {
+  const kind = kindAt(buf, span);
+  if (kind !== "object" && kind !== "array") return buf.toString("utf8", span.start, span.end);
+  if (depth >= META_MAX_DEPTH) return null;
+  const out: string[] = [];
+  if (kind === "array") {
+    for (const el of readArray(buf, span.start).elements) {
+      const v = stableJson(buf, el, gemini, depth + 1);
+      if (v === null) return null;
+      out.push(v);
+    }
+    return `[${out.join(",")}]`;
+  }
+  const obj = readObject(buf, span.start);
+  if (hasDuplicateKeys(obj) || (gemini && namedTwice(obj, () => false) !== null)) return null;
+  for (const m of [...obj.members].sort((a, b) => compareCodeUnit(a.key, b.key))) {
+    const v = stableJson(buf, m.value, gemini, depth + 1);
+    if (v === null) return null;
+    out.push(`${JSON.stringify(m.key)}:${v}`);
+  }
+  return `{${out.join(",")}}`;
+}
+
+/**
+ * R15 / 8A01: every member of an object besides `omit` (and, on Anthropic, the `cache_control`
+ * breakpoint marker, which does not change what the model reads) as one stable string, so the
+ * walk sees a changed `name`, `role`, `thought`, `citations` or part `type` next to an unchanged
+ * text. Null when the members cannot be compared (see `stableJson`); such a block ends the walk.
+ */
+function metaKey(provider: ProviderKind, buf: Buffer, obj: JsonObjectSpans, omit: readonly string[]): string | null {
+  const gemini = provider === "gemini";
+  if (hasDuplicateKeys(obj) || (gemini && namedTwice(obj, () => false) !== null)) return null;
+  const kept: string[] = [];
+  for (const m of [...obj.members].sort((a, b) => compareCodeUnit(a.key, b.key))) {
+    if (omit.includes(m.key) || (provider === "anthropic" && m.key === "cache_control")) continue;
+    const v = stableJson(buf, m.value, gemini, 1);
+    if (v === null) return null;
+    kept.push(`${JSON.stringify(m.key)}:${v}`);
+  }
+  return kept.length === 0 ? "" : `{${kept.join(",")}}`;
 }
 
 /**
@@ -1235,6 +1270,9 @@ function systemBlocks(provider: ProviderKind, operation: HealOperation, buf: Buf
   const out: SystemBlock[] = [];
   const member = (obj: JsonObjectSpans, key: string) => findMember(obj, key)?.value;
   const block = (key: string, span: JsonSpan | undefined) => out.push({ key, text: span && isStringAt(buf, span) ? span : null });
+  /** S05: a block whose other members cannot be compared; it holds no text, so the walk ends there. */
+  const uncomparable = (key: string) => out.push({ key: `${key}.uncomparable`, text: null });
+  const meta = (obj: JsonObjectSpans, omit: readonly string[]) => metaKey(provider, buf, obj, omit);
   /** R15: an empty list or absent content, as one marker block `<key>.empty`. */
   const marker = (key: string) => out.push({ key: `${key}.empty`, text: null, marker: true });
   /**
@@ -1249,7 +1287,9 @@ function systemBlocks(provider: ProviderKind, operation: HealOperation, buf: Buf
       const part = readObject(buf, el.start);
       const typeSpan = member(part, "type");
       const textType = typeSpan === undefined || readString(buf, typeSpan) === "text";
-      block(`${key}.${i}${metaKey(buf, part, ["text"])}`, textType ? member(part, "text") : undefined);
+      const partMeta = meta(part, ["text"]);
+      if (partMeta === null) return uncomparable(`${key}.${i}`);
+      block(`${key}.${i}${partMeta}`, textType ? member(part, "text") : undefined);
     });
   };
   /** A string (block `<key>`) or a list of text parts (blocks `<key>.<index>`). */
@@ -1273,7 +1313,11 @@ function systemBlocks(provider: ProviderKind, operation: HealOperation, buf: Buf
     const instruction = readObject(buf, si.start);
     const list = member(instruction, "parts");
     // R15: the instruction's own members (its `role`) belong to every block's key.
-    if (list && isArrayAt(buf, list)) parts(`parts${metaKey(buf, instruction, ["parts"])}`, list);
+    if (list && isArrayAt(buf, list)) {
+      const instructionMeta = meta(instruction, ["parts"]);
+      if (instructionMeta === null) uncomparable("parts");
+      else parts(`parts${instructionMeta}`, list);
+    }
     return out;
   }
   // OpenAI / local-openai: Responses `instructions`, or Chat Completions leading system/developer messages
@@ -1292,7 +1336,12 @@ function systemBlocks(provider: ProviderKind, operation: HealOperation, buf: Buf
     const role = roleSpan ? readString(buf, roleSpan) : undefined;
     if (role !== "system" && role !== "developer") break;
     // 8A01: the message's other members (its `name`) belong to its blocks' keys.
-    content(`messages.${i}.${role}${metaKey(buf, msg, ["role", "content"])}`, member(msg, "content"));
+    const messageMeta = meta(msg, ["role", "content"]);
+    if (messageMeta === null) {
+      uncomparable(`messages.${i}.${role}`);
+      break;
+    }
+    content(`messages.${i}.${role}${messageMeta}`, member(msg, "content"));
   }
   return out;
 }
@@ -1350,7 +1399,14 @@ function timestampEdits(
   } catch {
     return [];
   }
-  const currBlocks = systemBlocks(provider, operation, curr, currRoot);
+  // S05: the current request's blocks are read under their own guard too. A block that cannot be
+  // read gives no pin; it must not cost the request its tool sorting or cache key.
+  let currBlocks: SystemBlock[];
+  try {
+    currBlocks = systemBlocks(provider, operation, curr, currRoot);
+  } catch {
+    return [];
+  }
   const edits: ByteEdit[] = [];
   for (let k = 0; k < currBlocks.length; k++) {
     const b = baseBlocks[k];
