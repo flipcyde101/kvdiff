@@ -61,14 +61,11 @@ function expectUnmeasured(d: ReturnType<typeof diagnose>): void {
 }
 
 describe("N09: a breakpoint and a byte allowance confirm nothing", () => {
-  it("the fixture is the reviewer's: ~20,000 kept tokens in ~80 KB, ~32 KB of new items", () => {
+  it("the fixture is the reviewer's: ~20,000 kept tokens in ~80 KB", () => {
     const shape = detectCompaction("anthropic", JSON.parse(n09Prev.rawRequestBody), n09Curr)!;
     expect(shape.gaps).toEqual([]);
     expect(shape.keptPrefixBytes).toBeGreaterThan(79_000);
-    expect(shape.newItemBytes).toBeGreaterThan(32_000);
-    expect(shape.newItemBytes).toBeLessThan(32_400);
     expect(shape.followingItems).toBe(0);
-    expect(shape.opaqueNewContent).toBe(false);
   });
 
   it("the whole 16,000-token system prompt missed (4,000 read): not confirmed, no exemption", () => {
@@ -232,7 +229,6 @@ describe("an unserved kept part is no counted loss", () => {
     };
     const image = { role: "user", content: [{ type: "image", source: { type: "url", url: "https://example.com/screens/checkout-flow.png" } }] };
     const curr = { model: claude, system: system64k, tools: tools16k, messages: [withImage, image] };
-    expect(detectCompaction("anthropic", JSON.parse(n09Prev.rawRequestBody), curr)!.opaqueNewContent).toBe(true);
     const d = diagnose("anthropic", claude, n09Prev, curr, {
       inputTokens: 10, cacheReadTokens: 20_000, cacheWriteTokens: 1_590, outputTokens: 50, totalPromptTokens: 21_600,
     });

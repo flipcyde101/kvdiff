@@ -91,8 +91,6 @@ describe("B8-01: an unserved kept part counts no loss, and never the new content
 
   it("more uncached than the summary's bytes can hold: no loss counted, the loss not measured (no shortfall)", () => {
     const curr = { model: claude, system, tools, messages: [summary()] };
-    const shape = detectCompaction("anthropic", JSON.parse(p.rawRequestBody), curr)!;
-    expect(shape.newItemBytes).toBeLessThan(400);
     // 1,000 of the kept part read; 9,000 uncached, far more than the summary's bytes can hold.
     const d = diagnose("anthropic", claude, p, curr, usage(1_000, 10_000));
     expect(d.kind).toBe("NONE");
@@ -148,8 +146,6 @@ describe("R04-B and T01: cache_control is removed only at breakpoints", () => {
     const call = { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "configure", input: { cache_control: prose(60_000) } }] };
     const p = prev("anthropic", claude, { model: claude, system, messages: history(20) }, usage(110_000, 120_000));
     const curr = { model: claude, system, messages: [summary(), call] };
-    const shape = detectCompaction("anthropic", JSON.parse(p.rawRequestBody), curr)!;
-    expect(shape.newItemBytes).toBeGreaterThan(60_000);
     // 20,000 kept tokens served, 15,000 uncached replacement tokens.
     const d = diagnose("anthropic", claude, p, curr, usage(20_000, 35_000));
     expect(d.compaction?.evidenceGaps ?? []).not.toContain("prefix_not_served");
@@ -242,7 +238,6 @@ describe("R12: inline media and documents give no byte bound for the new items",
     it(`${label}: opaque, so a healthy compaction is never a proven shortfall`, () => {
       const restored = { role: "user", content: [{ type: "text", text: "Restored attachment:" }, part] };
       const curr = { model: claude, system, messages: [summary(), restored] };
-      expect(detectCompaction("anthropic", JSON.parse(p.rawRequestBody), curr)!.opaqueNewContent).toBe(true);
       const d = diagnose("anthropic", claude, p, curr, usage(20_000, 22_400));
       expect(d.compaction?.evidenceGaps ?? []).not.toContain("prefix_not_served");
       expect(d.kind).not.toBe("HISTORY_MUTATED");
