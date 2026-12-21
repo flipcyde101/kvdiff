@@ -638,7 +638,6 @@ const C_SETTINGS: Record<string, MemberRule> = Object.fromEntries(
     "audio",
     "frequency_penalty",
     "function_call",
-    "functions",
     "logit_bias",
     "logprobs",
     "max_completion_tokens",
@@ -706,8 +705,13 @@ const C_TOOLS = opt(
     })
   )
 );
+/**
+ * H8 (round 9): the legacy `functions` list is checked like a function tool, entry by entry, so a
+ * definition without a nonempty name (or with a member no table names) is not understood.
+ */
+const C_FUNCTIONS = opt(list(record(FUNCTION_DEFINITION)));
 const chatRequest = (settings: Record<string, MemberRule>): Rule =>
-  record({ model: opt(SETTING), messages: list(C_MESSAGE), tools: C_TOOLS, prompt_cache_key: opt(STR), ...settings });
+  record({ model: opt(SETTING), messages: list(C_MESSAGE), tools: C_TOOLS, functions: C_FUNCTIONS, prompt_cache_key: opt(STR), ...settings });
 const OPENAI_CHAT: Rule = chatRequest(C_SETTINGS);
 const LOCAL_CHAT: Rule = chatRequest({ ...C_SETTINGS, ...LOCAL_SETTINGS });
 
