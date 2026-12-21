@@ -141,7 +141,6 @@ describe("N14: a Google request that is not a generation route keeps its token w
       "/v1/chat/completions",
       "/v1/responses/resp_1/cancel",
       "/v1/organization/projects/proj_1/api_keys",
-      "/v1beta/openai/chat/completions", // Gemini's OpenAI-compatible surface: an OpenAI-shaped client
     ]) {
       expect(provider(path), path).toBe("openai");
     }
@@ -209,5 +208,63 @@ describe("N14: the other providers' routes behind a route prefix", () => {
     // Generation routes are matched whole (M2): only the configured prefix may stand in front of
     // one. Which upstream such a request is forwarded to is detectProvider's decision.
     expect(recorded).toEqual([]);
+  });
+});
+
+/*
+ * Neon R01 (routing): a Google OAuth client calls more than model methods. `/v1beta`, `/v1beta1`
+ * and `/v1alpha` are Google's own API versions, so every path under them is Google's, whatever
+ * the method: cached contents, files, model listings, Gemini's OpenAI-compatible surface and
+ * Vertex AI resources on v1alpha. Before, those missed the Google-only route and went, Bearer token
+ * included, to the OpenAI upstream.
+ */
+describe("R01: a path under a Google-only API version never reaches another upstream", () => {
+  const googleOnly: Array<[string, string]> = [
+    ["POST", "/v1beta/cachedContents"],
+    ["GET", "/v1beta/models"],
+    ["POST", "/v1beta/files"],
+    ["GET", "/v1beta1/projects/p1/locations/us-central1/endpoints"],
+    ["POST", "/v1alpha/projects/p1/locations/us-central1/cachedContents"],
+    ["POST", "/v1beta/openai/chat/completions"],
+    ["GET", "/v1beta"],
+  ];
+  for (const [method, path] of googleOnly) {
+    it(`${method} ${path} goes to the Gemini upstream with its token`, async () => {
+      const { seen, recorded, request } = await setup();
+      expect(await request(method, path, { authorization: "Bearer google-oauth-token" })).toBe(200);
+      expect(seen.openai).toEqual([]);
+      expect(seen.anthropic).toEqual([]);
+      expect(seen.gemini).toEqual([{ path, authorization: "Bearer google-oauth-token" }]);
+      // Not a generation route: forwarded, not recorded.
+      expect(recorded).toEqual([]);
+    });
+  }
+
+  it("the route prefix is removed before the version is read", async () => {
+    const { seen, request } = await setup("/gw");
+    expect(await request("POST", "/gw/v1beta/cachedContents", { authorization: "Bearer google-oauth-token" })).toBe(200);
+    expect(seen.openai).toEqual([]);
+    expect(seen.gemini.map((s) => s.path)).toEqual(["/gw/v1beta/cachedContents"]);
+  });
+
+  it("requestProvider: Google's versions are Google's; a lookalike word is not", () => {
+    const bearer = { authorization: "Bearer t" };
+    for (const path of ["/v1beta/cachedContents", "/v1alpha/files", "/v1beta1/projects/p/locations/l/x", "/v1beta/openai/models"]) {
+      expect(requestProvider("GET", path, bearer, {}), path).toBe("gemini");
+      expect(requestProvider("POST", path, bearer, { upstreamLocal: "http://127.0.0.1:8080" }), path).toBe("gemini");
+    }
+    expect(requestProvider("GET", "/v1betamax/models", bearer, {})).toBe("openai");
+    expect(requestProvider("GET", "/v1/beta/models", bearer, {})).toBe("openai");
+  });
+
+  it("a GET of an OpenAI-compatible model id shaped like a generation route stays with that upstream", async () => {
+    // On `/v1/`, which OpenAI-compatible APIs share, only a POST is Google's method call.
+    expect(requestProvider("GET", "/v1/models/tuned:generateContent", { authorization: "Bearer t" }, {})).toBe("openai");
+    expect(requestProvider("GET", "/v1/models/tuned:generateContent", { authorization: "Bearer t" }, { upstreamLocal: "http://127.0.0.1:8080" })).toBe("local-openai");
+    expect(requestProvider("POST", "/v1/models/gemini-2.5-pro:generateContent", { authorization: "Bearer t" }, {})).toBe("gemini");
+    const { seen, request } = await setup();
+    expect(await request("GET", "/v1/models/tuned:generateContent", { authorization: "Bearer sk-openai-compatible" })).toBe(200);
+    expect(seen.gemini).toEqual([]);
+    expect(seen.openai.map((s) => s.path)).toEqual(["/v1/models/tuned:generateContent"]);
   });
 });

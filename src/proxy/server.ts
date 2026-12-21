@@ -129,13 +129,14 @@ const GENERATION_ROUTES: Record<ProviderKind, RegExp> = {
 };
 
 /**
- * Paths only Google's APIs have, whatever the method: a model method call on a version of
- * Google's own (`/v1beta/models/<model>:<method>`, the generation routes and `:countTokens`
- * alike), and a Vertex AI resource (`/v1/projects/<p>/locations/<l>/...`, whoever the publisher).
- * OpenAI, Anthropic and the local servers have neither shape.
+ * Paths only Google's APIs have, whatever the method: anything under an API version of Google's
+ * own (`/v1beta`, `/v1beta1`, `/v1alpha`: model methods, cached contents, files, model lists,
+ * Gemini's OpenAI-compatible surface), and a Vertex AI resource on `/v1`
+ * (`/v1/projects/<p>/locations/<l>/...`, whoever the publisher). OpenAI, Anthropic and the local
+ * servers have neither. R01: matching only model methods here sent a Google OAuth client's other
+ * calls, Bearer token included, to the OpenAI upstream.
  */
-const GOOGLE_ONLY_ROUTE =
-  /^\/v1(?:beta1?|alpha)\/models\/[^/:]+:[A-Za-z]+$|^\/v1(?:beta1)?\/projects\/[^/]+\/locations\/[^/]+\//;
+const GOOGLE_ONLY_ROUTE = /^\/v1(?:beta1?|alpha)(?:\/|$)|^\/v1\/projects\/[^/]+\/locations\/[^/]+\//;
 
 /**
  * A model method call on `/v1/`, the version Google shares with the OpenAI-compatible APIs. There
@@ -184,7 +185,12 @@ export function requestProvider(
 ): ProviderKind {
   const route = generationPath(pathname, opts.routePrefix);
   if (GOOGLE_ONLY_ROUTE.test(route)) return "gemini";
-  if (method === "POST" && GOOGLE_V1_METHOD_ROUTE.test(route)) return "gemini";
+  if (GOOGLE_V1_METHOD_ROUTE.test(route)) {
+    if (method === "POST") return "gemini";
+    // R01: not a method call, so the path says nothing about whose it is (`GET` of a model id
+    // like `tuned:generateContent`); only the credential headers decide.
+    return detectProvider("/", headers, Boolean(opts.upstreamLocal));
+  }
   return detectProvider(route, headers, Boolean(opts.upstreamLocal));
 }
 
