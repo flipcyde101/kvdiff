@@ -1985,8 +1985,19 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
         forwardHeaders["content-length"] = String(forwardReqBuf.length);
       }
 
+      // S06 (round 3): reading the body and the --heal-timestamps parent wait are awaits too. A
+      // client that left meanwhile is not forwarded (the close listener below would never fire
+      // for it, so nothing would cancel the upstream request). Only the response is checked: the
+      // request has been read to its end, which destroys it.
+      if (res.destroyed || res.closed) {
+        settleRecording();
+        return;
+      }
       const transport = upstreamUrl.protocol === "https:" ? https : http;
       let gotResponse = false;
+      // S06: set when the upstream response has ended; a client that leaves before then cuts it.
+      let upstreamEnded = false;
+      let clientLeftEarly = false;
       const upstreamReq = transport.request(
         upstreamUrl,
         {
@@ -2074,6 +2085,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
           });
 
           upstreamRes.on("end", async () => {
+            upstreamEnded = true;
             if (!res.writableEnded && !res.destroyed) res.end();
             try {
               if (sseDecompressor) {
@@ -2081,8 +2093,10 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
                 await sseDecompressDone;
               }
 
-              // Skip truncated/errored upstream streams so broken responses never pollute baselines
-              if (upstreamErrored || !upstreamRes.complete) {
+              // Skip truncated/errored upstream streams so broken responses never pollute baselines.
+              // S06: so is a response whose client left before it ended: destroying a paused
+              // response can drop chunks Node had already buffered and still end it as complete.
+              if (upstreamErrored || clientLeftEarly || !upstreamRes.complete) {
                 return;
               }
               // Skip failed upstream responses so 429/500 errors don't pollute turn baselines
@@ -2308,6 +2322,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
       // Abort upstream immediately if client cancels/disconnects mid-stream
       res.on("close", () => {
         if (!res.writableFinished) {
+          if (!upstreamEnded) clientLeftEarly = true;
           upstreamReq.destroy();
         }
       });
