@@ -262,6 +262,19 @@ describe("H1: session API requires the per-launch access token", () => {
     expect(opaque.status).toBe(403);
   });
 
+  it("R21: Host and Origin carry an address only, no user info, path, query or fragment", async () => {
+    const proxy = await startProxy();
+    const auth = { Authorization: `Bearer ${proxy.accessToken}` };
+    const p = proxy.port;
+    for (const host of [`attacker@127.0.0.1:${p}`, `127.0.0.1:${p}/evil`, `127.0.0.1:${p}?x=1`, `127.0.0.1:${p}#f`, `u:pw@localhost:${p}`]) {
+      expect((await send(p, "/__kvdiff/api/sessions", { ...auth, Host: host })).status, host).toBe(403);
+    }
+    for (const origin of [`http://attacker@127.0.0.1:${p}`, `http://127.0.0.1:${p}/evil`, `http://127.0.0.1:${p}?x=1`, `http://127.0.0.1:${p}#f`]) {
+      expect((await send(p, "/__kvdiff/api/sessions", { ...auth, Host: `127.0.0.1:${p}`, Origin: origin })).status, origin).toBe(403);
+    }
+    expect((await send(p, "/__kvdiff/api/sessions", { ...auth, Host: `127.0.0.1:${p}`, Origin: `http://127.0.0.1:${p}` })).status).toBe(200);
+  });
+
   it.each(["/v1/messages", "/v1/embeddings"])(
     "%s: UI credentials never reach the provider, while provider credentials and other cookies survive",
     async (path) => {

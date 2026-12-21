@@ -487,7 +487,11 @@ async function assertNoSelfTargetUpstream(
   return unresolved;
 }
 
+/** R21: an address only, as Host and Origin carry it: no user info, path, query or fragment. */
+const NOT_IN_AUTHORITY = /[@/?#\\\s]/;
+
 function parseHostAndPort(raw: string, defaultPort: number): { hostname: string; port: number } | null {
+  if (NOT_IN_AUTHORITY.test(raw)) return null;
   try {
     const parsed = new URL(`http://${raw}`);
     const port = parsed.port ? Number(parsed.port) : defaultPort;
@@ -539,6 +543,8 @@ function isAllowedInternalRequest(
   const originHeader = req.headers.origin;
   const origin = (Array.isArray(originHeader) ? originHeader[0] : originHeader ?? "").trim();
   if (origin.length > 0) {
+    // R21: a serialized origin is the scheme and the address, nothing after it.
+    if (!origin.toLowerCase().startsWith("http://") || NOT_IN_AUTHORITY.test(origin.slice("http://".length))) return false;
     let parsedOrigin: URL;
     try {
       parsedOrigin = new URL(origin);
