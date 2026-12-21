@@ -340,13 +340,14 @@ function keptPrefixService(
  * - "unproven": the structure holds but the service is not shown, or a body is missing or
  *   unreadable, so nothing shows what the structure is: a confirmation nothing backs is withdrawn;
  * - "not_compaction": both requests are read and are not structured as a compaction: `gaps` lists the
- *   structural checks that failed, empty when there is no compaction shape at all.
+ *   structural checks that failed, empty when there is no compaction shape at all, and `served` says
+ *   whether a shape's kept part was still shown served (a note's service claim, R04).
  * The continuity link is not rechecked: the earlier build's store chose the baseline.
  */
 export type CompactionRecheck =
   | { outcome: "confirmed" }
   | { outcome: "unproven" }
-  | { outcome: "not_compaction"; gaps: CompactionEvidenceGap[] };
+  | { outcome: "not_compaction"; gaps: CompactionEvidenceGap[]; served: boolean };
 
 export function recheckConfirmedCompaction(
   provider: ProviderKind,
@@ -360,12 +361,11 @@ export function recheckConfirmedCompaction(
   const currObj = safeJsonParse(currBody);
   if (!prevObj || !currObj) return { outcome: "unproven" };
   const shape = detectCompaction(provider, prevObj, currObj);
-  if (!shape) return { outcome: "not_compaction", gaps: [] };
-  if (shape.gaps.length > 0) return { outcome: "not_compaction", gaps: [...shape.gaps] };
-  const totalPrompt = effectivePromptTokens(currUsage);
-  return keptPrefixService(shape, effectivePromptTokens(baselineUsage), currUsage.cacheReadTokens, totalPrompt) === "served"
-    ? { outcome: "confirmed" }
-    : { outcome: "unproven" };
+  if (!shape) return { outcome: "not_compaction", gaps: [], served: false };
+  const served =
+    keptPrefixService(shape, effectivePromptTokens(baselineUsage), currUsage.cacheReadTokens, effectivePromptTokens(currUsage)) === "served";
+  if (shape.gaps.length > 0) return { outcome: "not_compaction", gaps: [...shape.gaps], served };
+  return served ? { outcome: "confirmed" } : { outcome: "unproven" };
 }
 
 /** Provider-specific advice for keeping the prefix in front of the history cached across compaction. */

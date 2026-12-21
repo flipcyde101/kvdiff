@@ -1086,14 +1086,21 @@ export class KvStore {
           JSON.stringify({ ...c, confidence: "possible", expected: false, evidenceGaps: gaps, prefixService: "unknown", recacheUsd: null })
         );
         diagnosisExpr = "json_remove(diagnosis_json, '$.wastedMs')";
-      } else if (cleaned) {
-        sets.push("'$.compaction', json(?)");
-        params.push(JSON.stringify({ ...cleaned, recacheUsd: kind === "COMPACTED" ? wastedUsd : null }));
       } else {
-        // A compaction's one-time re-cache cost is the same figure as its wasted dollars, so the two
-        // are repriced together (N35). Only a confirmed compaction has one.
-        sets.push("'$.compaction.recacheUsd', ?");
-        params.push(kind === "COMPACTED" ? wastedUsd : null);
+        // A service claim on a note that was never confirmed is re-checked (Astra R04, round 11); a
+        // confirmation kept above was re-checked already.
+        const claimCleared =
+          kind !== "COMPACTED" && (cleaned ?? stored).prefixService === "served" && !this.serviceClaimStands(r, diagnosis);
+        if (cleaned) {
+          sets.push("'$.compaction', json(?)");
+          params.push(JSON.stringify({ ...cleaned, ...(claimCleared ? { prefixService: "unknown" } : {}), recacheUsd: kind === "COMPACTED" ? wastedUsd : null }));
+        } else {
+          // A compaction's one-time re-cache cost is the same figure as its wasted dollars, so the two
+          // are repriced together (N35). Only a confirmed compaction has one.
+          sets.push("'$.compaction.recacheUsd', ?");
+          params.push(kind === "COMPACTED" ? wastedUsd : null);
+          if (claimCleared) sets.push("'$.compaction.prefixService', 'unknown'");
+        }
       }
     }
     this.db
@@ -1136,6 +1143,22 @@ export class KvStore {
    */
   private recheckConfirmation(r: RepriceRow, d: Partial<CacheDiagnosis>): CompactionRecheck | null {
     if (d.kind !== "COMPACTED" || d.compaction?.confidence !== "confirmed") return null;
+    return this.recheckCompactionNote(r, d);
+  }
+
+  /**
+   * Whether a stored note's claim that the kept part was served still holds under this build's proof,
+   * from the same evidence a confirmation is re-checked with (Astra R04, round 11): a note on a turn
+   * that was never confirmed keeps "served" only when the requests still have a compaction's shape and
+   * the counts still show the service; otherwise, or with the evidence gone, the claim is cleared.
+   */
+  private serviceClaimStands(r: RepriceRow, d: Partial<CacheDiagnosis>): boolean {
+    const verdict = this.recheckCompactionNote(r, d);
+    return verdict.outcome === "confirmed" || (verdict.outcome === "not_compaction" && verdict.served);
+  }
+
+  /** The re-check behind recheckConfirmation() and serviceClaimStands(), for any stored note. */
+  private recheckCompactionNote(r: RepriceRow, d: Partial<CacheDiagnosis>): CompactionRecheck {
     const unproven: CompactionRecheck = { outcome: "unproven" };
     const curr = parseLegacyUsage(r.usage_json);
     const prevIndex = d.prevTurnIndex;
