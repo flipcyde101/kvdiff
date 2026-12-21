@@ -328,9 +328,12 @@ function promptEvidence(counters: PromptEvidence): PromptEvidence | undefined {
  * Two copies of one request cannot describe one measurement: they name different values for the
  * same prompt counter, or their counters together break a relation neither breaks alone (Astra T03,
  * Neon S10). A measured copy without a write count of its own (cacheWriteImplied) reports no writes.
- * - Codex: reads from one copy and writes from another must fit the whole prompt.
- * - Claude: TTL buckets that only the two copies together report (5m from one, 1h from the other)
- *   must fit the write count. A copy that reports both alone is billed in full (N05).
+ * Codex: reads from one copy and writes from another must fit the whole prompt.
+ *
+ * Claude TTL buckets that no single copy reported together (5m from one, 1h from another) are not
+ * judged here: whether they may exceed the write count depends on every copy, since a measured copy
+ * reporting the whole split is its witness (N05), so settleCopies() decides it once all are read
+ * (Neon U03). Judged pair by pair, a third copy arriving after the pair could not undo it.
  */
 function evidenceConflicts(
   a: (PromptEvidence & { cacheWriteImplied?: boolean }) | undefined,
@@ -345,14 +348,7 @@ function evidenceConflicts(
   const writes = wa ?? wb;
   const reads = a.cacheReadTokens ?? b.cacheReadTokens;
   const prompt = a.totalPromptTokens ?? b.totalPromptTokens;
-  if (writes !== undefined && reads !== undefined && prompt !== undefined && reads + writes > prompt) return true;
-  const only = (x: PromptEvidence, y: PromptEvidence) =>
-    x.cacheWrite5mTokens !== undefined && x.cacheWrite1hTokens === undefined && y.cacheWrite1hTokens !== undefined && y.cacheWrite5mTokens === undefined;
-  if (writes !== undefined && (only(a, b) || only(b, a))) {
-    const split = (a.cacheWrite5mTokens ?? b.cacheWrite5mTokens ?? 0) + (a.cacheWrite1hTokens ?? b.cacheWrite1hTokens ?? 0);
-    if (split > writes) return true;
-  }
-  return false;
+  return writes !== undefined && reads !== undefined && prompt !== undefined && reads + writes > prompt;
 }
 
 /**
