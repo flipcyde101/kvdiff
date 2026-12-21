@@ -18,6 +18,8 @@ import {
   generationStatusText,
   messageCountsText,
   possibleCompactionFacts,
+  possibleCompactionsText,
+  possibleCompactionTurnIndexes,
   sessionRecacheIsUpperBound,
   sessionWastedLabel,
   splitHealNotes,
@@ -310,6 +312,11 @@ export interface ShareModel {
    * when the totals are upper bounds (see sessionRecacheIsUpperBound).
    */
   compactionRecache: string | null;
+  /**
+   * Turns that carry a possible-compaction note: shaped like a compaction, not confirmed as one, so
+   * neither `compactionCount` nor `compactionRecache` includes them. Turn numbers only.
+   */
+  possibleCompactionTurns: number[];
   /** FIRST_TURN turns with no proven parent: nothing was compared, so no location exists. */
   unreliableBaselineTurns: number[];
   /** Of those, the turns whose bounded ancestor search stopped with candidates unread. */
@@ -553,6 +560,7 @@ export function buildShareModel(
     breakCount: s.breakCount,
     compactionCount: s.compactionCount ?? 0,
     compactionRecache: recacheText(s),
+    possibleCompactionTurns: possibleCompactionTurnIndexes(turns),
     unreliableBaselineTurns: turns
       .filter((t) => t.diagnosis.kind === "FIRST_TURN" && t.diagnosis.baselineUnreliable)
       .map((t) => t.turnIndex),
@@ -688,6 +696,9 @@ export function renderMarkdown(m: ShareModel): string {
   lines.push(`| Lost to misses | **${mdText(m.lost.value)}**${m.lost.note ? ` ${mdText(m.lost.note)}` : ""} |`);
   if (m.compactionRecache !== null) {
     lines.push(`| Compaction re-cache | ${mdText(m.compactionRecache)} (expected, not counted in Lost to misses) |`);
+  }
+  if (m.possibleCompactionTurns.length > 0) {
+    lines.push(`| Possible compactions | ${possibleCompactionsText(m.possibleCompactionTurns)} |`);
   }
   if (m.unreliableBaselineTurns.length > 0) {
     lines.push(`| ${BASELINE_UNRELIABLE_LABEL} | ${unreliableBaselineText(m)} |`);

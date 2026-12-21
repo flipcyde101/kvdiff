@@ -3,6 +3,7 @@
  * resources (a Content-Security-Policy meta tag enforces it). CydeWork Labs product look, with a
  * light print stylesheet. Every string from the model is escaped.
  */
+import { possibleCompactionsText } from "./measure-labels.js";
 import { BACKLINK_TEXT, BACKLINK_URL, INFERRED_SHORT, unreliableBaselineText, usageConflictsText, type ShareModel, type ShareTurnBar } from "./share.js";
 
 /** CydeWork Labs CW mark (ui/public/assets/brand/mark.svg), inlined. */
@@ -278,6 +279,10 @@ ${stat("Spend", m.spend.value, m.spend.note, false)}
 ${stat("Lost to misses", m.lost.value, m.lost.note, m.lostIsMoney, m.compactionRecache === null ? null : `+ ${m.compactionRecache} compaction re-cache (expected)`)}
 </div>
 <section><h2>Turns</h2>${turnStrip(m)}${
+  m.possibleCompactionTurns.length > 0
+    ? `<p class="note">Possible compactions: ${e(possibleCompactionsText(m.possibleCompactionTurns))}.</p>`
+    : ""
+}${
   m.unreliableBaselineTurns.length > 0
     ? `<p class="note">No reliable comparison turn: ${e(unreliableBaselineText(m))}.</p>`
     : ""

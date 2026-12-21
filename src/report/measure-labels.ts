@@ -11,6 +11,7 @@ import type {
   GenerationStatus,
   SessionSummary,
   TokenUsage,
+  TurnSummary,
   UsageConflict,
 } from "../types.js";
 
@@ -160,6 +161,29 @@ export function possibleCompactionFacts(d: Pick<CacheDiagnosis, "kind" | "compac
  */
 export function compactionStructureShown(c: Pick<CompactionFacts, "evidenceGaps">): boolean {
   return Array.isArray(c.evidenceGaps) && c.evidenceGaps.every((g) => g === "baseline_not_proven" || g === "prefix_not_served");
+}
+
+const MAX_TURNS_NAMED = 8;
+
+/** "turn 5", "turns 5, 9", and past MAX_TURNS_NAMED numbers "turns 1, 2, ... and 14 more". */
+export function turnList(indexes: readonly number[]): string {
+  const rest = indexes.length - MAX_TURNS_NAMED;
+  return (
+    `${indexes.length === 1 ? "turn" : "turns"} ${indexes.slice(0, MAX_TURNS_NAMED).join(", ")}` + (rest > 0 ? ` and ${rest} more` : "")
+  );
+}
+
+/** The turns that carry a possible-compaction note, whatever their own kind (see possibleCompactionFacts). */
+export function possibleCompactionTurnIndexes(turns: readonly Pick<TurnSummary, "turnIndex" | "diagnosis">[]): number[] {
+  return turns.filter((t) => possibleCompactionFacts(t.diagnosis) !== null).map((t) => t.turnIndex);
+}
+
+/** What a possible compaction is not: the session's compaction count and re-cache leave it out. */
+export const POSSIBLE_COMPACTION_NOTE = "not confirmed, so not counted as an expected re-cache";
+
+/** "turns 5, 9 (not confirmed, so not counted as an expected re-cache)": turn numbers and fixed words only. */
+export function possibleCompactionsText(indexes: readonly number[]): string {
+  return `${turnList(indexes)} (${POSSIBLE_COMPACTION_NOTE})`;
 }
 
 /** In front of a re-cache figure that bounds a compaction's own share from above. */

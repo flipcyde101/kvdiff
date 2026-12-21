@@ -480,7 +480,10 @@ export function maxPromptTokens(turns: TurnSummary[]): number {
   return max;
 }
 
-/** Inspector loss figure: dollars, re-read tokens, "none" for a measured zero, else "unknown". */
+/**
+ * Inspector loss figure: dollars, re-read tokens, "none" for a measured zero, else "unknown".
+ * A possible compaction whose loss was left uncounted is "unknown": see lossFigure.
+ */
 export function turnLossLabel(t: TurnSummary): string {
   const figure = lossFigure(t);
   return isIncompleteTurn(t) && figure !== "none" && figure !== "unknown" ? `~${figure} · partial` : figure;
@@ -500,6 +503,9 @@ function lossFigure(t: TurnSummary): string {
   // H3: "none" only for a loss that was measured as zero (dollars or re-read tokens recorded as 0).
   // Complete prompt counters alone do not say a loss was measured: an absent figure is unknown.
   if (d.kind === "USAGE_UNAVAILABLE") return "unknown";
+  // A possible compaction with no dollar figure: nothing was counted because a loss on the unchanged
+  // part could not be measured, so its zero re-read count is not a measurement either.
+  if (d.wastedUsd === null && possibleCompactionFacts(d) !== null) return "unknown";
   if (d.wastedUsd === 0 || d.wastedTokens === 0) return "none";
   return "unknown";
 }

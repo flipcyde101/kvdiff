@@ -1,5 +1,13 @@
 import type { CacheDiagnosis, TurnSummary } from "../types.js";
-import { recacheIsUpperBound, UPPER_BOUND_PREFIX } from "../report/measure-labels.js";
+import {
+  messageCountsText,
+  POSSIBLE_COMPACTION_NOTE,
+  possibleCompactionFacts,
+  possibleCompactionTurnIndexes,
+  recacheIsUpperBound,
+  turnList,
+  UPPER_BOUND_PREFIX,
+} from "../report/measure-labels.js";
 import { effectivePromptTokens } from "../usage.js";
 
 function fmtInt(n: number): string {
@@ -33,6 +41,18 @@ function formatCompaction(d: CacheDiagnosis): string {
     `COMPACTED: ${fmtInt(c.messagesBefore)} → ${fmtInt(c.messagesAfter)} messages, ${fmtInt(c.keptPrefixTokens)} tok still cached, ` +
     `one-time re-cache ${bound}${fmtInt(c.rewrittenTokens)} tok (${cost}), expected`
   );
+}
+
+/**
+ * "possible compaction (20 → 2 messages, not confirmed)" for a turn that carries the note, else "".
+ * The note sits on a turn of another kind (a hit, a first turn, a counted miss), so without this
+ * part a run that compacted shows nothing that says so.
+ */
+function formatPossibleCompaction(d: CacheDiagnosis): string {
+  const c = possibleCompactionFacts(d);
+  if (!c) return "";
+  const counts = messageCountsText(c);
+  return `possible compaction (${counts ? `${counts}, ` : ""}not confirmed)`;
 }
 
 /** "re-read 1,583 tok (51 s)" for turns that re-read cached tokens, or "" when nothing was lost. */
@@ -69,9 +89,12 @@ export function formatTurnLine(turn: TurnSummary): string {
       ? "price unknown"
       : `$${turn.costUsd.toFixed(4)}${turn.costStatus === "local" ? " (local)" : ""}${estimated(turn) ? " (estimated)" : ""}`,
   ];
+  // Read from the request, so it holds for an incomplete generation too.
+  const possibleCompaction = formatPossibleCompaction(d);
   if (!isComplete(turn)) {
     // Preliminary counters: shown, but never a measured hit, loss or break.
     parts.push(`generation ${turn.generationStatus} (not measured)`);
+    if (possibleCompaction) parts.push(possibleCompaction);
     return parts.join(" | ");
   }
   if (d.kind === "COMPACTED") {
@@ -82,6 +105,7 @@ export function formatTurnLine(turn: TurnSummary): string {
   else if (d.wastedUsd === null && (d.wastedTokens ?? 0) > 0) parts.push("wasted price unknown");
   const reread = formatReread(d);
   if (reread) parts.push(reread);
+  if (possibleCompaction) parts.push(possibleCompaction);
   let line = parts.join(" | ");
   if (isBreak(d)) {
     line += ` ⚠ ${d.kind}${d.locationUnavailable ? ` (${formatLocation(d)})` : d.jsonPath ? ` at ${d.jsonPath}` : ""}`;
@@ -175,6 +199,12 @@ export function formatExitSummary(turns: TurnSummary[], uiUrl: string): string {
       `[kvdiff] Compactions: ${compactions.length} (expected one-time re-cache of ${bound}${fmtInt(tokens)} tokens; ` +
         `only repeated misses after a compaction need fixing)`
     );
+  }
+
+  // Every turn's request counts here, complete or not: the note is read from the request.
+  const possibleCompactions = possibleCompactionTurnIndexes(turns);
+  if (possibleCompactions.length > 0) {
+    lines.push(`[kvdiff] Possible compactions: ${possibleCompactions.length} (${turnList(possibleCompactions)}: ${POSSIBLE_COMPACTION_NOTE})`);
   }
 
   if (worst) {

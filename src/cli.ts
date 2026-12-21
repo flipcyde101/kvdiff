@@ -13,8 +13,11 @@ import { formatExitSummary, formatTurnLine } from "./launcher/hud.js";
 import {
   compactionStructureShown,
   PARTIAL_LOSS_NOTE,
+  POSSIBLE_COMPACTION_NOTE,
   possibleCompactionFacts,
+  possibleCompactionTurnIndexes,
   sessionRecacheIsUpperBound,
+  turnList,
   UPPER_BOUND_PREFIX,
 } from "./report/measure-labels.js";
 import { auditLocalLogs, formatLogAuditReport, LOG_AUDIT_SCHEMA_VERSION, LogAuditError } from "./audit/logs.js";
@@ -720,7 +723,8 @@ function isIncompleteGeneration(t: Pick<TurnSummary, "generationStatus">): boole
 
 /**
  * Text-report lines for the turns the break list leaves out (N12): compactions, with their one-time
- * re-cache, and incomplete generations.
+ * re-cache, possible compactions (a note on a turn of another kind, so no count names them), and
+ * incomplete generations.
  */
 export function formatNotBreakLines(report: SessionReportPayload): string[] {
   const s = report.session;
@@ -733,6 +737,12 @@ export function formatNotBreakLines(report: SessionReportPayload): string[] {
       s.compactionRecacheUsd === null ? `price unknown, ${bound}${tokens}` : `${bound}$${s.compactionRecacheUsd.toFixed(4)}, ${tokens}`;
     lines.push(
       `  ${s.compactionCount} context ${s.compactionCount === 1 ? "compaction" : "compactions"} (expected, not a break; one-time re-cache ${recache})`
+    );
+  }
+  const possible = possibleCompactionTurnIndexes(report.turns);
+  if (possible.length > 0) {
+    lines.push(
+      `  ${possible.length} possible context ${possible.length === 1 ? "compaction" : "compactions"} (${turnList(possible)}: ${POSSIBLE_COMPACTION_NOTE})`
     );
   }
   const incomplete = report.turns.filter(isIncompleteGeneration).length;
@@ -838,16 +848,6 @@ export interface CiGateOptions {
 }
 
 /** No more turn numbers than this are named in one gate reason. */
-const MAX_TURNS_NAMED = 8;
-
-/** "turn 5", "turns 5, 9", and past MAX_TURNS_NAMED numbers "turns 1, 2, ... and 14 more". */
-function turnList(indexes: readonly number[]): string {
-  const rest = indexes.length - MAX_TURNS_NAMED;
-  return (
-    `${indexes.length === 1 ? "turn" : "turns"} ${indexes.slice(0, MAX_TURNS_NAMED).join(", ")}` + (rest > 0 ? ` and ${rest} more` : "")
-  );
-}
-
 /**
  * The turns with a possible-compaction note, for --fail-on-compaction. The session's
  * compactionCount counts confirmed compactions only (kind COMPACTED): those whose cache accounting
