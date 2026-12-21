@@ -719,9 +719,18 @@ function readStreamToBuffer(
   maxBytes = DEFAULT_MAX_REQUEST_BYTES
 ): Promise<{ buf: Buffer; truncated: boolean }> {
   return new Promise((resolveBuf, reject) => {
+    // R02: a request that closed before this read began never emits `end` or `error`, so the
+    // read would wait forever.
+    if (req.destroyed || req.errored) {
+      reject(new Error("the client closed the request before its body was read"));
+      return;
+    }
     const chunks: Buffer[] = [];
     let total = 0;
     let truncated = false;
+    req.on("close", () => {
+      if (!req.complete) reject(new Error("the client closed the request before its body was complete"));
+    });
     req.on("data", (c) => {
       const chunk = Buffer.isBuffer(c) ? c : Buffer.from(c);
       if (total + chunk.length <= maxBytes) {
@@ -1762,6 +1771,12 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
         recordingSeq = pending.seq;
       }
       const refusal = await verifyUpstreamBeforeUse(upstreamBase);
+      // R02: the check is an await. A client that left meanwhile has nothing left to forward or
+      // record, and reading its body would wait for an end that never comes.
+      if (req.destroyed || res.destroyed) {
+        settleRecording();
+        return;
+      }
       if (refusal) {
         settleRecording();
         res.writeHead(refusal.status, { "content-type": "application/json; charset=utf-8" });
