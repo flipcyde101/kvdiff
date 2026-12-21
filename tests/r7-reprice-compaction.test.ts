@@ -69,7 +69,7 @@ describe("N35: a repriced compaction keeps one re-cache figure", () => {
     expect(reopened.getSessionSummary("s")!.compactionRecacheUsd).toBeCloseTo(expected, 10);
   });
 
-  it("a turn without a compaction gains none, and a possible compaction keeps no re-cache figure", () => {
+  it("a turn without a compaction gains none, and a possible compaction has no re-cache figure and an unmeasured loss", () => {
     const dir = mkdtempSync(join(tmpdir(), "kvdiff-r7-reprice-"));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
     const path = join(dir, "kv.db");
@@ -92,7 +92,9 @@ describe("N35: a repriced compaction keeps one re-cache figure", () => {
     expect(plain.wastedUsd).toBeGreaterThan(0);
     expect(plain.wastedUsd).not.toBe(stale);
     expect("compaction" in plain).toBe(false);
-    expect(possible.wastedUsd).toBe(plain.wastedUsd);
+    // kvdiff counts no miss on a compaction (owner decision, schema 10): unmeasured, never $0.
+    expect(possible.kind).toBe("NONE");
+    expect(possible.wastedUsd).toBeNull();
     expect(possible.compaction?.confidence).toBe("possible");
     expect(possible.compaction?.recacheUsd).toBeNull();
   });

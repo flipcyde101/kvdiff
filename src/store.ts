@@ -69,17 +69,18 @@ const ANCESTRY_CANDIDATES = 64;
 /** Pages read before the search is reported as truncated (no reliable comparison). */
 const ANCESTRY_MAX_PAGES = 32;
 /**
- * Schema version this build writes (PRAGMA user_version): 9, the kvdiff 0.2.0 schema. The released
- * builds (0.1.0 to 0.1.2) never set it (0). Versions 1 to 8 were written only by unreleased 0.2
+ * Schema version this build writes (PRAGMA user_version): 10, the kvdiff 0.2.0 schema. The released
+ * builds (0.1.0 to 0.1.2) never set it (0). Versions 1 to 9 were written only by unreleased 0.2
  * development builds (9: key provenance from the heal record and uncompared first turns with an
- * unknown loss, eighth review B8-03, R10), so there is no per-version upgrade chain: a database below 9 has every derived
+ * unknown loss, eighth review B8-03, R10; 10: no compaction loss, see retiredCompactionLoss), so
+ * there is no per-version upgrade chain: a database below 10 has every derived
  * field (fingerprints, hashed conversation keys and history hashes, prices, losses, hit rates, legacy
  * compaction downgrades, quarantine, excerpt provenance) recomputed once from its stored bodies, usage and diagnoses, by
  * the same passes a 0.1.x database gets. Those passes are a fixed point over their own output, so a
  * development build's settled rows (including what an earlier migration already transformed) end
  * up exactly as a 0.1.x upgrade leaves them.
  */
-const SCHEMA_VERSION = 9;
+const SCHEMA_VERSION = 10;
 /**
  * Cost and measurement semantics a row was written with (cost_version), versioned apart from the
  * fingerprint: the current dated rate table, failed generations unmeasured, losses only with token
@@ -419,6 +420,55 @@ interface RepriceRow {
 const NO_LOSS_KINDS: ReadonlySet<string> = new Set(["NONE", "FIRST_TURN", "USAGE_UNAVAILABLE", "PREFIX_TOO_SHORT"]);
 /** How the cost pass's downgrade of a legacy compaction opens its summary (also recognized on reopen). */
 const LEGACY_COMPACTION_SUMMARY = "Recorded by an earlier kvdiff build as a context compaction";
+
+/** Evidence gaps that leave a compaction the agent's own (see compactionStructureShown). */
+const CONTINUITY_GAPS = new Set(["baseline_not_proven"]);
+/** Compaction facts an earlier 0.2 development build stored that this build retired (schema 10). */
+const RETIRED_GAP = "prefix_not_served";
+
+/**
+ * Whether a stored diagnosis (an earlier 0.2 development build's, never a 0.1.x downgrade) counts
+ * loss on an agent's compaction that kvdiff no longer charges (owner decision for 0.2.0: no
+ * compaction loss): a counted miss on a possible compaction with no structural gap (lane Q's
+ * kept-prefix shortfall, or an unproven predecessor charged its whole prompt), or a compaction
+ * confirmed only because nothing was kept in front of it, which now confirms nothing (Neon S04).
+ */
+function retiredCompactionLoss(d: Partial<CacheDiagnosis>): boolean {
+  const c = d.compaction as Record<string, unknown> | undefined;
+  if (typeof c !== "object" || c === null || Array.isArray(c)) return false;
+  if (d.kind === "COMPACTED") return c.keptPrefixEmpty === true;
+  if (d.kind !== "HISTORY_MUTATED" || c.confidence !== "possible" || !Array.isArray(c.evidenceGaps)) return false;
+  return c.evidenceGaps.every((g) => g === RETIRED_GAP || CONTINUITY_GAPS.has(g as string));
+}
+
+/**
+ * A stored compaction note without the facts this build retired: the prefix_not_served gap,
+ * prefixService "short" (now "unknown"), keptShortfallTokens and keptPrefixEmpty. Null when there is
+ * nothing to remove.
+ */
+function withoutRetiredFacts(c: Record<string, unknown>): Record<string, unknown> | null {
+  const gaps = Array.isArray(c.evidenceGaps) ? c.evidenceGaps : null;
+  const stale = (gaps?.includes(RETIRED_GAP) ?? false) || c.prefixService === "short" || "keptShortfallTokens" in c || "keptPrefixEmpty" in c;
+  if (!stale) return null;
+  const { keptShortfallTokens: _shortfall, keptPrefixEmpty: _empty, ...rest } = c;
+  return {
+    ...rest,
+    ...(gaps ? { evidenceGaps: gaps.filter((g) => g !== RETIRED_GAP) } : {}),
+    ...(c.prefixService === "short" ? { prefixService: "unknown" } : {}),
+  };
+}
+
+/** The explanation of a stored compaction loss that is no longer counted (see retiredCompactionLoss). */
+function retiredCompactionSummary(c: Record<string, unknown>): string {
+  const before = c.messagesBefore;
+  const after = c.messagesAfter;
+  const counts = Number.isFinite(before) && Number.isFinite(after) ? ` (${String(before)} → ${String(after)} messages)` : "";
+  return (
+    `Possible context compaction${counts}, recorded by an earlier kvdiff build with a counted loss. ` +
+    "kvdiff counts no miss on a compaction and confirms one only when the cache reads cover a known, nonempty kept part, " +
+    "so no loss is counted and the turn's loss is not measured: it counts as unmeasured, not as $0."
+  );
+}
 
 export interface KvStoreOptions {
   /**
@@ -856,7 +906,10 @@ export class KvStore {
       (diagnosis.kind === "HISTORY_MUTATED" &&
         typeof diagnosis.summary === "string" &&
         diagnosis.summary.startsWith(LEGACY_COMPACTION_SUMMARY));
-    const kind = downgrade ? "HISTORY_MUTATED" : (diagnosis.kind ?? "UNKNOWN");
+    // No compaction loss (schema 10): a development build's counted loss on an agent's compaction is
+    // unmeasured now, never $0. A 0.1.x downgrade above stays an ordinary miss (D02).
+    const unmeasuredCompaction = !downgrade && retiredCompactionLoss(diagnosis);
+    const kind = downgrade ? "HISTORY_MUTATED" : unmeasuredCompaction ? "NONE" : (diagnosis.kind ?? "UNKNOWN");
     // Only a measurement backs a loss figure, a zero included (N02): an unmeasured turn's $0 is unknown.
     const measuredUsage = measurementEligible(usage, complete, kind);
     // The earlier compaction rule counted every uncached token as re-cache; as an ordinary miss only
@@ -873,7 +926,7 @@ export class KvStore {
     let explicitZero = false;
     // A first turn that was compared with nothing has an unknown loss, never a measured $0 (R10).
     const uncompared = kind === "FIRST_TURN" && diagnosis.baselineUnreliable === true;
-    if (!measuredUsage || uncompared) {
+    if (!measuredUsage || uncompared || unmeasuredCompaction) {
       wastedUsd = null;
     } else if (typeof lost === "number" && Number.isFinite(lost)) {
       if (lost > 0) {
@@ -945,16 +998,32 @@ export class KvStore {
       // No timing is rebuilt for the ordinary miss; an unknown loss has no token count either.
       diagnosisExpr = typeof lost === "number" ? "json_remove(diagnosis_json, '$.wastedMs')" : "json_remove(diagnosis_json, '$.wastedMs', '$.wastedTokens')";
     } else if (typeof diagnosis.compaction === "object" && diagnosis.compaction !== null && !Array.isArray(diagnosis.compaction)) {
-      // A compaction's one-time re-cache cost is the same figure as its wasted dollars, so the two
-      // are repriced together (N35). Only a confirmed compaction has one.
-      sets.push("'$.compaction.recacheUsd', ?");
-      params.push(kind === "COMPACTED" ? wastedUsd : null);
+      const stored = diagnosis.compaction as unknown as Record<string, unknown>;
+      const cleaned = withoutRetiredFacts(stored);
+      if (unmeasuredCompaction) {
+        // The loss is not measured: no tokens, dollars or time, and no confirmation.
+        const c = cleaned ?? stored;
+        sets.push("'$.kind', 'NONE'", "'$.wastedTokens', 0", "'$.summary', ?", "'$.compaction', json(?)");
+        params.push(
+          retiredCompactionSummary(c),
+          JSON.stringify({ ...c, confidence: "possible", expected: false, prefixService: "unknown", recacheUsd: null })
+        );
+        diagnosisExpr = "json_remove(diagnosis_json, '$.wastedMs')";
+      } else if (cleaned) {
+        sets.push("'$.compaction', json(?)");
+        params.push(JSON.stringify({ ...cleaned, recacheUsd: kind === "COMPACTED" ? wastedUsd : null }));
+      } else {
+        // A compaction's one-time re-cache cost is the same figure as its wasted dollars, so the two
+        // are repriced together (N35). Only a confirmed compaction has one.
+        sets.push("'$.compaction.recacheUsd', ?");
+        params.push(kind === "COMPACTED" ? wastedUsd : null);
+      }
     }
     this.db
       .prepare(`
         UPDATE turns SET cost_status = ?, cost_usd = ?, cache_read_cost_usd = ?, cache_write_cost_usd = ?,
           uncached_input_cost_usd = ?, wasted_usd = ?, cost_uncertain = ?, cost_version = ${COST_VERSION},
-          break_kind = CASE WHEN ? = 1 THEN 'HISTORY_MUTATED' ELSE break_kind END,
+          break_kind = COALESCE(?, break_kind),
           cache_hit_rate = COALESCE(?, 0),
           usage_json = COALESCE(?, usage_json),
           diagnosis_json = json_set(${diagnosisExpr}, ${sets.join(", ")})
@@ -968,7 +1037,7 @@ export class KvStore {
         known && est ? est.inputCostUsd : 0,
         known ? (wastedUsd ?? 0) : 0,
         known && est && est.uncertainReasons.length > 0 ? JSON.stringify(est.uncertainReasons) : null,
-        downgrade ? 1 : 0,
+        downgrade ? "HISTORY_MUTATED" : unmeasuredCompaction ? "NONE" : null,
         hitRate,
         usagePatch,
         ...params,

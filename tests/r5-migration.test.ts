@@ -145,7 +145,7 @@ describe("a settled development database is recomputed like a 0.1.x upgrade", ()
       );
 
       const first = snapshot(path);
-      expect(raw(path, "PRAGMA user_version")[0].user_version).toBe(9);
+      expect(raw(path, "PRAGMA user_version")[0].user_version).toBe(10);
 
       // Fingerprints: recomputed from the stored body, not the stale columns.
       expect(first.rows[0].fp_version).toBe(FINGERPRINT_VERSION);
@@ -187,8 +187,8 @@ describe("a settled development database is recomputed like a 0.1.x upgrade", ()
     });
   }
 
-  it("a 0.2.0 database (user_version 9) is not recomputed again", () => {
-    const path = settledDevDb([{ usage: splitAbove, hitRate: 0.75, diagnosis: diag("NONE", { cacheHitRate: 0.75 }) }], 9);
+  it("a 0.2.0 database (user_version 10) is not recomputed again", () => {
+    const path = settledDevDb([{ usage: splitAbove, hitRate: 0.75, diagnosis: diag("NONE", { cacheHitRate: 0.75 }) }], 10);
     const s = snapshot(path);
     expect(s.rows[0].cache_hit_rate).toBe(0.75);
     expect(s.rows[0].fp_version).toBe(2);
