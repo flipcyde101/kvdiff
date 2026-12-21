@@ -27,6 +27,9 @@ export function buildProxyEnv(
   };
 }
 
+/** cmd.exe's default PATHEXT, and the extensions Windows runs by name. */
+const DEFAULT_PATHEXT: readonly string[] = [".COM", ".EXE", ".BAT", ".CMD"];
+
 function isFile(p: string): boolean {
   try {
     return existsSync(p) && statSync(p).isFile();
@@ -43,25 +46,34 @@ function isFile(p: string): boolean {
  * - a path-qualified name is looked up where it points, a bare name in each PATH directory;
  * - PATH and PATHEXT are read whatever the case of their names (`path` under Git Bash and MSYS2),
  *   and a quoted PATH entry (`"C:\\Program Files\\nodejs"`) has its quotes removed.
+ * S18 (round 9):
+ * - a drive-relative name (`C:claude`) is path-qualified: it is looked up where it points;
+ * - PATHEXT entries are trimmed and given their dot (`CMD` is `.CMD`); a PATHEXT with none left
+ *   (only spaces or semicolons) is the default `.COM;.EXE;.BAT;.CMD`;
+ * - a name with a runnable extension (`claude.cmd`, `run.exe`) is also tried as written when
+ *   PATHEXT does not list it, so its npm shim is still found.
  * Nothing found: the name as given, so the spawn error names it.
  */
 export function resolveWindowsBinary(bin: string, env: NodeJS.ProcessEnv): string {
-  const pathExts = (windowsEnv(env, "PATHEXT") || ".COM;.EXE;.BAT;.CMD")
+  const listed = (windowsEnv(env, "PATHEXT") ?? "")
     .split(";")
     .map((e) => e.trim())
-    .filter(Boolean);
+    .filter(Boolean)
+    .map((e) => (e.startsWith(".") ? e : `.${e}`));
+  const pathExts = listed.length > 0 ? listed : DEFAULT_PATHEXT;
   const ext = extname(bin).toUpperCase();
   const hasPathExt = ext !== "" && pathExts.some((e) => e.toUpperCase() === ext);
-  /** The file for `base`: as written when it has a PATHEXT extension, else with one added. */
+  const runnableAsWritten = hasPathExt || DEFAULT_PATHEXT.includes(ext);
+  /** The file for `base`: as written when it has a PATHEXT (or runnable) extension, else with one added. */
   const lookIn = (base: string): string | undefined => {
     if (hasPathExt) return isFile(base) ? base : undefined;
     for (const e of pathExts) {
       if (isFile(`${base}${e}`)) return `${base}${e}`;
     }
-    return undefined;
+    return runnableAsWritten && isFile(base) ? base : undefined;
   };
 
-  if (bin.includes("\\") || bin.includes("/")) {
+  if (bin.includes("\\") || bin.includes("/") || /^[A-Za-z]:/.test(bin)) {
     return lookIn(bin) ?? bin;
   }
 
@@ -125,7 +137,9 @@ function npmShimTarget(shimPath: string, env: NodeJS.ProcessEnv): { node: string
   const script = resolve(dir, run[1]);
   if (!isFile(script)) return null;
   const beside = join(dir, "node.exe");
-  const node = isFile(beside) ? beside : resolveWindowsBinary("node", env);
+  // S18: the executable by its own name, so a PATHEXT that lists `.COM` or `.BAT` first cannot
+  // pick another `node` (or none, when it leaves `.EXE` out).
+  const node = isFile(beside) ? beside : resolveWindowsBinary("node.exe", env);
   return /\.exe$/i.test(node) && isFile(node) ? { node, script } : null;
 }
 
