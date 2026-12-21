@@ -56,7 +56,7 @@ export interface CompactionShape {
    * front of the rewrite (no tools, system prompt, instructions, MCP servers, server-side prompt,
    * output schema or kept items), which confirms nothing. Null when the kept part holds content its bytes do not bound (server-defined tools, MCP
    * servers, a stored prompt or context cache, file references, inline media or documents, a
-   * structured-output schema), R06.
+   * structured-output schema, OpenAI Chat's legacy functions or web search options), R06, Neon S03.
    */
   keptTokenBound: number | null;
   /**
@@ -200,10 +200,35 @@ function leadSystem(arr: unknown): unknown[] {
   return out;
 }
 
+const GEMINI_SCHEMA_KEYS = ["responseSchema", "response_schema", "responseJsonSchema", "response_json_schema"] as const;
+
+/**
+ * The structured-output schemas a request sends, which the provider renders into the prompt: an
+ * Anthropic output_format or output_config.format, an OpenAI response_format or Responses
+ * text.format other than plain text, a Gemini generationConfig response schema. Settings beside
+ * them (output_config.effort, text.verbosity, temperature) are not prompt content, and an explicit
+ * null is no schema (Astra B9-01, Neon S03).
+ */
+function outputSchemas(obj: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  const present = (v: unknown): boolean => v !== undefined && v !== null;
+  const rf = obj.response_format;
+  if (isRecord(rf) && present(rf.type) && rf.type !== "text") out.response_format = rf;
+  const text = obj.text;
+  if (isRecord(text) && isRecord(text.format) && text.format.type !== "text") out.text_format = text.format;
+  if (present(obj.output_format)) out.output_format = obj.output_format;
+  const oc = obj.output_config;
+  if (isRecord(oc) && present(oc.format)) out.output_config_format = oc.format;
+  const gc = obj.generationConfig ?? obj.generation_config;
+  if (isRecord(gc)) for (const k of GEMINI_SCHEMA_KEYS) if (present(gc[k])) out[k] = gc[k];
+  return out;
+}
+
 /**
  * The parts of a request rendered in front of the history: tools and the system prompt, plus what
  * can hold more of it server-side (Anthropic MCP servers, an OpenAI stored prompt, a Gemini context
- * cache), each only when sent. With `withoutBilling`, an Anthropic system prompt is read without
+ * cache), OpenAI Chat's legacy functions and web search options, and a structured-output schema,
+ * each only when sent (Neon S03). With `withoutBilling`, an Anthropic system prompt is read without
  * Claude Code's billing line (see systemWithoutBillingLine).
  */
 function contextParts(provider: ProviderKind, obj: Record<string, unknown>, withoutBilling = false): Record<string, unknown> {
@@ -222,7 +247,11 @@ function contextParts(provider: ProviderKind, obj: Record<string, unknown>, with
     parts.instructions = obj.instructions ?? null;
     parts.system = Array.isArray(obj.messages) ? leadSystem(obj.messages) : leadSystem(obj.input);
     if (obj.prompt !== undefined) parts.prompt = obj.prompt;
+    if (obj.functions !== undefined) parts.functions = obj.functions;
+    if (obj.web_search_options !== undefined) parts.web_search_options = obj.web_search_options;
   }
+  const schemas = outputSchemas(obj);
+  if (Object.keys(schemas).length > 0) parts.outputSchemas = schemas;
   return parts;
 }
 
@@ -279,17 +308,6 @@ function isServerTool(provider: ProviderKind, tool: unknown): boolean {
   return tool.type !== "function" && tool.type !== "custom";
 }
 
-/** A schema the provider renders into the prompt for structured output, which is not in the context bytes. */
-function hasOutputSchema(obj: Record<string, unknown>): boolean {
-  const rf = obj.response_format;
-  if (isRecord(rf) && rf.type !== "text" && rf.type !== undefined) return true;
-  const text = obj.text;
-  if (isRecord(text) && isRecord(text.format) && text.format.type !== "text") return true;
-  if (obj.output_format !== undefined || obj.output_config !== undefined) return true;
-  const gc = obj.generationConfig ?? obj.generation_config;
-  return isRecord(gc) && ["responseSchema", "response_schema", "responseJsonSchema", "response_json_schema"].some((k) => gc[k] !== undefined);
-}
-
 /**
  * Hidden tokens a provider renders around tool definitions (Anthropic's tool-use system prompt is
  * a few hundred tokens; OpenAI and Gemini render a similar header), generously: the bytes of the
@@ -316,7 +334,6 @@ function toolCount(provider: ProviderKind, tools: unknown): number {
  */
 function keptTokenBound(
   provider: ProviderKind,
-  obj: Record<string, unknown>,
   parts: Record<string, unknown>,
   keptItems: unknown[],
   keptBytes: number
@@ -324,7 +341,9 @@ function keptTokenBound(
   const tools = Array.isArray(parts.tools) ? parts.tools : [];
   if (tools.some((t) => isServerTool(provider, t))) return null;
   if (!isBlank(parts.mcp_servers) || !isBlank(parts.prompt) || !isBlank(parts.cachedContent)) return null;
-  if (hasOutputSchema(obj)) return null;
+  // Rendered by the provider at a size their bytes do not bound (Neon S03): a structured-output
+  // schema, Chat's legacy functions (with their own hidden framing) and web search options.
+  if (parts.outputSchemas !== undefined || !isBlank(parts.functions) || (parts.web_search_options !== undefined && parts.web_search_options !== null)) return null;
   if (hasOpaqueContent(parts.tools) || hasOpaqueContent(parts.system) || hasOpaqueContent(parts.instructions) || hasOpaqueContent(keptItems)) return null;
   const n = toolCount(provider, parts.tools);
   return keptBytes + (n > 0 ? TOOL_FRAMING_TOKENS + n * TOOL_FRAMING_PER_TOOL : 0);
@@ -392,7 +411,7 @@ export function detectCompaction(
 
   const bytes = (k: string): number => Buffer.byteLength(k, "utf8");
   const keptItems = curr.slice(0, b);
-  const empty = b === 0 && contextEmpty(currParts) && !hasOutputSchema(currObj);
+  const empty = b === 0 && contextEmpty(currParts);
   const keptPrefixBytes = bytes(currContext) + sentKeys.slice(0, b).reduce((acc, k) => acc + bytes(k), 0);
   return {
     messagesBefore: prev.length,
@@ -401,7 +420,7 @@ export function detectCompaction(
     replacedMessages: replaced,
     gaps,
     keptPrefixBytes,
-    keptTokenBound: empty ? 0 : keptTokenBound(provider, currObj, currParts, keptItems, keptPrefixBytes),
+    keptTokenBound: empty ? 0 : keptTokenBound(provider, currParts, keptItems, keptPrefixBytes),
     newItemBytes: sentKeys.slice(b).reduce((acc, k) => acc + bytes(k), 0),
     followingItems: currTail.length - 1,
     opaqueNewContent: hasOpaqueContent(curr.slice(b)),

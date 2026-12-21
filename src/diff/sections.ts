@@ -141,6 +141,8 @@ function cacheSections(
       sections.push({ type: "fixed", section: "system", path: ["messages", i] });
     }
     sections.push({ type: "fixed", section: "tools", path: ["tools"] });
+    // Chat's legacy function definitions are tools too (Neon S03).
+    sections.push({ type: "fixed", section: "tools", path: ["functions"] });
     sections.push({ type: "history", path: ["messages"], startIndex: sysCount });
     return sections;
   }
