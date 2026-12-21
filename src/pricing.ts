@@ -441,17 +441,18 @@ export interface CostEstimate {
   outputCostUsd: number;
 }
 
-/** The usage with every token counter at zero or more. */
+/** The usage with every token counter a finite count, zero or more. */
 function nonNegativeUsage(usage: TokenUsage): TokenUsage {
   const keys = [
     "inputTokens", "cacheReadTokens", "cacheWriteTokens", "cacheWrite5mTokens", "cacheWrite1hTokens",
     "outputTokens", "totalPromptTokens", "toolUsePromptTokens", "effectivePromptTokens",
   ] as const;
-  if (!keys.some((k) => typeof usage[k] === "number" && (usage[k] as number) < 0)) return usage;
+  // NaN and infinities are no counts either (Neon S14): `v < 0` is false for both.
+  const bad = (v: unknown): boolean => typeof v === "number" && (!Number.isFinite(v) || v < 0);
+  if (!keys.some((k) => bad(usage[k]))) return usage;
   const out: TokenUsage = { ...usage };
   for (const k of keys) {
-    const v = out[k];
-    if (typeof v === "number" && v < 0) (out as unknown as Record<string, number>)[k] = 0;
+    if (bad(out[k])) (out as unknown as Record<string, number>)[k] = 0;
   }
   return out;
 }
