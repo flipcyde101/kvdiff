@@ -31,7 +31,7 @@ export interface ConversationFingerprint {
  * Version of the fingerprint and history-hash algorithm. Stored per row (fp_version); a row written
  * by another version, or by an older build into a migrated database, is recomputed from its body.
  */
-export const FINGERPRINT_VERSION = 6;
+export const FINGERPRINT_VERSION = 7;
 
 /**
  * Comparable history of a request:
@@ -178,14 +178,38 @@ export function identifiesConversation(key: string | null | undefined): boolean 
  * cache key sent with it still partitions within the session: a difference in either is a veto.
  */
 function conversationKey(provider: ProviderKind, parsed: Record<string, unknown>): string | null {
-  const clientKey =
+  const cacheKey =
     typeof parsed.prompt_cache_key === "string" && parsed.prompt_cache_key.trim().length > 0
       ? promptCacheKeyId(parsed.prompt_cache_key)
       : null;
+  const clientKey = withServerConversation(provider, parsed.conversation, cacheKey);
   const session = provider === "anthropic" ? anthropicSessionKey(parsed.metadata) : null;
   if (session === null || clientKey === null) return session ?? clientKey;
   const digest = createHash("sha256").update(`kvdiff:session+cache-key:${session}:${clientKey}`, "utf8").digest("hex");
   return `${SESSION_NAMESPACE}${digest.slice(0, 32)}`;
+}
+
+/**
+ * The Responses API `conversation` (`"conv_..."` or `{ "id": "conv_..." }`) attaches a request to a
+ * server-side conversation whose items the provider reads before the request's own input. Requests
+ * in two server conversations are two conversations whatever their bodies share, so the id is part
+ * of the key (Neon T02): a turn of one is never the other's baseline, and --heal-timestamps never
+ * pins one with the other's clock. Hashed like a client cache key, which still partitions within
+ * it. Any other value present is hashed as it is, so it partitions too. Not a conversation identity
+ * for compaction linking (identifiesConversation): that stays Claude Code's session only.
+ */
+function withServerConversation(provider: ProviderKind, conversation: unknown, cacheKey: string | null): string | null {
+  if (provider === "anthropic" || provider === "gemini" || conversation === undefined || conversation === null) return cacheKey;
+  const id =
+    typeof conversation === "string"
+      ? conversation.trim()
+      : isRecord(conversation) && typeof conversation.id === "string"
+        ? conversation.id.trim()
+        : null;
+  if (id !== null && id.length === 0) return cacheKey;
+  const conv = id !== null ? `id:${id}` : `value:${hashValue(conversation)}`;
+  const digest = createHash("sha256").update(`kvdiff:responses-conversation:${conv}:${cacheKey ?? ""}`, "utf8").digest("hex");
+  return `${CACHE_KEY_NAMESPACE}${digest.slice(0, 32)}`;
 }
 
 /**
