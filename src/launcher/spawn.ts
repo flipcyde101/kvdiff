@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { constants as osConstants } from "node:os";
-import { dirname, extname, isAbsolute, join, resolve } from "node:path";
+import { dirname, extname, join, resolve } from "node:path";
 
 export interface RunWrappedOptions {
   command: string[];
@@ -144,10 +144,8 @@ export function npmShimTarget(shimPath: string, env: NodeJS.ProcessEnv): { node:
   const script = resolve(dir, run[1]);
   if (!isFile(script)) return null;
   const beside = join(dir, "node.exe");
-  // S18: the executable by its own name, so a PATHEXT that lists `.COM` or `.BAT` first cannot
-  // pick another `node` (or none, when it leaves `.EXE` out).
-  const node = isFile(beside) ? beside : resolveWindowsBinary("node.exe", env);
-  if (isAbsolute(node) && /\.exe$/i.test(node) && isFile(node)) return { node, script };
+  const node = isFile(beside) ? beside : nodeOnQualifiedPath(env);
+  if (node !== undefined) return { node, script };
   // Neon U06: a miss on PATH returns the bare name, and a relative PATH entry a relative path;
   // either is read against the current directory, which is never searched. Nor is the shim handed
   // to cmd.exe, whose own lookup of `node` starts in the current directory.
@@ -155,6 +153,26 @@ export function npmShimTarget(shimPath: string, env: NodeJS.ProcessEnv): { node:
     `cannot start ${JSON.stringify(shimPath)}: no node.exe beside it or in an absolute PATH directory. ` +
       "kvdiff never runs a node.exe from the current directory; put Node.js on PATH."
   );
+}
+
+/** A Windows path that names its drive or share: `C:\\...` or `\\\\server\\share\\...`. */
+const FULLY_QUALIFIED_WINDOWS_DIR = /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/;
+
+/**
+ * The first `node.exe` in a fully qualified PATH directory (Neon V11). S18: the executable by its own
+ * name, so a PATHEXT that lists `.COM` or `.BAT` first cannot pick another `node`, and a `node.exe.COM`
+ * earlier on PATH does not hide a real `node.exe` later. A relative entry (`.`, `bin`) and a
+ * drive-rooted one (`\\tools`, `C:tools`) depend on the current directory, so they are skipped rather
+ * than stopping the search.
+ */
+function nodeOnQualifiedPath(env: NodeJS.ProcessEnv): string | undefined {
+  for (const entry of (windowsEnv(env, "PATH") || "").split(";")) {
+    const dir = entry.trim().replace(/^"(.*)"$/, "$1");
+    if (!FULLY_QUALIFIED_WINDOWS_DIR.test(dir)) continue;
+    const candidate = join(dir, "node.exe");
+    if (isFile(candidate)) return candidate;
+  }
+  return undefined;
 }
 
 /** An argument cmd.exe and a batch file's own argument splitting leave alone without quotes. */
