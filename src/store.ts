@@ -815,7 +815,9 @@ export class KvStore {
           }
           const fp = withoutInjectedKey(
             r.session_id,
+            r.provider as ProviderKind,
             extractConversationFingerprint(r.provider as ProviderKind, Buffer.from(body, "utf8")),
+            body,
             provenance,
             turnIndex
           );
@@ -1200,7 +1202,9 @@ export class KvStore {
   ): TurnRecord {
     const fp = withoutInjectedKey(
       turn.sessionId,
+      turn.provider,
       fingerprint ?? extractConversationFingerprint(turn.provider, Buffer.from(turn.rawRequestBody, "utf8")),
+      turn.rawRequestBody,
       keyProvenance(turn.healed, turn.healChanges),
       turn.turnIndex
     );
@@ -2329,12 +2333,29 @@ function compactionLink(kind: string, compactionJson: string | null): boolean {
  */
 function withoutInjectedKey(
   sessionId: string,
+  provider: ProviderKind,
   fp: ConversationFingerprint,
+  body: string,
   provenance: KeyProvenance,
   turnIndex: number
 ): ConversationFingerprint {
-  if (fp.explicitKey === null || fp.explicitKey !== injectedKeyId(sessionId) || provenance === "client") return fp;
-  return { ...fp, explicitKey: provenance === "injected" ? null : unprovenKeyId(turnIndex) };
+  if (fp.explicitKey === null || provenance === "client") return fp;
+  if (fp.explicitKey === injectedKeyId(sessionId)) {
+    return { ...fp, explicitKey: provenance === "injected" ? null : unprovenKeyId(turnIndex) };
+  }
+  // The key may hash the injected key together with another identity (a Responses `conversation`,
+  // Neon U01): read the body's own member, and key the request as it was before the injection.
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return fp;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return fp;
+  if ((parsed as Record<string, unknown>).prompt_cache_key !== `kvdiff-${sessionId}`) return fp;
+  if (provenance === "unknown") return { ...fp, explicitKey: unprovenKeyId(turnIndex) };
+  const { prompt_cache_key: _injected, ...asSent } = parsed as Record<string, unknown>;
+  return { ...fp, explicitKey: extractConversationFingerprint(provider, Buffer.from(body, "utf8"), asSent).explicitKey };
 }
 
 /** The heal note the proxy records when it injected the key (src/heal/canonicalize.ts). */

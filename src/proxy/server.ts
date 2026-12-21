@@ -2195,13 +2195,16 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
               registerResponseId(responseId);
               const currObj = requestObject();
               const model = extractModelFromRequest(provider, normalized, currObj);
-              const recordedFp = extractConversationFingerprint(provider, recordedReqBuf, currObj);
               // Compared with the request's own member, not with the fingerprint's key: a fingerprint
-              // may hold a hash of a client's key instead of the key itself.
-              const fingerprint =
-                injectedCacheKey !== null && currObj?.prompt_cache_key === injectedCacheKey
-                  ? { ...recordedFp, explicitKey: null }
-                  : recordedFp;
+              // may hold a hash of a client's key instead of the key itself. The injected key is taken
+              // out before the key is computed, never dropped from it afterwards (Neon U01): the key
+              // can carry another identity too (a Responses `conversation`, T02), which stays.
+              let keyedObj = currObj;
+              if (injectedCacheKey !== null && currObj?.prompt_cache_key === injectedCacheKey) {
+                const { prompt_cache_key: _injected, ...rest } = currObj;
+                keyedObj = rest;
+              }
+              const fingerprint = extractConversationFingerprint(provider, recordedReqBuf, keyedObj);
               const ttl1h = provider === "anthropic" && cacheTtlMs(provider, currObj) === 60 * MINUTE_MS;
               const nowMs = Date.now();
               const rawBodyStr = recordedReqBuf.toString("utf8");
@@ -2210,7 +2213,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
               const parentWaitTimedOut = !(await waitForParentRecording(
                 sessionId,
                 provider,
-                recordedFp.previousResponseId,
+                fingerprint.previousResponseId,
                 recordingSeq,
                 PARENT_RECORDING_WAIT_MS
               ));
@@ -2273,7 +2276,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
               );
 
               // A08: warn only when the turn really was compared without its parent.
-              if (parentWaitTimedOut && (comparedWith as TurnRecord | null)?.responseId !== recordedFp.previousResponseId) {
+              if (parentWaitTimedOut && (comparedWith as TurnRecord | null)?.responseId !== fingerprint.previousResponseId) {
                 logParentWait(pathname, PARENT_RECORDING_WAIT_MS, "recorded without its parent as baseline");
               }
 
