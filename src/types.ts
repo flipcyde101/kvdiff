@@ -232,7 +232,8 @@ export interface CompactionFacts {
    * What the provider's token counts show about the part in front of the rewrite (tools, system
    * prompt, kept items); absent on rows recorded before this field existed.
    * - served: the kept part's token bound from its bytes is known and above 0, the baseline reported
-   *   prompt tokens, and the cache reads reach the smaller of the two (Neon S04).
+   *   prompt tokens, the cache reads reach the smaller of the two (Neon S04), and that bound and the
+   *   new items' bytes together can hold the measured prompt (Astra R04).
    * - unknown: that cannot be shown from the counts, nothing kept included. Never a reason to count
    *   a loss, and never a confirmation.
    */

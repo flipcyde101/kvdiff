@@ -59,8 +59,21 @@ export interface CompactionShape {
    * structured-output schema, OpenAI Chat's legacy functions or web search options), R06, Neon S03.
    */
   keptTokenBound: number | null;
+  /**
+   * Canonical bytes of this request's items from the first rewritten one on (the summary and what
+   * follows it). A token spans at least one byte, so they hold at most this many tokens. With
+   * keptTokenBound it bounds the whole prompt: a measured prompt above the sum contradicts the
+   * request's sizes, and nothing is confirmed (Astra R04). Not a bound when opaqueNewContent is set.
+   */
+  newItemBytes: number;
   /** Items after the first rewritten one (the summary): the next request, restored file reads. */
   followingItems: number;
+  /**
+   * The new items point at content that is not in the request (a file or image by id or URL, a
+   * Responses item reference), carry it encrypted, or carry media or a document inline (rendered by
+   * pages or pixels, not bytes: R12), so their bytes say nothing about their tokens.
+   */
+  opaqueNewContent: boolean;
 }
 
 const SURVIVOR_LIMIT = 0.5;
@@ -377,6 +390,8 @@ export function detectCompaction(
     gaps,
     keptPrefixBytes,
     keptTokenBound: empty ? 0 : keptTokenBound(provider, currParts, keptItems, keptPrefixBytes),
+    newItemBytes: sentKeys.slice(b).reduce((acc, k) => acc + bytes(k), 0),
     followingItems: currTail.length - 1,
+    opaqueNewContent: hasOpaqueContent(curr.slice(b)),
   };
 }

@@ -338,11 +338,24 @@ function usageUnavailableSummary(usage: TokenUsage): string {
  *   measured. A breakpoint on the kept part, the time since the baseline or a plausible
  *   bytes-per-token ratio prove nothing (T01, R04). Real text runs about four bytes a token, so a
  *   kept part that was served in full is usually unknown, not served (N08).
+ *
+ * The kept bound and the new items' bytes (CompactionShape.newItemBytes) are both upper bounds, so
+ * together they bound the whole prompt. A measured prompt above their sum means one sizing
+ * assumption failed, and reads that reach the kept bound then prove nothing: unknown, checked before
+ * any service conclusion (Astra R04). New items whose bytes bound nothing (opaqueNewContent) cannot
+ * contradict.
  */
-function keptPrefixService(shape: CompactionShape, baselinePromptTokens: number, cacheReadTokens: number): PrefixService {
+function keptPrefixService(
+  shape: CompactionShape,
+  baselinePromptTokens: number,
+  cacheReadTokens: number,
+  totalPromptTokens: number
+): PrefixService {
   const bound = shape.keptTokenBound;
   if (bound === null || bound <= 0 || baselinePromptTokens <= 0) return "unknown";
-  return cacheReadTokens >= Math.min(bound, baselinePromptTokens) ? "served" : "unknown";
+  const kept = Math.min(bound, baselinePromptTokens);
+  if (!shape.opaqueNewContent && kept + shape.newItemBytes < totalPromptTokens) return "unknown";
+  return cacheReadTokens >= kept ? "served" : "unknown";
 }
 
 /** Provider-specific advice for keeping the prefix in front of the history cached across compaction. */
@@ -431,7 +444,13 @@ const SERVICE_UNKNOWN_TEXT =
   "the provider's token counts cannot show whether the cache reads cover all of the unchanged part in front of the summary";
 
 /** Why an agent's own compaction is not confirmed: its unproven link, its unproven cache service, or both. */
-function notConfirmedReasons(shape: CompactionShape, baselinePromptTokens: number, gaps: readonly CompactionEvidenceGap[], service: PrefixService): string[] {
+function notConfirmedReasons(
+  shape: CompactionShape,
+  baselinePromptTokens: number,
+  totalPromptTokens: number,
+  gaps: readonly CompactionEvidenceGap[],
+  service: PrefixService
+): string[] {
   const why = gaps.map((g) => GAP_TEXT[g]);
   if (service === "served") return why;
   if (shape.keptTokenBound === 0) why.push("nothing is kept in front of the summary, so no cache read can prove it");
@@ -441,7 +460,12 @@ function notConfirmedReasons(shape: CompactionShape, baselinePromptTokens: numbe
         "an output schema, media or a URL), so no cache read can prove it was served"
     );
   } else if (baselinePromptTokens <= 0) why.push("the earlier turn reported no prompt tokens, so it bounds nothing");
-  else why.push(SERVICE_UNKNOWN_TEXT);
+  else if (!shape.opaqueNewContent && Math.min(shape.keptTokenBound, baselinePromptTokens) + shape.newItemBytes < totalPromptTokens) {
+    why.push(
+      `the prompt (${fmtInt(totalPromptTokens)} tokens) is larger than the unchanged part and the new messages can hold by their size ` +
+        `(at most ${fmtInt(Math.min(shape.keptTokenBound, baselinePromptTokens) + shape.newItemBytes)}), so the request's sizes do not explain the counts`
+    );
+  } else why.push(SERVICE_UNKNOWN_TEXT);
   return why;
 }
 
@@ -645,7 +669,7 @@ export function diagnoseCacheBreak(params: {
     // proof, in tokens, that it was served in full now; without it the service is unknown, neither a
     // confirmation nor a loss (see keptPrefixService).
     const uncachedTokens = Math.max(0, totalPrompt - currUsage.cacheReadTokens);
-    const service = keptPrefixService(compactionShape, expectedCacheable, currUsage.cacheReadTokens);
+    const service = keptPrefixService(compactionShape, expectedCacheable, currUsage.cacheReadTokens, totalPrompt);
     // A separate write count exists only where the provider reports one (Anthropic).
     const writesReported =
       currUsage.cacheWriteImplied !== true &&
@@ -670,7 +694,7 @@ export function diagnoseCacheBreak(params: {
       // and the loss is not measured (owner decision, 2026-12-20). Within the ordinary margin it is a
       // plain hit with a measured zero, handled below.
       if (gaps.every((g) => g === "baseline_not_proven") && !isHealthyHit) {
-        const why = notConfirmedReasons(compactionShape, expectedCacheable, gaps, service);
+        const why = notConfirmedReasons(compactionShape, expectedCacheable, totalPrompt, gaps, service);
         return {
           ...base,
           kind: "NONE",

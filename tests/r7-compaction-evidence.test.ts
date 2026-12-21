@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { diagnoseCacheBreak } from "../src/diff/diagnose.js";
 import { detectCompaction } from "../src/diff/compaction.js";
 import type { BaselineRelation, ProviderKind, TokenUsage, TurnRecord } from "../src/types.js";
+import { DEMO_SUMMARY_DETAIL, DEMO_SYSTEM, DEMO_TOOLS, keptPad } from "./helpers/compaction-sizes.js";
 
 /**
  * Seventh review (Astra T01, R04, T04; Neon N08, N09). What the provider's token counts show about a
@@ -61,11 +62,14 @@ function expectUnmeasured(d: ReturnType<typeof diagnose>): void {
 }
 
 describe("N09: a breakpoint and a byte allowance confirm nothing", () => {
-  it("the fixture is the reviewer's: ~20,000 kept tokens in ~80 KB", () => {
+  it("the fixture is the reviewer's: ~20,000 kept tokens in ~80 KB, ~32 KB of new items", () => {
     const shape = detectCompaction("anthropic", JSON.parse(n09Prev.rawRequestBody), n09Curr)!;
     expect(shape.gaps).toEqual([]);
     expect(shape.keptPrefixBytes).toBeGreaterThan(79_000);
+    expect(shape.newItemBytes).toBeGreaterThan(32_000);
+    expect(shape.newItemBytes).toBeLessThan(32_400);
     expect(shape.followingItems).toBe(0);
+    expect(shape.opaqueNewContent).toBe(false);
   });
 
   it("the whole 16,000-token system prompt missed (4,000 read): not confirmed, no exemption", () => {
@@ -143,15 +147,18 @@ describe("N08: a provider whose compactions cannot be confirmed keeps them possi
 
 describe("served: the reads reach an upper bound of the kept part", () => {
   const system = "You are an expert TypeScript systems engineer working on the checkout-service monorepo.";
-  const tools = [{ name: "bash_exec", description: "Execute a shell command in the workspace.", input_schema: { type: "object" } }];
+  const tools = DEMO_TOOLS;
   const p = prev("anthropic", claude, { model: claude, system, tools, messages: history(16) }, {
     inputTokens: 160, cacheReadTokens: 112_000, cacheWriteTokens: 4_640, outputTokens: 50, totalPromptTokens: 116_800,
   });
   const summaryItem = { role: "user", content: `${CC_OPENING}a per-event lock key now serializes the webhook deliveries.` };
+  // R04: sized like the demo, so the request can hold the 82,800 tokens measured after the compaction.
+  const pDemo = prev("anthropic", claude, { model: claude, system: DEMO_SYSTEM, tools, messages: history(16) }, p.usage);
+  const demoSummary = { role: "user", content: `${summaryItem.content} ${DEMO_SUMMARY_DETAIL}` };
   const served: TokenUsage = { inputTokens: 160, cacheReadTokens: 78_000, cacheWriteTokens: 4_640, outputTokens: 520, totalPromptTokens: 82_800 };
 
   it("the summary alone: COMPACTED, the uncached tokens are its re-cache, writes reported apart (T04)", () => {
-    const d = diagnose("anthropic", claude, p, { model: claude, system, tools, messages: [summaryItem] }, served);
+    const d = diagnose("anthropic", claude, pDemo, { model: claude, system: DEMO_SYSTEM, tools, messages: [demoSummary] }, served);
     expect(d.kind).toBe("COMPACTED");
     expect(d.compaction).toMatchObject({
       confidence: "confirmed", expected: true, prefixService: "served",
@@ -166,7 +173,7 @@ describe("served: the reads reach an upper bound of the kept part", () => {
 
   it("a summary and the next request (R04): the figures bound the compaction's share from above, and say so", () => {
     const next = { role: "user", content: "Add a regression test that replays the same webhook twice in parallel." };
-    const d = diagnose("anthropic", claude, p, { model: claude, system, tools, messages: [summaryItem, next] }, served);
+    const d = diagnose("anthropic", claude, pDemo, { model: claude, system: DEMO_SYSTEM, tools, messages: [demoSummary, next] }, served);
     expect(d.kind).toBe("COMPACTED");
     expect(d.compaction).toMatchObject({ confidence: "confirmed", prefixService: "served", uncachedTokens: 4_800, rewrittenTokens: 4_800, attribution: "upper_bound" });
     expect(d.compaction!.recacheUsd!).toBeCloseTo((4_640 * 3.45 + 160 * 2.7) / 1_000_000, 10);
@@ -187,11 +194,13 @@ describe("served: the reads reach an upper bound of the kept part", () => {
 
   it("a provider without a cache-write count reports none", () => {
     const gpt = "gpt-5.4";
-    const sys = { role: "system", content: "You are Codex, a coding agent." };
+    // R04: the system message holds the 4,096 tokens read, and the summary the 2,300 uncached ones.
+    const item = { role: "user", content: `Another language model started to solve this problem and produced a summary of its thinking process: done. ${prose(2_500)}` };
+    const sysWith = (pad: string) => ({ role: "system", content: `You are Codex, a coding agent. ${pad}` });
+    const sys = sysWith(keptPad("openai", (x) => [{ model: gpt, messages: [sysWith(x), ...history(16)] }, { model: gpt, messages: [sysWith(x), item] }], 3_996));
     const q = prev("openai", gpt, { model: gpt, messages: [sys, ...history(16)] }, {
       inputTokens: 2_000, cacheReadTokens: 60_000, cacheWriteTokens: 0, outputTokens: 50, totalPromptTokens: 62_000, cacheWriteImplied: true,
     });
-    const item = { role: "user", content: "Another language model started to solve this problem and produced a summary of its thinking process: done." };
     const d = diagnose("openai", gpt, q, { model: gpt, messages: [sys, item] }, {
       inputTokens: 2_300, cacheReadTokens: 4_096, cacheWriteTokens: 0, outputTokens: 50, totalPromptTokens: 6_396, cacheWriteImplied: true,
     });
@@ -229,6 +238,7 @@ describe("an unserved kept part is no counted loss", () => {
     };
     const image = { role: "user", content: [{ type: "image", source: { type: "url", url: "https://example.com/screens/checkout-flow.png" } }] };
     const curr = { model: claude, system: system64k, tools: tools16k, messages: [withImage, image] };
+    expect(detectCompaction("anthropic", JSON.parse(n09Prev.rawRequestBody), curr)!.opaqueNewContent).toBe(true);
     const d = diagnose("anthropic", claude, n09Prev, curr, {
       inputTokens: 10, cacheReadTokens: 20_000, cacheWriteTokens: 1_590, outputTokens: 50, totalPromptTokens: 21_600,
     });

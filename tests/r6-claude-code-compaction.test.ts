@@ -291,12 +291,14 @@ describe("absence of proof is neither a measured shortfall nor a confirmation (T
   });
 
   it("more uncached than the new items can hold: still a possible compaction of that turn, no loss counted", () => {
-    const { store, summarize, compacted } = runConversation({ afterRead: Math.round(KEPT_TOKENS / 8) });
+    const { store, summarize, compacted, afterUsage } = runConversation({ afterRead: Math.round(KEPT_TOKENS / 8) });
     const d = compacted.diagnosis;
     expect(d.kind).not.toBe("COMPACTED");
     expect(d.compaction).toMatchObject({ confidence: "possible", expected: false, prefixService: "unknown" });
     expect(d.compaction?.evidenceGaps).toEqual([]);
     expect(d.prevTurnIndex).toBe(summarize.turnIndex);
+    const newBytes = detectCompaction("anthropic", request([...history(41), SUMMARIZE]), request([SUMMARY, NEXT]))!.newItemBytes;
+    expect(afterUsage.inputTokens + afterUsage.cacheWriteTokens).toBeGreaterThan(newBytes);
     // kvdiff counts no miss on a compaction (owner decision, 2026-12-20): unmeasured, not a break.
     unmeasured(d);
     const s = store.getSessionSummary("s")!;

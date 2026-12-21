@@ -1,6 +1,7 @@
 import { describe, it, expect, afterEach } from "vitest";
 import { KvStore } from "../src/store.js";
 import { seedDemoSession } from "../src/demo/fixture.js";
+import { detectCompaction } from "../src/diff/compaction.js";
 
 describe("seedDemoSession (--demo fixture)", () => {
   let store: KvStore | null = null;
@@ -54,6 +55,18 @@ describe("seedDemoSession (--demo fixture)", () => {
     expect(s.knownWastedUsd!.toFixed(4)).toBe("0.3767");
     expect(s.totalWastedUsd!.toFixed(4)).toBe("0.3767");
     expect(s.compactionCount).toBe(1);
+  });
+
+  it("turn 17's request is as large as its usage: the sizes hold the measured prompt (Astra R04)", () => {
+    store = new KvStore(":memory:");
+    const turns = store.getSessionTurns(seedDemoSession(store));
+    const shape = detectCompaction("anthropic", JSON.parse(turns[15].rawRequestBody), JSON.parse(turns[16].rawRequestBody))!;
+    const usage = turns[16].usage;
+    // The reads reach the kept part's bound, and the kept part and the new messages can hold the prompt.
+    expect(shape.keptTokenBound).not.toBeNull();
+    expect(usage.cacheReadTokens).toBeGreaterThanOrEqual(shape.keptTokenBound!);
+    expect(shape.opaqueNewContent).toBe(false);
+    expect(shape.keptTokenBound! + shape.newItemBytes).toBeGreaterThanOrEqual(usage.totalPromptTokens);
   });
 
   it("ends with a Claude Code /compact turn: tools and system still cached, history re-cached once", () => {
