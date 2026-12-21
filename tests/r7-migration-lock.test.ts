@@ -120,10 +120,10 @@ describe("N13: the schema migration is one write transaction", () => {
     // opening the database now finds the current version and resets nothing.
     const pages = seen.filter((s) => s.stage === "reprice-page");
     expect(pages.length).toBeGreaterThan(0);
-    for (const p of pages) expect(p).toMatchObject({ version: 10, hasFpVersion: true });
+    for (const p of pages) expect(p).toMatchObject({ version: 11, hasFpVersion: true });
 
     const after = state(path);
-    expect(after).toMatchObject({ version: 10, pending: 0, rows: 3, fpVersions: [FINGERPRINT_VERSION] });
+    expect(after).toMatchObject({ version: 11, pending: 0, rows: 3, fpVersions: [FINGERPRINT_VERSION] });
   });
 
   it("a failure inside the schema step leaves the 0.1.x database exactly as it was", () => {
@@ -140,7 +140,7 @@ describe("N13: the schema migration is one write transaction", () => {
     expect(state012(path)).toEqual(before);
     // The next open migrates it normally.
     new KvStore(path).close();
-    expect(state(path)).toMatchObject({ version: 10, pending: 0, rows: 3 });
+    expect(state(path)).toMatchObject({ version: 11, pending: 0, rows: 3 });
   });
 
   it("an interruption after the schema step is finished by the next open, without a second reset", () => {
@@ -155,13 +155,13 @@ describe("N13: the schema migration is one write transaction", () => {
         })
     ).toThrow("killed");
     const mid = state(path);
-    expect(mid.version).toBe(10);
+    expect(mid.version).toBe(11);
     expect(mid.pending).toBeGreaterThan(0);
     expect(mid.pending).toBeLessThan(600);
 
     const stages: string[] = [];
     new KvStore(path, { migrationHook: (stage) => void stages.push(stage) }).close();
-    expect(state(path)).toMatchObject({ version: 10, pending: 0, rows: 600, fpVersions: [FINGERPRINT_VERSION] });
+    expect(state(path)).toMatchObject({ version: 11, pending: 0, rows: 600, fpVersions: [FINGERPRINT_VERSION] });
     // Only the rows the first open left pending were re-evaluated: 344 of them, in two pages (and the empty last one).
     expect(stages.filter((s) => s === "reprice-page")).toHaveLength(3);
   });
@@ -208,6 +208,6 @@ describe("N13: several processes opening one 0.1.x database at once", () => {
       expect(r.code).toBe(0);
       expect(JSON.parse(r.stdout)).toBeTruthy();
     }
-    expect(state(path)).toMatchObject({ version: 10, pending: 0, rows: 1_500, fpVersions: [FINGERPRINT_VERSION] });
+    expect(state(path)).toMatchObject({ version: 11, pending: 0, rows: 1_500, fpVersions: [FINGERPRINT_VERSION] });
   }, 120_000);
 });

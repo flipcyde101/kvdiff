@@ -76,11 +76,11 @@ function expectUnmeasured(path: string) {
 }
 
 describe("schema 10: no compaction loss in stored rows", () => {
-  it("the database is upgraded to schema 10", () => {
+  it("the database is upgraded to the 0.2.0 schema", () => {
     const path = devDb("NONE", diag("NONE", { wastedUsd: 0, wastedTokens: 0 }));
     open(path).close();
     const db = new DatabaseSync(path);
-    expect((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(10);
+    expect((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(11);
     db.close();
   });
 

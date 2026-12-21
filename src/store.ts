@@ -69,18 +69,19 @@ const ANCESTRY_CANDIDATES = 64;
 /** Pages read before the search is reported as truncated (no reliable comparison). */
 const ANCESTRY_MAX_PAGES = 32;
 /**
- * Schema version this build writes (PRAGMA user_version): 10, the kvdiff 0.2.0 schema. The released
- * builds (0.1.0 to 0.1.2) never set it (0). Versions 1 to 9 were written only by unreleased 0.2
+ * Schema version this build writes (PRAGMA user_version): 11, the kvdiff 0.2.0 schema. The released
+ * builds (0.1.0 to 0.1.2) never set it (0). Versions 1 to 10 were written only by unreleased 0.2
  * development builds (9: key provenance from the heal record and uncompared first turns with an
- * unknown loss, eighth review B8-03, R10; 10: no compaction loss, see retiredCompactionLoss), so
- * there is no per-version upgrade chain: a database below 10 has every derived
+ * unknown loss, eighth review B8-03, R10; 10: no compaction loss, see retiredCompactionLoss; 11: raw
+ * client keys hashed whatever their spelling, Neon T01, and the tenth-round accounting fixes), so
+ * there is no per-version upgrade chain: a database below 11 has every derived
  * field (fingerprints, hashed conversation keys and history hashes, prices, losses, hit rates, legacy
  * compaction downgrades, quarantine, excerpt provenance) recomputed once from its stored bodies, usage and diagnoses, by
  * the same passes a 0.1.x database gets. Those passes are a fixed point over their own output, so a
  * development build's settled rows (including what an earlier migration already transformed) end
  * up exactly as a 0.1.x upgrade leaves them.
  */
-const SCHEMA_VERSION = 10;
+const SCHEMA_VERSION = 11;
 /**
  * Cost and measurement semantics a row was written with (cost_version), versioned apart from the
  * fingerprint: the current dated rate table, failed generations unmeasured, losses only with token
@@ -719,7 +720,15 @@ export class KvStore {
       // on a row healed for another reason (Neon S12, Astra B8-03).
       // Collapsed chain (see SCHEMA_VERSION): every row a development build settled is re-evaluated
       // from its stored data by the passes below, like a 0.1.x row.
-      this.db.exec("UPDATE turns SET fp_version = NULL, cost_version = NULL WHERE fp_version IS NOT NULL OR cost_version IS NOT NULL;");
+      // A schema-10 database is the one exception: every bodyless row it settled (fp_version 0) already
+      // has this build's key form, which a second pass cannot reproduce (a hashed key is dropped, see
+      // storedKeyId), so only those whose key that build kept as written are taken again (Neon T01).
+      this.db.exec(
+        version === 10
+          ? `UPDATE turns SET fp_version = NULL WHERE fp_version IS NOT NULL AND (fp_version <> 0 OR explicit_key LIKE '${UNPROVEN_KEY_PREFIX}%');
+             UPDATE turns SET cost_version = NULL WHERE cost_version IS NOT NULL;`
+          : "UPDATE turns SET fp_version = NULL, cost_version = NULL WHERE fp_version IS NOT NULL OR cost_version IS NOT NULL;"
+      );
     }
     this.quarantineUnreadableRows();
     // Once per database (H5): rows any earlier build settled get their excerpt provenance too, and
@@ -2300,10 +2309,16 @@ function injectedKeyId(sessionId: string): string {
  * a client sent that value raw, and without the body nothing can tell, so it is dropped (eighth
  * review, B8-03, R21): never promoted into a namespace, a conversation identity included, it may not
  * belong to. A blank key is no key (Neon S12).
+ *
+ * The spelling of a stored key never shows that kvdiff minted it (Neon T01, Astra B10-01): a raw
+ * client key may start with UNPROVEN_KEY_PREFIX too, and is hashed like any other. The one value kept
+ * as it is, so the pass stays a fixed point, is this row's own partition on a row whose heal record
+ * (trusted, never client-set) leaves the provenance unknown: that is the value the pass would mint
+ * for it, and keeping it isolates the row exactly as minting it does.
  */
 function storedKeyId(key: string | null, sessionId: string, provenance: KeyProvenance, turnIndex: number): string | null {
   if (key === null || key.trim().length === 0) return null;
-  if (key.startsWith(UNPROVEN_KEY_PREFIX)) return key;
+  if (provenance === "unknown" && key === unprovenKeyId(turnIndex)) return key;
   if (provenance !== "client" && (key === `kvdiff-${sessionId}` || key === injectedKeyId(sessionId))) {
     return provenance === "injected" ? null : unprovenKeyId(turnIndex);
   }
