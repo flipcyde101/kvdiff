@@ -299,9 +299,10 @@ function optNum(v: unknown): number | undefined {
 }
 
 /**
- * Prompt counters a copy that could not be measured still reported, positive values only: a zero in
- * such a copy is a placeholder, not a count. They are checked against the request's other copies
- * before its output is taken from this one (T03).
+ * Prompt counters a copy that could not be measured still reported. On Claude only positive values
+ * count (promptEvidence): a zero in such a copy is a placeholder. Codex writes every counter, so its
+ * zeros are counts and are kept (Astra B10-04, Neon U12). They are checked against the request's
+ * other copies before its output is taken from this one (T03).
  */
 interface PromptEvidence {
   inputTokens?: number;
@@ -747,8 +748,9 @@ function parseCodexFile(out: SourceRows, scan: ScanState, logFile: LogFile): voi
       }
 
       if (cached === undefined) {
-        // No cache-read counter: the hit rate and any loss are unknown, not 0.
-        const reported = promptEvidence({ totalPromptTokens: prompt, cacheWriteTokens: reportedWrites });
+        // No cache-read counter: the hit rate and any loss are unknown, not 0. A reported write count
+        // is kept as it is, 0 included (Neon U12, as for B10-04 above).
+        const reported: PromptEvidence = { totalPromptTokens: prompt, ...(reportedWrites !== undefined ? { cacheWriteTokens: reportedWrites } : {}) };
         putUnmeasured(out, dedupeKey, { timestampMs: ts, streamKey: file, model: currentModel, outputTokens: num(last.output_tokens), reported }, true);
         continue;
       }
