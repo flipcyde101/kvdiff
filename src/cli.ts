@@ -922,7 +922,15 @@ export interface CiGateOptions {
   minHitRate?: number;
 }
 
-/** No more turn numbers than this are named in one gate reason. */
+/**
+ * S01: evidence gaps that say a rejected candidate was never a compaction. A compaction opens with
+ * the agent's summary and keeps the tools and system prompt; a request that does neither is another
+ * conversation or a subagent under the same system prompt (see CHANGELOG Known limitations: such a
+ * request is not seen by --fail-on-compaction). Only a candidate that opened with the summary under
+ * the same context and still could not be judged may make the gate report insufficient data.
+ */
+const NEVER_COMPACTION_GAPS: readonly string[] = ["no_summary_marker", "context_changed"];
+
 /**
  * The turns with a possible-compaction note, for --fail-on-compaction. The session's
  * compactionCount counts confirmed compactions only (kind COMPACTED): those whose cache accounting
@@ -933,7 +941,8 @@ export interface CiGateOptions {
  *   to the turn it compacted, or the cache service, is unproven.
  * - partial: the history is shaped like a compaction, but a structural check failed or was not
  *   recorded. It may be one; the gate cannot tell. A compaction candidate the store did not use
- *   because its evidence was incomplete (reason evidence_incomplete) is partial too (R05).
+ *   because its evidence was incomplete (reason evidence_incomplete) is partial too (R05), unless
+ *   its gaps show it was never one (see NEVER_COMPACTION_GAPS).
  * - unjudged: a compaction candidate nothing could judge (reason not_judged), for example because
  *   the earlier turn's body was no longer available. It may have been one (R05).
  * The other rejection reasons (opener_sent_before, not_compaction) are judged answers: not one.
@@ -949,8 +958,12 @@ function possibleCompactionTurns(turns: readonly TurnSummary[]): { shown: number
       continue;
     }
     // Compared as a string: a stored row can carry a value the type of the build reading it does not list.
-    const reason: string | undefined = t.diagnosis.compactionCandidateRejected?.reason;
-    if (reason === "evidence_incomplete") partial.push(t.turnIndex);
+    const rejected = t.diagnosis.compactionCandidateRejected;
+    const reason: string | undefined = rejected?.reason;
+    // An absent gap list proves nothing, so the candidate stays partial.
+    const gaps: readonly unknown[] | undefined = Array.isArray(rejected?.evidenceGaps) ? rejected.evidenceGaps : undefined;
+    const neverCompaction = gaps?.some((g) => typeof g === "string" && NEVER_COMPACTION_GAPS.includes(g)) ?? false;
+    if (reason === "evidence_incomplete" && !neverCompaction) partial.push(t.turnIndex);
     else if (reason === "not_judged") unjudged.push(t.turnIndex);
   }
   return { shown, partial, unjudged };
