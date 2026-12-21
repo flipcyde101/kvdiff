@@ -1072,7 +1072,10 @@ export function formatLogAuditReport(report: LogAuditReport): string {
     lines.push(
       `  Prompt tokens: ${s.totalPromptTokens.toLocaleString("en-US")} | Cache hit: ${hitPct} | Cache write: ${s.cacheWriteTokens.toLocaleString("en-US")} tok`
     );
-    if (s.estimatedInputCostUsd === null) {
+    if (s.requests === 0) {
+      // Nothing was measured, so there is no spend to price: not a missing price (Neon T15).
+      lines.push("  Est. input spend: n/a (no measured requests)");
+    } else if (s.estimatedInputCostUsd === null) {
       lines.push(`  Est. input spend: price unknown (${s.unpricedRequests} requests without a verified price)`);
     } else {
       const coverage =
