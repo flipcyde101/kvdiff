@@ -1117,6 +1117,10 @@ export class KvStore {
     const curr = parseLegacyUsage(r.usage_json);
     const prevIndex = d.prevTurnIndex;
     if (!curr || !cacheMeasured(curr) || typeof prevIndex !== "number" || !Number.isInteger(prevIndex)) return true;
+    // Neon U09: a row whose own generation did not complete proves nothing, and the baseline must be
+    // one any comparison could use (see legacyBaselinePrompt): earlier, successful, complete,
+    // measured, not started after this row, and on the same model.
+    if (generationStatusOf(r) !== "complete" || prevIndex >= Number(r.turn_index)) return true;
     const body = (id: number) => {
       const b = this.db.prepare("SELECT raw_request_body, raw_request_body_gz FROM turns WHERE id = ?").get(id) as
         | { raw_request_body: string; raw_request_body_gz: Uint8Array | null }
@@ -1124,13 +1128,29 @@ export class KvStore {
       return b ? decodeStoredBody(b.raw_request_body, b.raw_request_body_gz) : null;
     };
     const prev = this.db
-      .prepare("SELECT id, usage_json FROM turns WHERE session_id = ? AND turn_index = ? AND id != ? AND provider = ? ORDER BY id LIMIT 1")
-      .get(r.session_id, prevIndex, r.id, r.provider) as { id: number; usage_json: string } | undefined;
+      .prepare(`
+        SELECT id, usage_json FROM turns
+        WHERE session_id = ? AND turn_index = ? AND id != ? AND provider = ? AND model IS ?
+          ${KvStore.BASELINE_ELIGIBLE}
+        ORDER BY id LIMIT 1
+      `)
+      .get(
+        r.session_id, prevIndex, r.id, r.provider, r.model ?? null, r.request_started_ms ?? null, r.request_started_ms ?? null
+      ) as { id: number; usage_json: string } | undefined;
     const prevUsage = prev ? parseLegacyUsage(prev.usage_json) : null;
     if (!prev || !prevUsage || !cacheMeasured(prevUsage)) return true;
     const strip = (u: TokenUsage): TokenUsage => ({ ...u, effectivePromptTokens: undefined });
     return !compactionStillConfirmed(r.provider as ProviderKind, body(Number(prev.id)), body(Number(r.id)), strip(prevUsage), strip(curr));
   }
+
+  /**
+   * A stored baseline any comparison could use: successful, complete, measured, and not started after
+   * the row (two parameters: the row's request start, twice).
+   */
+  private static readonly BASELINE_ELIGIBLE = `
+    AND status_code >= 200 AND status_code < 300
+    AND (generation_status IS NULL OR generation_status = 'complete') AND break_kind != 'USAGE_UNAVAILABLE'
+    AND NOT (request_started_ms IS NOT NULL AND ? IS NOT NULL AND request_started_ms > ?)`;
 
   private legacyBaselinePrompt(current: RepriceRow, prevTurnIndex: unknown): { promptTokens: number } | null {
     if (typeof prevTurnIndex !== "number" || !Number.isInteger(prevTurnIndex)) return null;
@@ -1139,9 +1159,7 @@ export class KvStore {
       .prepare(`
         SELECT usage_json FROM turns
         WHERE session_id = ? AND turn_index = ? AND id != ? AND provider = ?
-          AND status_code >= 200 AND status_code < 300
-          AND (generation_status IS NULL OR generation_status = 'complete') AND break_kind != 'USAGE_UNAVAILABLE'
-          AND NOT (request_started_ms IS NOT NULL AND ? IS NOT NULL AND request_started_ms > ?)
+          ${KvStore.BASELINE_ELIGIBLE}
         ORDER BY id LIMIT 1
       `)
       .get(
