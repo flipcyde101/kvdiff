@@ -72,10 +72,27 @@ export function splitHealNotes(changes: readonly string[]): { applied: string[];
 
 /**
  * Said beside a known loss when it is not the session's total (N17): `totalWastedUsd` is null, so
- * some turn's loss is unknown (a failed or unmeasured generation, an unpriced miss). The summary
- * counts only the unpriced misses, so the other turns are named without a number.
+ * some turn's loss is unknown (a failed or unmeasured generation, an unpriced miss). Used as is only
+ * for a summary without wasteUnknownTurnCount (built before it existed); otherwise the turns are
+ * counted (see otherUnknownLossNote).
  */
 export const PARTIAL_LOSS_NOTE = "+ turns unmeasured or unpriced";
+
+type LossCounts = Pick<SessionSummary, "knownWastedUsd" | "totalWastedUsd" | "unpricedWasteTurnCount" | "wasteUnknownTurnCount">;
+
+/**
+ * "+ 2 turns unmeasured or unpriced" for the turns whose loss is unknown besides the unpriced misses
+ * (wasteUnknownTurnCount less unpricedWasteTurnCount); PARTIAL_LOSS_NOTE when the known sum is
+ * partial, no miss is unpriced and the summary has no count; null when nothing else is missing.
+ */
+export function otherUnknownLossNote(s: LossCounts): string | null {
+  const counted = typeof s.wasteUnknownTurnCount === "number";
+  const others = counted ? Math.max(0, (s.wasteUnknownTurnCount ?? 0) - s.unpricedWasteTurnCount) : 0;
+  if (others > 0) return `+ ${plural(others, "turn")} unmeasured or unpriced`;
+  // A partial sum that no count explains (an older summary): named without a number.
+  const partial = s.knownWastedUsd !== null && s.totalWastedUsd === null;
+  return partial && s.unpricedWasteTurnCount === 0 ? PARTIAL_LOSS_NOTE : null;
+}
 
 /**
  * Lost to misses: known dollars (plus unpriced misses), re-read tokens when no dollar figure exists,
@@ -84,13 +101,14 @@ export const PARTIAL_LOSS_NOTE = "+ turns unmeasured or unpriced";
  * null; otherwise it reads "known" with a note, also when no miss is counted as unpriced.
  */
 export function sessionWastedLabel(
-  s: Pick<SessionSummary, "knownWastedUsd" | "totalWastedUsd" | "unpricedWasteTurnCount" | "totalWastedTokens">
+  s: LossCounts & Pick<SessionSummary, "totalWastedTokens">
 ): { value: string; unpricedNote: string | null; tone: "muted" | "plain" } {
   const unknown = s.unpricedWasteTurnCount;
   const known = s.knownWastedUsd;
-  // The known sum leaves out at least one turn.
-  const partial = known !== null && s.totalWastedUsd === null;
-  const missing = unknown > 0 ? `+ ${plural(unknown, "unpriced miss", "unpriced misses")}` : partial ? PARTIAL_LOSS_NOTE : null;
+  // The turns whose loss is unknown besides the unpriced misses (or the partial note without a count).
+  const others = otherUnknownLossNote(s);
+  const missing =
+    [unknown > 0 ? `+ ${plural(unknown, "unpriced miss", "unpriced misses")}` : null, others].filter((x) => x !== null).join(" ") || null;
   if (known !== null && known > 0) {
     return missing !== null
       ? { value: `${formatUsd(known)} known`, unpricedNote: missing, tone: "plain" }
@@ -99,7 +117,7 @@ export function sessionWastedLabel(
   if ((s.totalWastedTokens ?? 0) > 0) {
     return {
       value: `${formatTokens(s.totalWastedTokens)} tok`,
-      unpricedNote: unknown > 0 ? `price unknown for ${plural(unknown, "miss", "misses")}` : partial ? PARTIAL_LOSS_NOTE : null,
+      unpricedNote: unknown > 0 ? `price unknown for ${plural(unknown, "miss", "misses")}` : others,
       tone: "plain",
     };
   }

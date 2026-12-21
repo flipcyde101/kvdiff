@@ -235,7 +235,10 @@ describe("H3: CLI and JSON presentation", () => {
   it("sessions text output never shows $0 for unknown prices", async () => {
     const db = seedDb();
     const out = await runCli(["sessions", "--db", db]);
-    expect(out).toContain("spend $8.0000 known + 2 unpriced turns | wasted -$0.5000 known + 1 unpriced miss | mixed run");
+    // The unmeasured turn's loss is unknown too, and wasteUnknownTurnCount counts it beside the unpriced miss.
+    expect(out).toContain(
+      "spend $8.0000 known + 2 unpriced turns | wasted -$0.5000 known + 1 unpriced miss + 1 turn unmeasured or unpriced (partial) | mixed run"
+    );
     expect(out).toContain("spend $0.0000 (local)");
     expect(out).toContain("spend price unknown (2 turns)");
     expect(out).not.toMatch(/unknown run[\s\S]*\$0\.0000/);

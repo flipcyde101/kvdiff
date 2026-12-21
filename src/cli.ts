@@ -13,6 +13,7 @@ import { formatExitSummary, formatTurnLine } from "./launcher/hud.js";
 import {
   compactionRejectedShortText,
   compactionStructureShown,
+  otherUnknownLossNote,
   PARTIAL_LOSS_NOTE,
   POSSIBLE_COMPACTION_NOTE,
   possibleCompactionFacts,
@@ -664,7 +665,8 @@ export function describeRequestMutations(flags: { heal: boolean; healCacheKey: b
  * (priced | local | unpriced | unmeasured | legacy) and costUsd: number | null; diagnosis.wastedUsd and
  * diagnosis.cacheHitRate are nullable; usage.reported lists the counters the provider sent. Sessions
  * add knownCostUsd, pricedTurnCount, localTurnCount, unpricedTurnCount, unpricedByReason,
- * priceCoverage, knownWastedUsd, unpricedWasteTurnCount and hitRateTurnCount; totalCostUsd and
+ * priceCoverage, knownWastedUsd, unpricedWasteTurnCount, wasteUnknownTurnCount (turns whose loss is
+ * unknown, added without a version change) and hitRateTurnCount; totalCostUsd and
  * totalWastedUsd are null unless every turn's figure is known; avgCacheHitRate, weightedCacheHitRate
  * and the cost components are null when nothing backs them. breaksByKind entries add unpricedTurns
  * and their wastedUsd is null when no turn of that kind has a known dollar loss.
@@ -781,17 +783,24 @@ export function formatSessionSpend(
 
 /**
  * Dollars re-paid on misses: "-$0.4100", "-$0.4100 known + 1 unpriced miss", "price unknown (1 miss)".
- * N17: the known sum is the total only when `totalWastedUsd` is not null. With no unpriced miss
- * counted but a turn whose loss is unknown (a failed or unmeasured generation) it reads
- * "-$0.4100 known + turns unmeasured or unpriced (partial)", as the exit summary does.
+ * N17: the known sum is the total only when `totalWastedUsd` is not null. With a turn whose loss is
+ * unknown besides the unpriced misses (a failed or unmeasured generation) it reads
+ * "-$0.4100 known + 2 turns unmeasured or unpriced (partial)", as the exit summary does; without a
+ * wasteUnknownTurnCount (an older summary) the turns are not counted.
  */
-export function formatSessionWasted(s: Pick<SessionSummary, "knownWastedUsd" | "totalWastedUsd" | "unpricedWasteTurnCount">): string {
+export function formatSessionWasted(
+  s: Pick<SessionSummary, "knownWastedUsd" | "totalWastedUsd" | "unpricedWasteTurnCount" | "wasteUnknownTurnCount">
+): string {
   const unknown = s.unpricedWasteTurnCount;
   if (s.knownWastedUsd === null) return unknown > 0 ? `price unknown (${plural(unknown, "miss", "misses")})` : "n/a";
   // A loss is shown as negative; nothing lost (or less than four places show) has no sign.
   const shown = s.knownWastedUsd.toFixed(4);
   const known = Number(shown) === 0 ? `$${shown.replace(/^-/, "")}` : `-$${shown}`;
-  if (unknown > 0) return `${known} known + ${plural(unknown, "unpriced miss", "unpriced misses")}`;
+  // Turns whose loss is unknown besides the unpriced misses, counted when the summary has the count.
+  const others = otherUnknownLossNote(s);
+  const misses = unknown > 0 ? ` + ${plural(unknown, "unpriced miss", "unpriced misses")}` : "";
+  if (others !== null) return `${known} known${misses} ${others} (partial)`;
+  if (unknown > 0) return `${known} known${misses}`;
   return s.totalWastedUsd === null ? `${known} known ${PARTIAL_LOSS_NOTE} (partial)` : known;
 }
 

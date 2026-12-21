@@ -24,6 +24,8 @@ afterEach(() => {
 });
 
 const PARTIAL_NOTE = "+ turns unmeasured or unpriced";
+/** The same note on a store-backed summary, which counts the turns (wasteUnknownTurnCount). */
+const COUNTED_NOTE = "+ 1 turn unmeasured or unpriced";
 
 describe("N17: kvdiff sessions / report", () => {
   it("marks a known sum as partial when the session has no total", () => {
@@ -122,11 +124,13 @@ describe("N17: a session whose second turn was not measured", () => {
       expect(summary.totalWastedUsd).toBeNull();
       expect(summary.knownWastedUsd).toBe(firstLoss);
       expect(summary.unpricedWasteTurnCount).toBe(0);
+      // The store counts the turn whose loss is unknown, so every surface names it.
+      expect(summary.wasteUnknownTurnCount).toBe(1);
 
-      expect(sessionWastedLabel(summary).unpricedNote).toBe(PARTIAL_NOTE);
+      expect(sessionWastedLabel(summary).unpricedNote).toBe(COUNTED_NOTE);
       expect(sessionWastedLabel(summary).value).toMatch(/ known$| tok$/);
       const share = renderMarkdown(buildShareModel(buildSessionReport(store, "s")!, { includeExcerpts: false, version: "9.9.9" }));
-      expect(share).toMatch(/\| Lost to misses \| \*\*[^|]*(known|tok)\*\* \+ turns unmeasured or unpriced \|/);
+      expect(share).toMatch(/\| Lost to misses \| \*\*[^|]*(known|tok)\*\* \+ 1 turn unmeasured or unpriced \|/);
 
       store.close();
       const lines: string[] = [];
@@ -136,7 +140,7 @@ describe("N17: a session whose second turn was not measured", () => {
       print.mockRestore();
       const wasted = lines.filter((l) => /wasted:? /i.test(l));
       expect(wasted, lines.join("\n")).toHaveLength(2);
-      for (const line of wasted) expect(line).toContain(`${shown} known ${PARTIAL_NOTE} (partial)`);
+      for (const line of wasted) expect(line).toContain(`${shown} known ${COUNTED_NOTE} (partial)`);
     }
   });
 });

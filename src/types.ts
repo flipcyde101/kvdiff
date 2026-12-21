@@ -471,6 +471,12 @@ export interface SessionSummary {
   knownWastedUsd: number | null;
   /** Turns that lost cached tokens but whose dollar loss is unknown (see totalWastedTokens). */
   unpricedWasteTurnCount: number;
+  /**
+   * Turns whose loss to misses cannot be measured: the unpriced misses above plus failed, cut-off or
+   * unmeasured generations and responses without usage (compactions excluded). Above 0,
+   * totalWastedUsd is null. Absent on summaries built before this field existed.
+   */
+  wasteUnknownTurnCount?: number;
   totalWastedTokens: number;
   totalWastedMs: number;
   /** Misses with something to fix; context compactions (COMPACTED) are counted in compactionCount instead. */

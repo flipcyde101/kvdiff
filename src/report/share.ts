@@ -324,6 +324,8 @@ export interface ShareModel {
   spend: { value: string; note: string | null };
   lost: { value: string; note: string | null };
   lostIsMoney: boolean;
+  /** Turns whose loss to misses is unknown (SessionSummary.wasteUnknownTurnCount; 0 when absent). */
+  wasteUnknownTurnCount: number;
   kinds: ShareKindRow[];
   breaks: ShareBreak[];
   bars: ShareTurnBar[];
@@ -569,6 +571,7 @@ export function buildShareModel(
       .map((t) => t.turnIndex),
     spend: spendText(s, turns),
     lost: { value: lost.value, note: lost.note },
+    wasteUnknownTurnCount: s.wasteUnknownTurnCount ?? 0,
     lostIsMoney: lost.money,
     kinds: [...kinds.values()]
       .sort((a, b) => b.count - a.count || b.tokens - a.tokens)
