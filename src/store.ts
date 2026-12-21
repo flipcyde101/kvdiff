@@ -417,6 +417,11 @@ interface RepriceRow {
   cache_ttl_max_ms: number | null;
 }
 
+/** The summary of a request whose opener an earlier request already sent (Astra B9-02, Neon T04). */
+const OPENER_SEEN_SUMMARY =
+  "No reliable comparison: an earlier request in this session opened with this request's first message, so " +
+  "this is no first turn, and no earlier request is a proven parent of it, so its loss is unmeasured.";
+
 /** Kinds that record no loss: a stored $0 on them is an explicit zero. */
 const NO_LOSS_KINDS: ReadonlySet<string> = new Set(["NONE", "FIRST_TURN", "USAGE_UNAVAILABLE", "PREFIX_TOO_SHORT"]);
 /** How the cost pass's downgrade of a legacy compaction opens its summary (also recognized on reopen). */
@@ -942,8 +947,16 @@ export class KvStore {
     }
     let wastedUsd: number | null;
     let explicitZero = false;
-    // A first turn that was compared with nothing has an unknown loss, never a measured $0 (R10).
-    const uncompared = kind === "FIRST_TURN" && diagnosis.baselineUnreliable === true;
+    // A first turn that was compared with nothing has an unknown loss, never a measured $0 (R10). A
+    // build that withheld the comparison because an earlier request had already opened with this
+    // request's first message (its candidate rejected as opener_sent_before) but did not mark the
+    // turn left a measured $0: the persisted rejection repairs it (Astra B9-02).
+    const openerReplayed =
+      kind === "FIRST_TURN" &&
+      diagnosis.baselineUnreliable !== true &&
+      (diagnosis.prevTurnIndex ?? null) === null &&
+      diagnosis.compactionCandidateRejected?.reason === "opener_sent_before";
+    const uncompared = kind === "FIRST_TURN" && (diagnosis.baselineUnreliable === true || openerReplayed);
     if (!measuredUsage || uncompared || unmeasuredCompaction) {
       wastedUsd = null;
     } else if (typeof lost === "number" && Number.isFinite(lost)) {
@@ -985,6 +998,10 @@ export class KvStore {
     const sets: string[] = ["'$.wastedUsd', ?", "'$.cacheHitRate', ?"];
     const params: Array<string | number | null> = [wastedUsd, hitRate];
     if (explicitZero) sets.push("'$.wastedTokens', 0");
+    if (openerReplayed) {
+      sets.push("'$.baselineUnreliable', json('true')", "'$.summary', ?");
+      params.push(OPENER_SEEN_SUMMARY);
+    }
     let diagnosisExpr = "diagnosis_json";
     if (downgrade) {
       sets.push(
@@ -1353,8 +1370,7 @@ export class KvStore {
               ? `No reliable comparison: more than ${unreliableCandidates} earlier requests in this session start the same ` +
                 "conversation, the search stopped at its bound, and none of those read is a proven parent of this request."
               : selection.openerSeenBefore === true
-                ? "No reliable comparison: an earlier request in this session opened with this request's first message, so " +
-                  "this is no first turn, and no earlier request is a proven parent of it, so its loss is unmeasured."
+                ? OPENER_SEEN_SUMMARY
                 : unreliableCandidates === 0
                 ? "No reliable comparison: this request carries earlier history, but no earlier request in this session is " +
                   "a proven parent of it, so its cache use is not compared with another conversation's."
