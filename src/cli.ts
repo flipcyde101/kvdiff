@@ -995,8 +995,14 @@ export function evaluateCiGates(
   if (opts.failOnCompaction) {
     const possible = possibleCompactionTurns(turns ?? []);
     // 8A03: without the turns no possible compaction can be seen, so a pass would prove nothing.
-    if (turns === undefined && summary && summary.turnCount > 0 && summary.compactionCount === 0) {
-      insufficient.push("--fail-on-compaction cannot be checked: the session's turns were not supplied");
+    // Round 9: the same for a list that misses some of the recorded turns (counted by index).
+    if (summary && summary.turnCount > 0 && summary.compactionCount === 0) {
+      const supplied = turns === undefined ? null : new Set(turns.map((t) => t.turnIndex)).size;
+      if (supplied === null) {
+        insufficient.push("--fail-on-compaction cannot be checked: the session's turns were not supplied");
+      } else if (supplied < summary.turnCount) {
+        insufficient.push(`--fail-on-compaction cannot be checked: ${supplied} of the session's ${summary.turnCount} turns were supplied`);
+      }
     }
     const count = (summary?.compactionCount ?? 0) + possible.shown.length;
     if (count > 0) {

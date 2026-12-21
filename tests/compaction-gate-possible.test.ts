@@ -17,8 +17,10 @@ import { confirmed, possible, turn } from "./helpers/field-fixtures.js";
 // structure, but the provider's token counts cannot show the kept part was served from cache. The
 // gate must not pass on such a run.
 
+// Astra r9 8A03: the gate needs every recorded turn, so the stand-in session records no more
+// turns than the shortest list a case supplies (two).
 const summary = (over: Partial<SessionSummary> = {}): SessionSummary =>
-  ({ turnCount: 5, breakCount: 0, compactionCount: 0, weightedCacheHitRate: 0.9, ...over }) as unknown as SessionSummary;
+  ({ turnCount: 2, breakCount: 0, compactionCount: 0, weightedCacheHitRate: 0.9, ...over }) as unknown as SessionSummary;
 const gates = { failOnBreak: false, failOnCompaction: true };
 const withGaps = (evidenceGaps: CompactionFacts["evidenceGaps"]): CompactionFacts => ({ ...possible, evidenceGaps });
 /** A turn that counted nothing and carries a possible-compaction note. */
