@@ -702,6 +702,15 @@ function logSkippedInspection(what: string, code: string, detail: string): void 
   }
 }
 
+/** The --heal-timestamps baseline lookup failed: the clock is forwarded as sent, other healing still applies (T11). */
+function logPinSkipped(what: string, detail: string): void {
+  try {
+    process.stderr.write(`[kvdiff] ${what}: baseline lookup failed (heal_baseline_lookup_failed; ${detail}); timestamps are not pinned for this request.\n`);
+  } catch {
+    // stderr may already be closed during shutdown
+  }
+}
+
 function logParentWait(pathname: string, waitedMs: number, consequence: string): void {
   try {
     process.stderr.write(
@@ -1916,35 +1925,43 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
         try {
           let baselineBody: string | undefined;
           const operation = healOperationForRoute(provider, generationPath(pathname, opts.routePrefix));
+          // T11: a failed baseline lookup (SQLITE_BUSY, an I/O error) costs the request its clock pin
+          // only: tool sorting and the cache key below still apply.
           if (opts.healTimestamps) {
-            const preFp = extractConversationFingerprint(provider, inspectReqBuf);
-            // A continuation pins against its parent's body, which may still be being recorded.
-            const parentReady = await waitForParentRecording(sessionId, provider, preFp.previousResponseId, recordingSeq, PARENT_HEAL_WAIT_MS);
-            // 6A01: pin only against the store's ordinary baseline, and only when no compaction
-            // comparison is possible. A compaction comparison is provisional (the recording may still
-            // reject it and compare with another turn), so it never supplies the live clock: such a
-            // request is forwarded as sent.
-            const selection = opts.store.selectBaseline(sessionId, provider, preFp, { startedAtMs: startedAt });
-            const candidate = selection.compactionCandidate ? null : selection.turn;
-            // N03: the clock comes only from this request's own past: a proven ancestor (not an
-            // inferred "edited" or "unproven" comparison, which a concurrent branch sharing the
-            // opener also gets), recorded on the same operation, so the baseline's system text is
-            // read from the fields that operation defines. Anything else forwards the clock as sent.
-            const baselineTurn =
-              candidate !== null &&
-              candidate.baselineRelation === "ancestor" &&
-              operation !== null &&
-              healOperationForRoute(provider, generationPath(candidate.endpoint, opts.routePrefix)) === operation &&
-              // T09: another model shares no cache with the baseline (Gemini names it in the URL).
-              candidate.model === extractModelFromRequest(provider, normalized, safeParseJsonObject(inspectReqBuf))
-                ? candidate
-                : null;
-            // A08: the message follows the baseline actually selected, not the wait alone.
-            if (!parentReady && !baselineTurn) {
-              logParentWait(pathname, PARENT_HEAL_WAIT_MS, "timestamps are not pinned for this request");
-            }
-            if (baselineTurn) {
-              baselineBody = baselineTurn.rawRequestBody || ephemeralBodies.get(baselineTurn.id);
+            try {
+              const preFp = extractConversationFingerprint(provider, inspectReqBuf);
+              // A continuation pins against its parent's body, which may still be being recorded.
+              const parentReady = await waitForParentRecording(sessionId, provider, preFp.previousResponseId, recordingSeq, PARENT_HEAL_WAIT_MS);
+              // 6A01: pin only against the store's ordinary baseline, and only when no compaction
+              // comparison is possible. A compaction comparison is provisional (the recording may still
+              // reject it and compare with another turn), so it never supplies the live clock: such a
+              // request is forwarded as sent.
+              const selection = opts.store.selectBaseline(sessionId, provider, preFp, { startedAtMs: startedAt });
+              const candidate = selection.compactionCandidate ? null : selection.turn;
+              // N03: the clock comes only from this request's own past: a proven ancestor (not an
+              // inferred "edited" or "unproven" comparison, which a concurrent branch sharing the
+              // opener also gets), recorded on the same operation, so the baseline's system text is
+              // read from the fields that operation defines. Anything else forwards the clock as sent.
+              const baselineTurn =
+                candidate !== null &&
+                candidate.baselineRelation === "ancestor" &&
+                operation !== null &&
+                healOperationForRoute(provider, generationPath(candidate.endpoint, opts.routePrefix)) === operation &&
+                // T09: another model shares no cache with the baseline (Gemini names it in the URL).
+                candidate.model === extractModelFromRequest(provider, normalized, safeParseJsonObject(inspectReqBuf))
+                  ? candidate
+                  : null;
+              // A08: the message follows the baseline actually selected, not the wait alone.
+              if (!parentReady && !baselineTurn) {
+                logParentWait(pathname, PARENT_HEAL_WAIT_MS, "timestamps are not pinned for this request");
+              }
+              if (baselineTurn) {
+                baselineBody = baselineTurn.rawRequestBody || ephemeralBodies.get(baselineTurn.id);
+              }
+            } catch (lookupErr) {
+              baselineBody = undefined;
+              // The error's kind only: its message can quote the request.
+              logPinSkipped(`${req.method} ${pathname}`, lookupErr instanceof Error ? lookupErr.name : "error");
             }
           }
           const cacheKey = opts.healCacheKey && acceptsPromptCacheKey(provider, pathname) ? `kvdiff-${sessionId}` : undefined;
