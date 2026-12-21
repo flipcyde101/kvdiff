@@ -729,8 +729,18 @@ function parseCodexFile(out: SourceRows, scan: ScanState, logFile: LogFile): voi
       }
       // A request always has a prompt: zero prompt tokens beside output are no measurement, and the
       // request still happened, so it interrupts the comparison around it (as for Claude, M4).
+      // Counters it reported, zeros included: Codex writes every counter of last_token_usage, so a
+      // reported 0 beside a measured copy with the same totals is a different description of the
+      // request, not a placeholder (Astra B10-04). A missing field is no evidence.
       if (prompt === 0) {
-        if (num(last.output_tokens) > 0) putUnmeasured(out, dedupeKey, { timestampMs: ts, streamKey: file, model: currentModel, outputTokens: num(last.output_tokens) }, true);
+        if (num(last.output_tokens) > 0) {
+          const explicit: PromptEvidence = {};
+          if (optNum(last.input_tokens) !== undefined) explicit.totalPromptTokens = 0;
+          if (cached !== undefined) explicit.cacheReadTokens = cached;
+          if (reportedWrites !== undefined) explicit.cacheWriteTokens = reportedWrites;
+          const reported = Object.keys(explicit).length > 0 ? explicit : undefined;
+          putUnmeasured(out, dedupeKey, { timestampMs: ts, streamKey: file, model: currentModel, outputTokens: num(last.output_tokens), reported }, true);
+        }
         continue;
       }
 
