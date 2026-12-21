@@ -28,6 +28,29 @@ function isWhitespace(b: number): boolean {
 export const MAX_JSON_DEPTH = 256;
 
 /**
+ * A Gemini request's system instruction, read under both spellings (Neon U14). Which one the
+ * provider reads when a body carries both is not said, so a null or empty one never hides the
+ * other: with values under both, both are returned (camelCase first); with one, that one; with
+ * neither, what the camelCase member holds if present, else the snake_case one (null or undefined).
+ */
+export function geminiSystemInstruction(obj: Record<string, unknown>): unknown {
+  const camel = obj.systemInstruction;
+  const snake = obj.system_instruction;
+  const has = (v: unknown) => v !== undefined && v !== null;
+  if (has(camel) && has(snake)) return [camel, snake];
+  if (has(camel) || has(snake)) return has(camel) ? camel : snake;
+  return "systemInstruction" in obj ? camel : snake;
+}
+
+/** The members geminiSystemInstruction() reads: both spellings when both hold a value. */
+export function geminiSystemKeys(obj: Record<string, unknown>): string[] {
+  const has = (v: unknown) => v !== undefined && v !== null;
+  const keys = ["systemInstruction", "system_instruction"].filter((k) => has(obj[k]));
+  if (keys.length > 0) return keys;
+  return ["systemInstruction" in obj ? "systemInstruction" : "system_instruction"];
+}
+
+/**
  * The parsed JSON value nests arrays and objects more than `limit` deep (a scalar is depth 0, `[]`
  * depth 1). Walked with an explicit stack, so the check itself is safe at any depth.
  */

@@ -1,6 +1,6 @@
 import type { ProviderKind } from "../types.js";
 import { comparableMessage, hasBillingLine, listWithoutBreakpoints, messageWithoutBreakpoints } from "./anthropic-forms.js";
-import { nestsDeeperThan } from "./jsonpath.js";
+import { geminiSystemKeys, nestsDeeperThan } from "./jsonpath.js";
 import { sliceUtf8SafeWithOffset } from "./lcp.js";
 
 /**
@@ -136,10 +136,15 @@ function cacheSections(
   }
 
   if (provider === "gemini") {
-    const currSysKey = "systemInstruction" in currObj ? "systemInstruction" : "system_instruction";
-    const prevSysKey = "systemInstruction" in prevObj ? "systemInstruction" : "system_instruction";
+    // Neon U14: a body naming the instruction both ways is compared under both spellings.
+    const currSys = geminiSystemKeys(currObj);
+    const prevSys = geminiSystemKeys(prevObj);
+    const system: Section[] =
+      currSys.length > 1 || prevSys.length > 1
+        ? (["systemInstruction", "system_instruction"] as const).map((k): Section => ({ type: "fixed", section: "system", path: [k] }))
+        : [{ type: "fixed", section: "system", path: [currSys[0]], prevPath: [prevSys[0]] }];
     return [
-      { type: "fixed", section: "system", path: [currSysKey], prevPath: [prevSysKey] },
+      ...system,
       { type: "fixed", section: "tools", path: ["tools"] },
       { type: "history", path: ["contents"], startIndex: 0 },
     ];

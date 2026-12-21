@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { ProviderKind } from "../types.js";
 import { comparableMessage, listWithoutBreakpoints, messageWithoutBreakpoints, systemWithoutBillingLine } from "./anthropic-forms.js";
-import { nestsDeeperThan } from "./jsonpath.js";
+import { geminiSystemInstruction, nestsDeeperThan } from "./jsonpath.js";
 
 export interface ConversationFingerprint {
   /**
@@ -273,7 +273,7 @@ export function extractConversationFingerprint(
   }
 
   if (provider === "gemini") {
-    const sys = "systemInstruction" in parsed ? parsed.systemInstruction : parsed.system_instruction;
+    const sys = geminiSystemInstruction(parsed);
     const systemHash = sys !== undefined ? hashValue(sys) : null;
     const contents = Array.isArray(parsed.contents) ? parsed.contents : [];
     const firstUserHash = contents.length > 0 ? hashValue(contents[0]) : null;

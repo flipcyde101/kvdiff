@@ -1,6 +1,6 @@
 import type { CompactionEvidenceGap, ProviderKind } from "../types.js";
 import { comparableMessage, hasBillingLine, listWithoutBreakpoints, messageWithoutBreakpoints, systemWithoutBillingLine } from "./anthropic-forms.js";
-import { nestsDeeperThan } from "./jsonpath.js";
+import { geminiSystemInstruction, nestsDeeperThan } from "./jsonpath.js";
 
 /**
  * Context compaction detector.
@@ -206,7 +206,7 @@ function contextParts(provider: ProviderKind, obj: Record<string, unknown>, with
     if (obj.mcp_servers !== undefined) parts.mcp_servers = obj.mcp_servers;
   } else if (provider === "gemini") {
     parts.tools = obj.tools ?? null;
-    parts.system = obj.systemInstruction ?? obj.system_instruction ?? null;
+    parts.system = geminiSystemInstruction(obj) ?? null;
     // An empty camelCase cache must not hide a snake_case one (Neon T13): a blank spelling yields to
     // the other, and two named caches are both kept.
     const camel = obj.cachedContent;
@@ -219,6 +219,8 @@ function contextParts(provider: ProviderKind, obj: Record<string, unknown>, with
     parts.instructions = obj.instructions ?? null;
     parts.system = Array.isArray(obj.messages) ? leadSystem(obj.messages) : leadSystem(obj.input);
     if (obj.prompt !== undefined) parts.prompt = obj.prompt;
+    // A Responses server conversation: items the provider reads before the input (Neon U14).
+    if (obj.conversation !== undefined) parts.conversation = obj.conversation;
     if (obj.functions !== undefined) parts.functions = obj.functions;
     if (obj.web_search_options !== undefined) parts.web_search_options = obj.web_search_options;
   }
@@ -334,7 +336,7 @@ function keptTokenBound(
 ): number | null {
   const tools = Array.isArray(parts.tools) ? parts.tools : [];
   if (tools.some((t) => isServerTool(provider, t))) return null;
-  if (!isBlank(parts.mcp_servers) || !isBlank(parts.prompt) || !isBlank(parts.cachedContent)) return null;
+  if (!isBlank(parts.mcp_servers) || !isBlank(parts.prompt) || !isBlank(parts.cachedContent) || !isBlank(parts.conversation)) return null;
   // Rendered by the provider at a size their bytes do not bound (Neon S03): a structured-output
   // schema, Chat's legacy functions (with their own hidden framing) and web search options.
   if (parts.outputSchemas !== undefined || !isBlank(parts.functions) || (parts.web_search_options !== undefined && parts.web_search_options !== null)) return null;
