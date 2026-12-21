@@ -109,7 +109,7 @@ describe("R04: an independent prefix loss is never folded into the compaction ex
   // Tools and system prompt carry most of the bytes, so the kept prefix is about 94% of the prompt.
   const bigTools = [{ name: "bash_exec", description: "Execute a shell command. " + "x".repeat(60_000), input_schema: { type: "object" } }];
 
-  it("78,000-token stable prefix, 45,000 reads and a 4,800-token summary: loss stays visible", () => {
+  it("78,000-token stable prefix, 45,000 reads and a 4,800-token summary: not confirmed, and no loss counted", () => {
     // Bytes enough to hold 82,000 kept tokens (a token spans at least one byte).
     const bigTools = [{ name: "bash_exec", description: "Execute a shell command. " + "x".repeat(320_000), input_schema: { type: "object" } }];
     const p = prev("anthropic", model, { model, system, tools: bigTools, messages: history(20) }, {
@@ -120,11 +120,12 @@ describe("R04: an independent prefix loss is never folded into the compaction ex
       inputTokens: 800, cacheReadTokens: 45_000, cacheWriteTokens: 37_000, outputTokens: 50, totalPromptTokens: 82_800,
     });
     expect(d.kind).not.toBe("COMPACTED");
-    expect(d.compaction?.evidenceGaps).toContain("prefix_not_served");
-    // The kept part's proven shortfall is counted: the uncached tokens beyond what the summary's
-    // bytes can hold (eighth review, B8-01), never the summary itself.
-    const newBytes = detectCompaction("anthropic", JSON.parse(p.rawRequestBody), curr)!.newItemBytes;
-    expect(d.wastedTokens).toBe(82_800 - 45_000 - newBytes);
+    // kvdiff counts no miss on a compaction (owner decision, 2026-12-20): the loss is not measured,
+    // for the kept part and the summary alike.
+    expect(d.kind).toBe("NONE");
+    expect(d.compaction).toMatchObject({ confidence: "possible", evidenceGaps: [], prefixService: "unknown" });
+    expect(d.wastedTokens).toBe(0);
+    expect(d.wastedUsd).toBeNull();
   });
 
   it("the same compaction with the whole prefix served is confirmed", () => {

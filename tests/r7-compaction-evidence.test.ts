@@ -5,14 +5,12 @@ import type { BaselineRelation, ProviderKind, TokenUsage, TurnRecord } from "../
 
 /**
  * Seventh review (Astra T01, R04, T04; Neon N08, N09). What the provider's token counts show about a
- * compaction's kept part (tools, system prompt) has three states, each with its own accounting:
+ * compaction's kept part (tools, system prompt) has two states, each with its own accounting:
  * - served: the cache reads reach an upper bound of the kept part's tokens (a token spans at least
  *   one byte, and the baseline's prompt held the kept part). A confirmed COMPACTED.
- * - short: nothing was read, or more stayed uncached than the new items can hold. An ordinary,
- *   counted miss (prefix_not_served).
- * - unknown: neither can be shown. A possible compaction: no counted loss, and the loss is
- *   unmeasured. Missing proof is not a measured shortfall (T01), and no breakpoint, lifetime or
- *   byte allowance turns it into a confirmation (R04, N09).
+ * - unknown: anything else, a demonstrable shortfall included (owner decision, 2026-12-20, no
+ *   compaction loss in 0.2.0). A possible compaction: no counted loss, and the loss is unmeasured.
+ *   No breakpoint, lifetime or byte allowance turns it into a confirmation (T01, R04, N09).
  */
 
 function prev(provider: ProviderKind, model: string, body: unknown, usage: TokenUsage, relation: BaselineRelation = "predecessor"): TurnRecord {
@@ -207,7 +205,7 @@ describe("served: the reads reach an upper bound of the kept part", () => {
   });
 });
 
-describe("short: a proven shortfall is counted, and only the kept part's share of it", () => {
+describe("an unserved kept part is no counted loss", () => {
   it("nothing read from cache, with more new bytes than uncached tokens: the kept part's share is unknown (eighth review, B8-01)", () => {
     const d = diagnose("anthropic", claude, n09Prev, n09Curr, {
       inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 27_990, outputTokens: 50, totalPromptTokens: 28_000,
@@ -216,16 +214,13 @@ describe("short: a proven shortfall is counted, and only the kept part's share o
     expectUnmeasured(d);
   });
 
-  it("more uncached than the new items' bytes can hold", () => {
+  it("more uncached than the new items' bytes can hold: still no loss counted (owner decision, 2026-12-20)", () => {
     const small = { role: "user", content: `${CC_OPENING}a per-event lock now serializes the webhook deliveries.` };
     const d = diagnose("anthropic", claude, n09Prev, { model: claude, system: system64k, tools: tools16k, messages: [small] }, {
       inputTokens: 10, cacheReadTokens: 4_000, cacheWriteTokens: 15_990, outputTokens: 50, totalPromptTokens: 20_000,
     });
-    expect(d.compaction).toMatchObject({ evidenceGaps: ["prefix_not_served"], prefixService: "short" });
-    const newBytes = detectCompaction("anthropic", JSON.parse(n09Prev.rawRequestBody), { model: claude, system: system64k, tools: tools16k, messages: [small] })!.newItemBytes;
-    expect(d.wastedTokens).toBe(16_000 - newBytes);
-    expect(d.compaction!.keptShortfallTokens).toBe(16_000 - newBytes);
-    expect(d.wastedUsd).toBeGreaterThan(0);
+    expectUnmeasured(d);
+    expect(d.compaction).not.toHaveProperty("keptShortfallTokens");
   });
 
   it("new items that point at content outside the request give no byte bound: unmeasured, not a counted loss", () => {

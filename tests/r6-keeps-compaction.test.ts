@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { keepsCompactionComparison } from "../src/store.js";
 import type { CacheDiagnosis, CompactionEvidenceGap } from "../src/types.js";
 
-/** Sixth review, S03: only "the prefix was not served" as the sole gap keeps a provisional comparison. */
+/** Sixth review, S03: only an agent's compaction with no gap (its service unknown) keeps a provisional comparison. */
 
 function possible(evidenceGaps: CompactionEvidenceGap[] | undefined): CacheDiagnosis {
   return {
@@ -19,10 +19,9 @@ describe("S03: keepsCompactionComparison", () => {
     expect(keepsCompactionComparison(possible(undefined))).toBe(false);
     expect(keepsCompactionComparison(possible([]))).toBe(false);
   });
-  it("keeps exactly one prefix_not_served gap, and nothing else", () => {
-    expect(keepsCompactionComparison(possible(["prefix_not_served"]))).toBe(true);
-    expect(keepsCompactionComparison(possible(["prefix_not_served", "no_summary_marker"]))).toBe(false);
-    expect(keepsCompactionComparison(possible(["prefix_not_served", "prefix_not_served"]))).toBe(false);
+  it("keeps no comparison on a gap", () => {
+    expect(keepsCompactionComparison(possible(["baseline_not_proven"]))).toBe(false);
+    expect(keepsCompactionComparison(possible(["no_summary_marker"]))).toBe(false);
     expect(keepsCompactionComparison(possible(["context_changed"]))).toBe(false);
   });
 });

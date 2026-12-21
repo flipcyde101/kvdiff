@@ -290,18 +290,19 @@ describe("absence of proof is neither a measured shortfall nor a confirmation (T
     expect(store.getSessionSummary("s")!.compactionCount).toBe(0);
   });
 
-  it("more uncached than the new items can hold: part of the kept part was not served, a counted miss", () => {
+  it("more uncached than the new items can hold: still a possible compaction of that turn, no loss counted", () => {
     const { store, summarize, compacted, afterUsage } = runConversation({ afterRead: Math.round(KEPT_TOKENS / 8) });
     const d = compacted.diagnosis;
     expect(d.kind).not.toBe("COMPACTED");
-    expect(d.kind).not.toBe("NONE");
-    expect(d.compaction).toMatchObject({ confidence: "possible", expected: false, prefixService: "short" });
-    expect(d.compaction?.evidenceGaps).toEqual(["prefix_not_served"]);
+    expect(d.compaction).toMatchObject({ confidence: "possible", expected: false, prefixService: "unknown" });
+    expect(d.compaction?.evidenceGaps).toEqual([]);
     expect(d.prevTurnIndex).toBe(summarize.turnIndex);
     const newBytes = detectCompaction("anthropic", request([...history(41), SUMMARIZE]), request([SUMMARY, NEXT]))!.newItemBytes;
     expect(afterUsage.inputTokens + afterUsage.cacheWriteTokens).toBeGreaterThan(newBytes);
-    // Only the kept part's proven shortfall is counted (eighth review, B8-01).
-    expect(d.wastedTokens).toBe(afterUsage.inputTokens + afterUsage.cacheWriteTokens - newBytes);
-    expect(store.getSessionSummary("s")!.breakCount).toBe(1);
+    // kvdiff counts no miss on a compaction (owner decision, 2026-12-20): unmeasured, not a break.
+    unmeasured(d);
+    const s = store.getSessionSummary("s")!;
+    expect(s.breakCount).toBe(0);
+    expect(s.wasteUnknownTurnCount).toBeGreaterThanOrEqual(1);
   });
 });

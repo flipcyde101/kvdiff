@@ -51,14 +51,10 @@ export interface CompactionShape {
    */
   keptPrefixBytes: number;
   /**
-   * Nothing is kept in front of the rewrite: no tools, system prompt, instructions, MCP servers,
-   * server-side prompt or kept items. Nothing kept can then be missed (B8-01).
-   */
-  keptPrefixEmpty: boolean;
-  /**
    * An upper bound of the kept part's prompt tokens from its bytes: a token spans at least one byte,
-   * plus the hidden framing a provider renders around tool definitions. 0 when the kept part is
-   * empty. Null when the kept part holds content its bytes do not bound (server-defined tools, MCP
+   * plus the hidden framing a provider renders around tool definitions. 0 when nothing is kept in
+   * front of the rewrite (no tools, system prompt, instructions, MCP servers, server-side prompt,
+   * output schema or kept items), which confirms nothing. Null when the kept part holds content its bytes do not bound (server-defined tools, MCP
    * servers, a stored prompt or context cache, file references, inline media or documents, a
    * structured-output schema), R06.
    */
@@ -405,7 +401,6 @@ export function detectCompaction(
     replacedMessages: replaced,
     gaps,
     keptPrefixBytes,
-    keptPrefixEmpty: empty,
     keptTokenBound: empty ? 0 : keptTokenBound(provider, currObj, currParts, keptItems, keptPrefixBytes),
     newItemBytes: sentKeys.slice(b).reduce((acc, k) => acc + bytes(k), 0),
     followingItems: currTail.length - 1,

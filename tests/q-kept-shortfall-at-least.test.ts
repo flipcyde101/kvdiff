@@ -11,7 +11,7 @@ import { possible, turn } from "./helpers/field-fixtures.js";
  * Every per-turn loss figure then reads "at least" and is rounded down at the shown precision.
  */
 
-const shortfall = { ...possible, evidenceGaps: ["prefix_not_served"], prefixService: "short", keptShortfallTokens: 4200 } as CompactionFacts;
+const shortfall = { ...possible, evidenceGaps: ["prefix_not_served"], prefixService: "short", keptShortfallTokens: 4200 } as unknown as CompactionFacts;
 const short = () =>
   turn(6, { kind: "HISTORY_MUTATED", compaction: shortfall, wastedUsd: 0.01266, wastedTokens: 4200, byteOffset: 10, jsonPath: "$.messages[0]" });
 const plainMiss = () => turn(6, { kind: "HISTORY_MUTATED", compaction: possible, wastedUsd: 0.01266, wastedTokens: 4200, byteOffset: 10, jsonPath: "$.messages[0]" });

@@ -195,7 +195,6 @@ export const EVIDENCE_GAP_LABEL: Record<CompactionEvidenceGap, string> = {
   too_many_new_items: "too many new messages after it",
   context_changed: "tools or system prompt changed too",
   baseline_not_proven: "baseline not the proven predecessor",
-  prefix_not_served: "kept prefix not served from cache",
 };
 
 /** "a; b" for the known gap codes; "" when none is recorded (or none is known to this build). */
@@ -220,12 +219,11 @@ export function possibleCompactionFacts(d: Pick<CacheDiagnosis, "kind" | "compac
 /**
  * Whether a possible-compaction note still shows an agent's own compaction: every structural check
  * passed, so all that is missing is the link to the turn it compacted (baseline_not_proven) or the
- * cache service of the kept part (prefix_not_served, or no gap at all where that service is only
- * unproven). False when a structural check failed, and when the gaps were not recorded: an absent
- * list proves nothing.
+ * cache service of the kept part (no gap at all, where that service is only unproven). False when a
+ * structural check failed, and when the gaps were not recorded: an absent list proves nothing.
  */
 export function compactionStructureShown(c: Pick<CompactionFacts, "evidenceGaps">): boolean {
-  return Array.isArray(c.evidenceGaps) && c.evidenceGaps.every((g) => g === "baseline_not_proven" || g === "prefix_not_served");
+  return Array.isArray(c.evidenceGaps) && c.evidenceGaps.every((g) => g === "baseline_not_proven");
 }
 
 const MAX_TURNS_NAMED = 8;

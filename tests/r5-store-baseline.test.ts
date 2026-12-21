@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { KvStore } from "../src/store.js";
 import { diagnoseCacheBreak } from "../src/diff/diagnose.js";
-import { detectCompaction } from "../src/diff/compaction.js";
 import { extractConversationFingerprint } from "../src/diff/thread.js";
 import type { NewTurn } from "../src/store.js";
 import type { CacheDiagnosis, ProviderKind, TokenUsage, TurnRecord } from "../src/types.js";
@@ -88,8 +87,8 @@ const partialUsage: TokenUsage = { inputTokens: 800, cacheReadTokens: 45_000, ca
 
 for (const judge of [false, true]) {
   // Without a pure judge the store offers no compaction comparison (S02, round 6): see r6-builder-baseline.
-  if (judge) describe(`F01 (with a pure judge): a genuine continuation with a partial prefix loss keeps its loss`, () => {
-    it("recorded as an ordinary miss against the long predecessor, with the possible-compaction note", () => {
+  if (judge) describe(`F01 (with a pure judge): a genuine continuation with a partial prefix read keeps its comparison`, () => {
+    it("compared with the long predecessor as a possible compaction of it, its loss not measured (never a $0 warm-up)", () => {
       const store = newStore();
       const t1 = record({ store, provider: "anthropic", model: claude, body: { ...KEYED, model: claude, system, tools: bigTools, messages: history(20) }, usage: longUsage, judge });
       const calls = { build: 0, diagnose: 0 };
@@ -102,19 +101,21 @@ for (const judge of [false, true]) {
       expect(t2.diagnosis.kind).not.toBe("FIRST_TURN");
       expect(t2.diagnosis.kind).not.toBe("COMPACTED");
       expect(t2.diagnosis.prevTurnIndex).toBe(t1.turnIndex);
-      // The kept part's proven shortfall (eighth review, B8-01): uncached tokens beyond the summary's bytes.
-      const newBytes = detectCompaction("anthropic", JSON.parse(t1.rawRequestBody), JSON.parse(t2.rawRequestBody))!.newItemBytes;
-      expect(t2.diagnosis.wastedTokens).toBe(82_800 - 45_000 - newBytes);
+      // kvdiff counts no miss on a compaction (owner decision, 2026-12-20): the loss is not measured.
+      expect(t2.diagnosis.kind).toBe("NONE");
+      expect(t2.diagnosis.wastedTokens).toBe(0);
+      expect(t2.diagnosis.wastedUsd).toBeNull();
       expect(t2.diagnosis.compaction?.confidence).toBe("possible");
-      expect(t2.diagnosis.compaction?.evidenceGaps).toEqual(["prefix_not_served"]);
+      expect(t2.diagnosis.compaction?.evidenceGaps).toEqual([]);
       expect(t2.diagnosis.summary).toMatch(/Possible context compaction/);
       const s = store.getSessionSummary("s")!;
-      expect(s.totalWastedTokens).toBe(37_800 - newBytes);
-      expect(s.breakCount).toBe(1);
+      expect(s.totalWastedTokens).toBe(0);
+      expect(s.breakCount).toBe(0);
       expect(s.compactionCount).toBe(0);
+      expect(s.wasteUnknownTurnCount).toBeGreaterThanOrEqual(1);
       expect(store.getLiveSessionSummary("s")).toEqual(s);
       const reopened = store.getSessionTurns("s")[1];
-      expect(reopened.diagnosis.wastedTokens).toBe(37_800 - newBytes);
+      expect(reopened.diagnosis.wastedUsd).toBeNull();
     });
   });
 

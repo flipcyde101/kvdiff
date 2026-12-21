@@ -32,9 +32,7 @@ const plainHit = (turnIndex: number) =>
 describe("what a possible-compaction note still shows", () => {
   it("an agent's own compaction when only the link or the cache service is unproven", () => {
     expect(compactionStructureShown(withGaps([]))).toBe(true);
-    expect(compactionStructureShown(withGaps(["prefix_not_served"]))).toBe(true);
     expect(compactionStructureShown(withGaps(["baseline_not_proven"]))).toBe(true);
-    expect(compactionStructureShown(withGaps(["baseline_not_proven", "prefix_not_served"]))).toBe(true);
   });
 
   it("nothing when a structural check failed, or when the gaps were not recorded", () => {
@@ -61,7 +59,7 @@ describe("--fail-on-compaction and possible compactions", () => {
   });
 
   it("fails when the agent compacted and only the cache accounting is unconfirmed", () => {
-    for (const gaps of [[], ["prefix_not_served"], ["baseline_not_proven"]] as Array<NonNullable<CompactionFacts["evidenceGaps"]>>) {
+    for (const gaps of [[], ["baseline_not_proven"]] as Array<NonNullable<CompactionFacts["evidenceGaps"]>>) {
       const gate = evaluateCiGates(summary(), gates, undefined, [plainHit(1), noted(5, withGaps(gaps))]);
       expect(gate.status).toBe("failed");
       expect(gate.reasons).toEqual(["context compactions detected (1 > 0; 1 reported as a possible compaction: turn 5)"]);
@@ -69,7 +67,7 @@ describe("--fail-on-compaction and possible compactions", () => {
   });
 
   it("counts confirmed and possible compactions together", () => {
-    const turns = [turn(2, { kind: "COMPACTED", compaction: confirmed }), noted(5, withGaps([])), noted(9, withGaps(["prefix_not_served"]), { kind: "HISTORY_MUTATED" })];
+    const turns = [turn(2, { kind: "COMPACTED", compaction: confirmed }), noted(5, withGaps([])), noted(9, withGaps(["baseline_not_proven"]))];
     const gate = evaluateCiGates(summary({ compactionCount: 1 }), gates, undefined, turns);
     expect(gate.status).toBe("failed");
     expect(gate.reasons).toEqual(["context compactions detected (3 > 0; 2 reported as possible compactions: turns 5, 9)"]);

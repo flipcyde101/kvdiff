@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import { diagnoseCacheBreak } from "../src/diff/diagnose.js";
-import { detectCompaction } from "../src/diff/compaction.js";
 import type { TokenUsage, TurnRecord } from "../src/types.js";
 
 /**
@@ -38,22 +37,23 @@ function diagnose(body: string, usage: TokenUsage) {
 }
 
 describe("R04: equivalent parsed prompts get equivalent financial treatment", () => {
-  it("40,000 trailing whitespace bytes do not erase the prefix shortfall", () => {
+  it("40,000 trailing whitespace bytes change nothing: the same unconfirmed compaction, no loss counted", () => {
     const plain = diagnose(JSON.stringify(curr), partial);
     const padded = diagnose(JSON.stringify(curr) + " ".repeat(40_000), partial);
-    // The kept part's proven shortfall (eighth review, B8-01): uncached tokens beyond the summary's bytes.
-    const newBytes = detectCompaction("anthropic", JSON.parse(prev.rawRequestBody), curr)!.newItemBytes;
     for (const d of [plain, padded]) {
-      expect(d.kind).not.toBe("COMPACTED");
-      expect(d.compaction?.evidenceGaps).toContain("prefix_not_served");
-      expect(d.wastedTokens).toBe(82_800 - 45_000 - newBytes);
+      expect(d.kind).toBe("NONE");
+      expect(d.compaction).toMatchObject({ confidence: "possible", evidenceGaps: [], prefixService: "unknown" });
+      expect(d.wastedTokens).toBe(0);
+      expect(d.wastedUsd).toBeNull();
     }
+    expect(padded.summary).toBe(plain.summary);
   });
 
   it("request options outside the prompt do not dilute the estimate either", () => {
     const withOptions = { ...curr, max_tokens: 32_000, metadata: { user_id: "u".repeat(40_000) } };
     const d = diagnose(JSON.stringify(withOptions), partial);
     expect(d.kind).not.toBe("COMPACTED");
-    expect(d.compaction?.evidenceGaps).toContain("prefix_not_served");
+    expect(d.compaction).toMatchObject({ confidence: "possible", evidenceGaps: [], prefixService: "unknown" });
+    expect(d.wastedUsd).toBeNull();
   });
 });

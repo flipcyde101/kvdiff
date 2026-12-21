@@ -2,7 +2,6 @@ import { afterEach, describe, expect, it } from "vitest";
 import { KvStore } from "../src/store.js";
 import type { NewTurn } from "../src/store.js";
 import { diagnoseCacheBreak } from "../src/diff/diagnose.js";
-import { detectCompaction } from "../src/diff/compaction.js";
 import { extractConversationFingerprint } from "../src/diff/thread.js";
 import type { CacheDiagnosis, TokenUsage, TurnRecord } from "../src/types.js";
 import { SESSION_A, claudeCodeMetadata } from "./helpers/claude-code.js";
@@ -77,14 +76,14 @@ describe("F01: a provisional comparison the store could not judge is recorded as
     expect(store.getLiveSessionSummary("s")).toEqual(s);
   });
 
-  it("with the pure diagnosis the same request keeps its measured loss (unchanged)", () => {
+  it("with the pure diagnosis the same request keeps its comparison, as a possible compaction whose loss is not measured", () => {
     const store = newStore();
     const t1 = record(store, body(history(20)), longUsage, true);
     const t2 = record(store, body([{ role: "user", content: CC_SUMMARY }]), partialUsage, true);
     expect(t2.diagnosis.prevTurnIndex).toBe(t1.turnIndex);
-    // The kept part's proven shortfall (eighth review, B8-01): uncached tokens beyond the summary's bytes.
-    const newBytes = detectCompaction("anthropic", JSON.parse(t1.rawRequestBody), JSON.parse(t2.rawRequestBody))!.newItemBytes;
-    expect(t2.diagnosis.wastedTokens).toBe(82_800 - 45_000 - newBytes);
+    expect(t2.diagnosis.compaction).toMatchObject({ confidence: "possible", evidenceGaps: [], prefixService: "unknown" });
+    expect(t2.diagnosis.wastedTokens).toBe(0);
+    expect(t2.diagnosis.wastedUsd).toBeNull();
     expect(t2.diagnosis.baselineUnreliable).toBeUndefined();
   });
 

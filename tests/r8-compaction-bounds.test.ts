@@ -11,9 +11,9 @@ import type { BaselineRelation, ProviderKind, TokenUsage, TurnRecord } from "../
  * - content whose tokens its bytes do not bound (inline media and documents, server-defined tools,
  *   MCP servers) gives no bound (R06, R12);
  * - full service needs reads that reach the bound, with no tolerance (R04-A), a measured baseline and
- *   a kept part bigger than nothing (R06);
- * - an empty kept part has nothing to lose (B8-01), and a proven shortfall counts what the counts
- *   prove, never the new content behind it (B8-01).
+ *   a kept part bigger than nothing (R06, Neon S04);
+ * - no compaction loss is counted (owner decision, 2026-12-20): an unconfirmed agent compaction,
+ *   an empty kept part included, has its loss unmeasured, never the new content behind it (B8-01).
  */
 
 function prev(provider: ProviderKind, model: string, body: unknown, usage: TokenUsage, relation: BaselineRelation = "predecessor"): TurnRecord {
@@ -51,27 +51,27 @@ function expectNoCountedLoss(d: ReturnType<typeof diagnose>): void {
   if (d.kind !== "COMPACTED") expect(d.wastedTokens ?? 0).toBe(0);
 }
 
-describe("B8-01: an empty kept part has nothing to lose", () => {
-  it("no tools, no system prompt, no kept messages, zero reads: no ordinary loss", () => {
+describe("B8-01: an empty kept part counts no loss", () => {
+  it("no tools, no system prompt, no kept messages, zero reads: no ordinary loss, and no confirmation (Neon S04)", () => {
     const p = prev("anthropic", claude, { model: claude, messages: history(20) }, bigPrev);
     const curr = { model: claude, messages: [summary()] };
     const shape = detectCompaction("anthropic", JSON.parse(p.rawRequestBody), curr)!;
     expect(shape.gaps).toEqual([]);
-    expect(shape.keptPrefixEmpty).toBe(true);
+    expect(shape.keptTokenBound).toBe(0);
     const d = diagnose("anthropic", claude, p, curr, { inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 8_000, outputTokens: 50, totalPromptTokens: 8_000 });
     expectNoCountedLoss(d);
-    expect(d.compaction?.evidenceGaps ?? []).not.toContain("prefix_not_served");
-    // Nothing was kept, so nothing kept was missed: the agent's compaction is confirmed.
-    expect(d.kind).toBe("COMPACTED");
-    expect(d.compaction).toMatchObject({ confidence: "confirmed", keptPrefixEmpty: true, uncachedTokens: 8_000 });
-    expect(d.summary).toMatch(/Nothing was kept in front of the summary/);
+    // A bound of 0 confirms nothing: a possible compaction whose loss is not measured.
+    expect(d.kind).toBe("NONE");
+    expect(d.wastedUsd).toBeNull();
+    expect(d.compaction).toMatchObject({ confidence: "possible", evidenceGaps: [], prefixService: "unknown" });
+    expect(d.summary).toMatch(/nothing is kept in front of the summary/);
     expect(d.summary).not.toMatch(/fully served from cache/);
   });
 
   it("empty system values and tool lists count as nothing kept", () => {
     const p = prev("anthropic", claude, { model: claude, system: [], tools: [], messages: history(20) }, bigPrev);
     const shape = detectCompaction("anthropic", JSON.parse(p.rawRequestBody), { model: claude, system: "", tools: [], messages: [summary()] })!;
-    expect(shape.keptPrefixEmpty).toBe(true);
+    expect(shape.keptTokenBound).toBe(0);
   });
 
   it("an OpenAI request with instructions keeps something", () => {
@@ -79,28 +79,28 @@ describe("B8-01: an empty kept part has nothing to lose", () => {
     const body = (input: unknown[]) => ({ model: gpt, instructions: "You are Codex.", input });
     const item = { role: "user", content: "Another language model started to solve this problem and produced a summary of its thinking process: done." };
     const shape = detectCompaction("openai", body(history(12)), body([item]))!;
-    expect(shape.keptPrefixEmpty).toBe(false);
+    expect(shape.keptTokenBound).toBeGreaterThan(0);
   });
 });
 
-describe("B8-01: a proven shortfall counts the kept part's share, never the new content", () => {
+describe("B8-01: an unserved kept part counts no loss, and never the new content", () => {
   // ~4,000 tokens of tools and system prompt in ~16 KB; a small summary, then a 45,000-token task.
   const system = prose(12_000);
   const tools = [{ name: "shell", description: prose(4_000), input_schema: { type: "object" } }];
   const p = prev("anthropic", claude, { model: claude, system, tools, messages: history(20) }, usage(110_000, 120_000));
 
-  it("a shortfall the new items' bytes prove: the counted loss is that proven part, at least", () => {
+  it("more uncached than the summary's bytes can hold: no loss counted, the loss not measured (no shortfall)", () => {
     const curr = { model: claude, system, tools, messages: [summary()] };
     const shape = detectCompaction("anthropic", JSON.parse(p.rawRequestBody), curr)!;
     expect(shape.newItemBytes).toBeLessThan(400);
     // 1,000 of the kept part read; 9,000 uncached, far more than the summary's bytes can hold.
     const d = diagnose("anthropic", claude, p, curr, usage(1_000, 10_000));
-    expect(d.kind).toBe("HISTORY_MUTATED");
-    expect(d.compaction).toMatchObject({ confidence: "possible", evidenceGaps: ["prefix_not_served"], prefixService: "short" });
-    const proven = 9_000 - shape.newItemBytes;
-    expect(d.wastedTokens).toBe(proven);
-    expect(d.wastedUsd).toBeGreaterThan(0);
-    expect(d.summary).toMatch(/at least/);
+    expect(d.kind).toBe("NONE");
+    expect(d.compaction).toMatchObject({ confidence: "possible", evidenceGaps: [], prefixService: "unknown" });
+    expect(d.compaction).not.toHaveProperty("keptShortfallTokens");
+    expect(d.wastedTokens).toBe(0);
+    expect(d.wastedUsd).toBeNull();
+    expect(d.summary).not.toMatch(/at least/);
   });
 
   it("zero reads with a large new task: the kept part's loss cannot be told from the task, so none is counted", () => {
@@ -192,7 +192,7 @@ describe("R06: edge cases that once confirmed full service", () => {
     expect(d.summary).not.toMatch(/fully served from cache \(1 prompt tokens\)/);
   });
 
-  it("server-defined tools give no byte bound: the proven shortfall is counted instead of a confirmation", () => {
+  it("server-defined tools give no byte bound: no confirmation, and no loss counted", () => {
     const tools = [{ type: "bash_20250124", name: "bash" }, { type: "text_editor_20250728", name: "str_replace_based_edit_tool" }];
     const body = (messages: unknown[]) => ({ model: claude, system: "You are a coding agent.", tools, messages });
     const p = prev("anthropic", claude, body(history(20)), usage(9_000, 10_000));
@@ -200,7 +200,8 @@ describe("R06: edge cases that once confirmed full service", () => {
     expect(shape.keptTokenBound).toBeNull();
     const d = diagnose("anthropic", claude, p, body([summary()]), usage(120, 1_900));
     expect(d.kind).not.toBe("COMPACTED");
-    expect(d.compaction?.prefixService).toBe("short");
+    expect(d.compaction?.prefixService).toBe("unknown");
+    expect(d.wastedUsd).toBeNull();
   });
 
   it("an MCP server connector gives no byte bound, and a change to it changes the context", () => {

@@ -2131,10 +2131,9 @@ function withoutUnmeasuredCompaction(d: CacheDiagnosis): CacheDiagnosis {
  * A provisional compaction comparison is kept when its diagnosis shows the request continues that
  * conversation: a confirmed compaction, or one whose only missing evidence is the prefix service
  * (an agent's own continuation structure, tools and system unchanged, a proven chain). Such a
- * request keeps the comparison even when the exemption is withheld: a proven prefix loss stays a
- * counted miss instead of becoming a zero-loss warm-up (F01), and an unresolved service stays an
- * unmeasured possible compaction of that turn (T01). Anything else (no continuation marker, changed
- * context) is not evidence of the same conversation (D01).
+ * request keeps the comparison even when the confirmation is withheld: it stays an unmeasured
+ * possible compaction of that turn instead of a zero-loss warm-up (F01, T01). Anything else (no
+ * continuation marker, changed context) is not evidence of the same conversation (D01).
  */
 export function keepsCompactionComparison(d: CacheDiagnosis): boolean {
   if (d.kind === "COMPACTED") return true;
@@ -2143,7 +2142,6 @@ export function keepsCompactionComparison(d: CacheDiagnosis): boolean {
   // An absent list proves nothing (S03): the structural evidence must be recorded as complete.
   const gaps = c.evidenceGaps;
   if (gaps === undefined) return false;
-  if (gaps.length === 1 && gaps[0] === "prefix_not_served") return true;
   return gaps.length === 0 && c.prefixService === "unknown";
 }
 
@@ -2216,8 +2214,8 @@ function storedKeyId(key: string | null, sessionId: string, injected: boolean): 
 function possiblePredecessorNote(d: CacheDiagnosis, candidate: TurnRecord): CompactionFacts | null {
   const c = d.compaction;
   if (!c || c.confidence !== "possible" || !c.evidenceGaps || !c.evidenceGaps.includes("baseline_not_proven")) return null;
-  if (c.evidenceGaps.some((g) => g !== "baseline_not_proven" && g !== "prefix_not_served")) return null;
-  const { prefixService: _judgedAgainstCandidate, keptShortfallTokens: _shortfallAgainstCandidate, ...facts } = c;
+  if (c.evidenceGaps.some((g) => g !== "baseline_not_proven")) return null;
+  const { prefixService: _judgedAgainstCandidate, ...facts } = c;
   return { ...facts, evidenceGaps: ["baseline_not_proven"], recacheUsd: null, expected: false, predecessorTurnIndex: candidate.turnIndex };
 }
 

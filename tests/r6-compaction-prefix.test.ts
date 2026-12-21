@@ -49,35 +49,36 @@ function shapeOf(tools: unknown[]) {
 }
 /** The kept part's token bound: its bytes plus the tool-use framing (eighth review, R06). */
 const keptBound = (tools: unknown[]): number => shapeOf(tools).keptTokenBound!;
-/** What the summary's bytes can hold; uncached tokens beyond it are the kept part's proven shortfall (B8-01). */
-const newBytes = (): number => shapeOf(smallTools).newItemBytes;
 
 const bigPrev: TokenUsage = { inputTokens: 100, cacheReadTokens: 120_000, cacheWriteTokens: 1_900, outputTokens: 50, totalPromptTokens: 122_000 };
 
-describe("R04: a partly served kept prefix is an ordinary miss", () => {
-  it("80,000 canonical prefix bytes, 30,000 reads of a 50,000-token prompt: no exemption, the loss is counted", () => {
+describe("R04: a partly served kept prefix is not confirmed, and counts no loss", () => {
+  it("80,000 canonical prefix bytes, 30,000 reads of a 50,000-token prompt: no exemption, the loss not measured", () => {
     const tools = [{ name: "bash_exec", description: "x".repeat(80_000), input_schema: { type: "object" } }];
     const d = diagnose(prevTurn(tools, bigPrev), tools, {
       inputTokens: 500, cacheReadTokens: 30_000, cacheWriteTokens: 19_500, outputTokens: 50, totalPromptTokens: 50_000,
     });
     expect(d.kind).not.toBe("COMPACTED");
     expect(d.compaction).toMatchObject({ confidence: "possible", expected: false });
-    expect(d.compaction?.evidenceGaps).toContain("prefix_not_served");
-    // Only the kept part's shortfall is a loss, and the counts prove at least this much of it (B8-01).
-    expect(d.wastedTokens).toBe(50_000 - 30_000 - newBytes());
-    expect(d.compaction?.keptShortfallTokens).toBe(d.wastedTokens);
+    expect(d.compaction).toMatchObject({ evidenceGaps: [], prefixService: "unknown" });
+    // kvdiff counts no miss on a compaction (owner decision, 2026-12-20).
+    expect(d.kind).toBe("NONE");
+    expect(d.wastedTokens).toBe(0);
+    expect(d.wastedUsd).toBeNull();
     expect(d.summary).toMatch(/Possible context compaction/);
-    expect(d.summary).toMatch(/at least/);
+    expect(d.summary).toMatch(/loss is not measured/);
+    expect(d.summary).not.toMatch(/at least/);
   });
 
-  it("the 37,800-token shortfall stays a counted miss whatever the byte proportions", () => {
+  it("a 37,800-token gap counts no loss either, whatever the byte proportions", () => {
     const tools = [{ name: "bash_exec", description: "x".repeat(200_000), input_schema: { type: "object" } }];
     const d = diagnose(prevTurn(tools, bigPrev), tools, {
       inputTokens: 800, cacheReadTokens: 45_000, cacheWriteTokens: 37_000, outputTokens: 50, totalPromptTokens: 82_800,
     });
     expect(d.kind).not.toBe("COMPACTED");
-    expect(d.compaction?.evidenceGaps).toEqual(["prefix_not_served"]);
-    expect(d.wastedTokens).toBe(37_800 - newBytes());
+    expect(d.compaction?.evidenceGaps).toEqual([]);
+    expect(d.wastedTokens).toBe(0);
+    expect(d.wastedUsd).toBeNull();
   });
 
   it("no tolerance (eighth review, R04-A): reads reaching the bound are served, one token fewer is not", () => {
