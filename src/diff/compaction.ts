@@ -1,6 +1,7 @@
 import type { CompactionEvidenceGap, ProviderKind } from "../types.js";
 import { comparableMessage, hasBillingLine, listWithoutBreakpoints, messageWithoutBreakpoints, systemWithoutBillingLine } from "./anthropic-forms.js";
 import { geminiSystemInstruction, nestsDeeperThan } from "./jsonpath.js";
+import { responsesConversation } from "./thread.js";
 
 /**
  * Context compaction detector.
@@ -219,8 +220,10 @@ function contextParts(provider: ProviderKind, obj: Record<string, unknown>, with
     parts.instructions = obj.instructions ?? null;
     parts.system = Array.isArray(obj.messages) ? leadSystem(obj.messages) : leadSystem(obj.input);
     if (obj.prompt !== undefined) parts.prompt = obj.prompt;
-    // A Responses server conversation: items the provider reads before the input (Neon U14).
-    if (obj.conversation !== undefined) parts.conversation = obj.conversation;
+    // A Responses server conversation: items the provider reads before the input (Neon U14), read
+    // as the fingerprint reads it, so an equivalent spelling is no context change (Neon V12, B12-01).
+    const conversation = responsesConversation(obj.conversation);
+    if (conversation !== undefined) parts.conversation = conversation;
     if (obj.functions !== undefined) parts.functions = obj.functions;
     if (obj.web_search_options !== undefined) parts.web_search_options = obj.web_search_options;
   }

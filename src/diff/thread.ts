@@ -193,6 +193,22 @@ function conversationKey(provider: ProviderKind, parsed: Record<string, unknown>
 }
 
 /**
+ * A Responses `conversation` read one way everywhere (Neon V12, Astra B12-01): undefined when absent
+ * or null; the trimmed id when it is `"conv_..."` or `{ "id": "conv_..." }`; any other value, a blank
+ * id included, as written (wrapped), so it is compared and hashed as it is (Astra B11-03).
+ */
+export function responsesConversation(conversation: unknown): string | { value: unknown } | undefined {
+  if (conversation === undefined || conversation === null) return undefined;
+  const id =
+    typeof conversation === "string"
+      ? conversation.trim()
+      : isRecord(conversation) && typeof conversation.id === "string"
+        ? conversation.id.trim()
+        : null;
+  return id !== null && id.length > 0 ? id : { value: conversation };
+}
+
+/**
  * The Responses API `conversation` (`"conv_..."` or `{ "id": "conv_..." }`) attaches a request to a
  * server-side conversation whose items the provider reads before the request's own input. Requests
  * in two server conversations are two conversations whatever their bodies share, so the id is part
@@ -202,16 +218,11 @@ function conversationKey(provider: ProviderKind, parsed: Record<string, unknown>
  * for compaction linking (identifiesConversation): that stays Claude Code's session only.
  */
 function withServerConversation(provider: ProviderKind, conversation: unknown, cacheKey: string | null): string | null {
-  if (provider === "anthropic" || provider === "gemini" || conversation === undefined || conversation === null) return cacheKey;
-  const id =
-    typeof conversation === "string"
-      ? conversation.trim()
-      : isRecord(conversation) && typeof conversation.id === "string"
-        ? conversation.id.trim()
-        : null;
-  // A blank id is no id: the value is hashed as it is, like any other value (Astra B11-03).
-  const conv = id !== null && id.length > 0 ? `id:${id}` : `value:${hashValue(conversation)}`;
-  const digest = createHash("sha256").update(`kvdiff:responses-conversation:${conv}:${cacheKey ?? ""}`, "utf8").digest("hex");
+  if (provider === "anthropic" || provider === "gemini") return cacheKey;
+  const conv = responsesConversation(conversation);
+  if (conv === undefined) return cacheKey;
+  const spelled = typeof conv === "string" ? `id:${conv}` : `value:${hashValue(conv.value)}`;
+  const digest = createHash("sha256").update(`kvdiff:responses-conversation:${spelled}:${cacheKey ?? ""}`, "utf8").digest("hex");
   return `${CACHE_KEY_NAMESPACE}${digest.slice(0, 32)}`;
 }
 
