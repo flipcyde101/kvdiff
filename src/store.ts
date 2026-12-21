@@ -434,6 +434,17 @@ const OPENER_SEEN_SUMMARY =
   "No reliable comparison: an earlier request in this session opened with this request's first message, so " +
   "this is no first turn, and no earlier request is a proven parent of it, so its loss is unmeasured.";
 
+/** A continuation of a response no successful recorded turn produced (U08, live and historical). */
+const PARENT_MISSING_SUMMARY =
+  "No reliable comparison: this request continues an earlier response (previous_response_id) that no " +
+  "successful recorded turn of this session produced (it predates kvdiff, failed or was not recorded), so " +
+  "its cache use is not compared and no loss is counted: a loss, if there was one, is unmeasured.";
+
+/** A historical continuation whose recorded parent the build that wrote it never compared (Neon V06). */
+const UNCOMPARED_PARENT_SUMMARY =
+  "No reliable comparison: this request continues an earlier recorded response (previous_response_id), but " +
+  "the kvdiff build that recorded it did not compare the two, so its loss is unmeasured.";
+
 /** Kinds that record no loss: a stored $0 on them is an explicit zero. */
 const NO_LOSS_KINDS: ReadonlySet<string> = new Set(["NONE", "FIRST_TURN", "USAGE_UNAVAILABLE", "PREFIX_TOO_SHORT"]);
 /** How the cost pass's downgrade of a legacy compaction opens its summary (also recognized on reopen). */
@@ -999,7 +1010,16 @@ export class KvStore {
       diagnosis.baselineUnreliable !== true &&
       (diagnosis.prevTurnIndex ?? null) === null &&
       (diagnosis.compactionCandidateRejected?.reason === "opener_sent_before" || this.openerSentEarlier(r));
-    const uncompared = kind === "FIRST_TURN" && (diagnosis.baselineUnreliable === true || openerReplayed);
+    // A first turn that names a parent response continues a conversation, so it was never a first turn
+    // (Neon V06, Astra round 12): as live (U08), its loss is unknown, whether the parent was not
+    // recorded, failed, or was recorded but the build that wrote this row did not compare them.
+    const continuation =
+      kind === "FIRST_TURN" &&
+      diagnosis.baselineUnreliable !== true &&
+      (diagnosis.prevTurnIndex ?? null) === null &&
+      typeof r.previous_response_id === "string" &&
+      r.previous_response_id.length > 0;
+    const uncompared = kind === "FIRST_TURN" && (diagnosis.baselineUnreliable === true || openerReplayed || continuation);
     if (!measuredUsage || uncompared || unmeasuredCompaction) {
       wastedUsd = null;
     } else if (typeof lost === "number" && Number.isFinite(lost)) {
@@ -1041,9 +1061,9 @@ export class KvStore {
     const sets: string[] = ["'$.wastedUsd', ?", "'$.cacheHitRate', ?"];
     const params: Array<string | number | null> = [wastedUsd, hitRate];
     if (explicitZero) sets.push("'$.wastedTokens', 0");
-    if (openerReplayed) {
+    if (openerReplayed || continuation) {
       sets.push("'$.baselineUnreliable', json('true')", "'$.summary', ?");
-      params.push(OPENER_SEEN_SUMMARY);
+      params.push(openerReplayed ? OPENER_SEEN_SUMMARY : this.recordedParent(r) ? UNCOMPARED_PARENT_SUMMARY : PARENT_MISSING_SUMMARY);
     }
     let diagnosisExpr = "diagnosis_json";
     if (ordinaryMiss) {
@@ -1209,6 +1229,23 @@ export class KvStore {
     if (!prev || !prevUsage || !cacheMeasured(prevUsage)) return unproven;
     const strip = (u: TokenUsage): TokenUsage => ({ ...u, effectivePromptTokens: undefined });
     return recheckConfirmedCompaction(r.provider as ProviderKind, body(Number(prev.id)), body(Number(r.id)), strip(prevUsage), strip(curr));
+  }
+
+  /**
+   * Whether a turn the live parent lookup would use produced the response this row names
+   * (previous_response_id): same session and provider, successful, complete and measured.
+   */
+  private recordedParent(r: RepriceRow): boolean {
+    const row = this.db
+      .prepare(`
+        SELECT 1 AS found FROM turns
+        WHERE session_id = ? AND response_id = ? AND provider = ? AND id != ?
+          AND status_code >= 200 AND status_code < 300 AND break_kind != 'USAGE_UNAVAILABLE'
+          AND (generation_status IS NULL OR generation_status = 'complete')
+        LIMIT 1
+      `)
+      .get(r.session_id, r.previous_response_id, r.provider, r.id);
+    return row !== undefined;
   }
 
   /**
@@ -1524,9 +1561,7 @@ export class KvStore {
               ? `No reliable comparison: more than ${unreliableCandidates} earlier requests in this session start the same ` +
                 "conversation, the search stopped at its bound, and none of those read is a proven parent of this request."
               : selection.parentMissing === true
-                ? "No reliable comparison: this request continues an earlier response (previous_response_id) that no " +
-                  "successful recorded turn of this session produced (it predates kvdiff, failed or was not recorded), so " +
-                  "its cache use is not compared and no loss is counted: a loss, if there was one, is unmeasured."
+                ? PARENT_MISSING_SUMMARY
               : selection.openerSeenBefore === true
                 ? OPENER_SEEN_SUMMARY
                 : unreliableCandidates === 0
