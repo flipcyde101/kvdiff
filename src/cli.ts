@@ -999,11 +999,13 @@ export function evaluateCiGates(
     }
   }
   if (opts.failOnCompaction) {
-    const possible = possibleCompactionTurns(turns ?? []);
+    // Astra 8A03 (round 11): only the session's own turns count, each recorded turn (row) once.
+    const own = turns?.filter((t) => typeof summary?.id !== "string" || t.sessionId === summary.id);
+    const possible = possibleCompactionTurns(own ?? []);
     // 8A03: without the turns no possible compaction can be seen, so a pass would prove nothing.
-    // Round 9: the same for a list that misses some of the recorded turns (counted by index).
+    // Round 9: the same for a list that misses some of the recorded turns.
     if (summary && summary.turnCount > 0 && summary.compactionCount === 0) {
-      const supplied = turns === undefined ? null : new Set(turns.map((t) => t.turnIndex)).size;
+      const supplied = own === undefined ? null : new Set(own.map((t) => t.id)).size;
       if (supplied === null) {
         insufficient.push("--fail-on-compaction cannot be checked: the session's turns were not supplied");
       } else if (supplied < summary.turnCount) {
