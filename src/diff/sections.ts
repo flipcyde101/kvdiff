@@ -1,5 +1,5 @@
 import type { ProviderKind } from "../types.js";
-import { comparableMessage, hasBillingLine } from "./anthropic-forms.js";
+import { comparableMessage, hasBillingLine, listWithoutBreakpoints, messageWithoutBreakpoints } from "./anthropic-forms.js";
 import { nestsDeeperThan } from "./jsonpath.js";
 import { sliceUtf8SafeWithOffset } from "./lcp.js";
 
@@ -89,12 +89,24 @@ function isSystemRole(msg: unknown): boolean {
   return isRecord(msg) && (msg.role === "system" || msg.role === "developer");
 }
 
-/** Keys that never change the cached token prefix and must be ignored when comparing. */
-function ignoredKeysFor(provider: ProviderKind): Set<string> {
-  // Anthropic clients move the cache_control breakpoint to the newest message every
-  // turn; the marker itself is not part of the cached prefix.
-  return provider === "anthropic" ? new Set(["cache_control"]) : new Set();
+/**
+ * A section's value as compared. Anthropic clients move the cache_control breakpoint to the newest
+ * message every turn, and the marker is not part of the cached prefix, so it is removed where the
+ * Messages API defines it (each tool, each system block, a message, its content blocks and a
+ * tool_result's blocks): a key named cache_control anywhere else, a tool schema's property or a
+ * tool call's argument, is prompt content (Neon S13, as compaction.ts does since T01). Removing a
+ * key leaves every other key and index where it was, so a path found here is a path in the body.
+ */
+function fixedComparable(provider: ProviderKind, v: unknown): unknown {
+  return provider === "anthropic" ? listWithoutBreakpoints(v) : v;
 }
+
+function messageComparable(provider: ProviderKind, m: unknown): unknown {
+  return provider === "anthropic" ? messageWithoutBreakpoints(m) : m;
+}
+
+/** No key is ignored at every depth: breakpoints are removed where they are defined (see above). */
+const NO_IGNORED = new Set<string>();
 
 function leadingSystemCount(arr: unknown): number {
   if (!Array.isArray(arr)) return 0;
@@ -397,7 +409,8 @@ function spanByteLength(buf: Buffer, path: PathSeg[]): number {
  */
 function billingFollowsFirstMessage(prevObj: Record<string, unknown>, currObj: Record<string, unknown>, ignore: Set<string>): boolean {
   if (!hasBillingLine(prevObj.system) || !hasBillingLine(currObj.system)) return false;
-  const first = (obj: Record<string, unknown>): unknown => (Array.isArray(obj.messages) ? comparableMessage(obj.messages[0]) : undefined);
+  const first = (obj: Record<string, unknown>): unknown =>
+    Array.isArray(obj.messages) ? messageWithoutBreakpoints(comparableMessage(obj.messages[0])) : undefined;
   return firstStructuralDiff(first(prevObj), first(currObj), ignore) !== null;
 }
 
@@ -439,7 +452,7 @@ export function findSectionBreak(
   // A body nested too deep to walk is left to the byte comparison (N22).
   if (nestsDeeperThan(prevObj) || nestsDeeperThan(currObj)) return null;
 
-  const ignore = ignoredKeysFor(provider);
+  const ignore = NO_IGNORED;
   const sections = cacheSections(provider, prevObj, currObj);
   let stable = 0;
 
@@ -471,8 +484,8 @@ export function findSectionBreak(
   for (const sec of sections) {
     if (sec.type === "fixed") {
       const prevBase = sec.prevPath ?? sec.path;
-      const pv = getAt(prevObj, prevBase);
-      const cv = getAt(currObj, sec.path);
+      const pv = fixedComparable(provider, getAt(prevObj, prevBase));
+      const cv = fixedComparable(provider, getAt(currObj, sec.path));
       let d = firstStructuralDiff(pv, cv, ignore);
       if (d && provider === "anthropic" && sec.section === "system" && billingFollowsFirstMessage(prevObj, currObj, ignore)) {
         // The rest of the system prompt, at its own index (both arrays start with the line).
@@ -516,9 +529,14 @@ export function findSectionBreak(
           // already, so the offset of the array's closing bracket is not added on top (N28).
           return { ...report("history", [...sec.path, i], sec.path.length), stablePrefixBytes: stable };
         }
-        const d = firstStructuralDiff(pv[i], cv[i], ignore);
+        const pm = messageComparable(provider, pv[i]);
+        const cm = messageComparable(provider, cv[i]);
+        const d = firstStructuralDiff(pm, cm, ignore);
         // A one-part text list and the equal string are one message to Anthropic (see comparableMessage).
-        const asSent = d !== null && provider === "anthropic" ? firstStructuralDiff(comparableMessage(pv[i]), comparableMessage(cv[i]), ignore) : d;
+        const asSent =
+          d !== null && provider === "anthropic"
+            ? firstStructuralDiff(messageWithoutBreakpoints(comparableMessage(pv[i])), messageWithoutBreakpoints(comparableMessage(cv[i])), ignore)
+            : d;
         if (d !== null && asSent !== null) {
           // When only the content's spelling differs there, the change is elsewhere in the message
           // (eighth review, R20). comparableMessage rewrites the content only, so the path holds.

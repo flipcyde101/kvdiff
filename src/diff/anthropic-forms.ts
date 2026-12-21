@@ -16,6 +16,44 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === "object" && !Array.isArray(v);
 }
 
+/** A copy of `v` without its own `key`, or `v` itself when it has none. No prototype (N35). */
+function withoutKey(v: unknown, key: string): unknown {
+  if (!isRecord(v) || !Object.prototype.hasOwnProperty.call(v, key)) return v;
+  const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  for (const k of Object.keys(v)) if (k !== key) out[k] = v[k];
+  return out;
+}
+
+/** A copy of record `v` with `key` set to `value`, keys in their order. No prototype (N35). */
+function withKey(v: Record<string, unknown>, key: string, value: unknown): Record<string, unknown> {
+  const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  for (const k of Object.keys(v)) out[k] = k === key ? value : v[k];
+  return out;
+}
+
+const withoutBreakpoint = (v: unknown): unknown => withoutKey(v, "cache_control");
+
+/**
+ * An Anthropic message without its breakpoints where the Messages API defines them: on the message,
+ * on its content blocks and on the blocks of a tool_result's content. A key named cache_control
+ * anywhere else (a tool call's arguments, a document's text) is prompt content (T01). Every
+ * comparison of Anthropic messages uses this one rule (Neon S13).
+ */
+export function messageWithoutBreakpoints(m: unknown): unknown {
+  const msg = withoutBreakpoint(m);
+  if (!isRecord(msg) || !Array.isArray(msg.content)) return msg;
+  const content = msg.content.map((block) => {
+    const b = withoutBreakpoint(block);
+    return isRecord(b) && b.type === "tool_result" && Array.isArray(b.content) ? withKey(b, "content", b.content.map(withoutBreakpoint)) : b;
+  });
+  return withKey(msg, "content", content);
+}
+
+/** Anthropic tools or system blocks without their breakpoints (on each listed item only, R04). */
+export function listWithoutBreakpoints(v: unknown): unknown {
+  return Array.isArray(v) ? v.map(withoutBreakpoint) : v;
+}
+
 /** A text part with nothing but its text (cache_control is a breakpoint, not prompt). */
 function plainTextPart(part: unknown): string | null {
   if (!isRecord(part) || part.type !== "text" || typeof part.text !== "string") return null;

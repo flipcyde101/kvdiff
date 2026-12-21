@@ -1,5 +1,5 @@
 import type { CompactionEvidenceGap, ProviderKind } from "../types.js";
-import { comparableMessage, hasBillingLine, systemWithoutBillingLine } from "./anthropic-forms.js";
+import { comparableMessage, hasBillingLine, listWithoutBreakpoints, messageWithoutBreakpoints, systemWithoutBillingLine } from "./anthropic-forms.js";
 import { nestsDeeperThan } from "./jsonpath.js";
 
 /**
@@ -129,43 +129,6 @@ function conversationItems(provider: ProviderKind, obj: Record<string, unknown>)
   return null;
 }
 
-/** A copy of `v` without its own `key`, or `v` itself when it has none. No prototype (N35). */
-function withoutKey(v: unknown, key: string): unknown {
-  if (!isRecord(v) || !Object.prototype.hasOwnProperty.call(v, key)) return v;
-  const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-  for (const k of Object.keys(v)) if (k !== key) out[k] = v[k];
-  return out;
-}
-
-/** A copy of record `v` with `key` set to `value`, keys in their order. No prototype (N35). */
-function withKey(v: Record<string, unknown>, key: string, value: unknown): Record<string, unknown> {
-  const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-  for (const k of Object.keys(v)) out[k] = k === key ? value : v[k];
-  return out;
-}
-
-const withoutBreakpoint = (v: unknown): unknown => withoutKey(v, "cache_control");
-
-/**
- * An Anthropic message without its breakpoints where the Messages API defines them: on the message,
- * on its content blocks and on the blocks of a tool_result's content. A key named cache_control
- * anywhere else (a tool call's arguments, a document's text) is prompt content (T01).
- */
-function messageWithoutBreakpoints(m: unknown): unknown {
-  const msg = withoutBreakpoint(m);
-  if (!isRecord(msg) || !Array.isArray(msg.content)) return msg;
-  const content = msg.content.map((block) => {
-    const b = withoutBreakpoint(block);
-    return isRecord(b) && b.type === "tool_result" && Array.isArray(b.content) ? withKey(b, "content", b.content.map(withoutBreakpoint)) : b;
-  });
-  return withKey(msg, "content", content);
-}
-
-/** Anthropic tools or system blocks without their breakpoints (on each listed item only, R04). */
-function listWithoutBreakpoints(v: unknown): unknown {
-  return Array.isArray(v) ? v.map(withoutBreakpoint) : v;
-}
-
 /** Canonical text of a value (breakpoints are removed by the caller, where the provider defines them). */
 function canonical(value: unknown): string {
   return JSON.stringify(value) ?? "";
@@ -255,6 +218,8 @@ function contextEmpty(parts: Record<string, unknown>): boolean {
 /** Keys whose value names content held elsewhere (a file, an image, a stored item) or encrypted. */
 const OPAQUE_KEYS: ReadonlySet<string> = new Set([
   "file_id", "fileId", "file_uri", "fileUri", "file_url", "image_url", "url", "uri", "encrypted_content", "file_data",
+  // Gemini's encrypted reasoning state, rendered at a size its bytes do not show (Neon S13).
+  "thoughtSignature", "thought_signature",
 ]);
 /**
  * Content parts a provider renders by pages, pixels or samples rather than by their bytes (R12):
@@ -262,6 +227,8 @@ const OPAQUE_KEYS: ReadonlySet<string> = new Set([
  */
 const MEDIA_TYPES: ReadonlySet<string> = new Set([
   "image", "document", "file", "audio", "video", "image_url", "input_image", "input_file", "input_audio", "input_video",
+  // Encrypted reasoning and a generated image, carried as opaque data (Neon S13).
+  "redacted_thinking", "image_generation_call",
 ]);
 /** Gemini parts that carry media or a file. */
 const MEDIA_KEYS: ReadonlySet<string> = new Set(["inlineData", "inline_data", "fileData", "file_data"]);
@@ -278,6 +245,8 @@ function hasOpaqueContent(value: unknown): boolean {
   for (const k of Object.keys(value)) {
     const v = value[k];
     if (MEDIA_KEYS.has(k) && v !== undefined && v !== null) return true;
+    // An OpenAI Chat assistant's audio, held by the server by id (Neon S13).
+    if (k === "audio" && isRecord(v)) return true;
     if (OPAQUE_KEYS.has(k) && typeof v === "string" && v.length > 0) return true;
     if (hasOpaqueContent(v)) return true;
   }

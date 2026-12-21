@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { ProviderKind } from "../types.js";
-import { comparableMessage, systemWithoutBillingLine } from "./anthropic-forms.js";
+import { comparableMessage, listWithoutBreakpoints, messageWithoutBreakpoints, systemWithoutBillingLine } from "./anthropic-forms.js";
 import { nestsDeeperThan } from "./jsonpath.js";
 
 export interface ConversationFingerprint {
@@ -31,7 +31,7 @@ export interface ConversationFingerprint {
  * Version of the fingerprint and history-hash algorithm. Stored per row (fp_version); a row written
  * by another version, or by an older build into a migrated database, is recomputed from its body.
  */
-export const FINGERPRINT_VERSION = 5;
+export const FINGERPRINT_VERSION = 6;
 
 /**
  * Comparable history of a request:
@@ -41,11 +41,11 @@ export const FINGERPRINT_VERSION = 5;
  */
 export type HistoryProof = { kind: "messages"; prefix: string[] } | { kind: "prompt"; text: string };
 
-function rollingPrefix(messages: readonly unknown[], ignore: ReadonlySet<string>): string[] {
+function rollingPrefix(messages: readonly unknown[]): string[] {
   const out: string[] = [];
   let prev = "";
   for (const m of messages) {
-    prev = createHash("sha256").update(prev).update(hashValue(stripIgnored(m, ignore))).digest("hex").slice(0, 16);
+    prev = createHash("sha256").update(prev).update(hashValue(m)).digest("hex").slice(0, 16);
     out.push(prev);
   }
   return out;
@@ -108,29 +108,10 @@ function isSystemRole(msg: unknown): boolean {
   return isRecord(msg) && (msg.role === "system" || msg.role === "developer");
 }
 
-function stripIgnored(value: unknown, ignore: ReadonlySet<string>): unknown {
-  if (ignore.size === 0) return value;
-  if (Array.isArray(value)) {
-    return value.map((item) => stripIgnored(item, ignore));
-  }
-  if (isRecord(value)) {
-    const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-    for (const key of Object.keys(value)) {
-      if (ignore.has(key)) continue;
-      out[key] = stripIgnored(value[key], ignore);
-    }
-    return out;
-  }
-  return value;
-}
-
 function hashValue(value: unknown): string {
   const serialized = typeof value === "string" ? value : JSON.stringify(value) ?? "";
   return createHash("sha256").update(serialized, "utf8").digest("hex").slice(0, 16);
 }
-
-const ANTHROPIC_IGNORED = new Set(["cache_control"]);
-const EMPTY_IGNORED = new Set<string>();
 
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 /** Claude Code's `metadata.user_id`: `user_<64 hex>_account_<uuid or empty>_session_<uuid>`, whole. */
@@ -253,16 +234,17 @@ export function extractConversationFingerprint(
   if (provider === "anthropic") {
     // Claude Code's billing line follows the first message, so it is not part of what a compaction
     // keeps; it still has to be in its known shape and in front (see systemWithoutBillingLine).
+    // Breakpoints move every turn, so they are not part of the system prompt or the history; they
+    // are removed only where the Messages API defines them (Neon S13): a key named cache_control in
+    // a tool call's arguments or a document is prompt content.
     const systemHash =
-      parsed.system !== undefined ? hashValue(stripIgnored(systemWithoutBillingLine(parsed.system), ANTHROPIC_IGNORED)) : null;
+      parsed.system !== undefined ? hashValue(listWithoutBreakpoints(systemWithoutBillingLine(parsed.system))) : null;
     // A one-part text list and the equal string are one message to the provider, and Claude Code
     // sends a prompt in one form and then the other (see comparableMessage). The body is unchanged.
-    const msgs = (Array.isArray(parsed.messages) ? parsed.messages : []).map(comparableMessage);
+    const msgs = (Array.isArray(parsed.messages) ? parsed.messages : []).map((m) => messageWithoutBreakpoints(comparableMessage(m)));
     const firstUser = msgs.find((m) => isRecord(m) && m.role === "user") ?? msgs[0];
-    const firstUserHash =
-      firstUser !== undefined ? hashValue(stripIgnored(firstUser, ANTHROPIC_IGNORED)) : null;
-    // Breakpoints move every turn, so they are not part of the history.
-    const history: HistoryProof = { kind: "messages", prefix: rollingPrefix(msgs, ANTHROPIC_IGNORED) };
+    const firstUserHash = firstUser !== undefined ? hashValue(firstUser) : null;
+    const history: HistoryProof = { kind: "messages", prefix: rollingPrefix(msgs) };
     return { explicitKey, firstUserHash, systemHash, messageCount: msgs.length, history };
   }
 
@@ -271,7 +253,7 @@ export function extractConversationFingerprint(
     const systemHash = sys !== undefined ? hashValue(sys) : null;
     const contents = Array.isArray(parsed.contents) ? parsed.contents : [];
     const firstUserHash = contents.length > 0 ? hashValue(contents[0]) : null;
-    const history: HistoryProof = { kind: "messages", prefix: rollingPrefix(contents, EMPTY_IGNORED) };
+    const history: HistoryProof = { kind: "messages", prefix: rollingPrefix(contents) };
     return { explicitKey, firstUserHash, systemHash, messageCount: contents.length, history };
   }
 
@@ -284,8 +266,8 @@ export function extractConversationFingerprint(
     }
     const systemHash = sysEnd > 0 ? hashValue(msgs.slice(0, sysEnd)) : null;
     const nonSys = msgs.slice(sysEnd);
-    const firstUserHash = nonSys.length > 0 ? hashValue(stripIgnored(nonSys[0], EMPTY_IGNORED)) : null;
-    const history: HistoryProof = { kind: "messages", prefix: rollingPrefix(nonSys, EMPTY_IGNORED) };
+    const firstUserHash = nonSys.length > 0 ? hashValue(nonSys[0]) : null;
+    const history: HistoryProof = { kind: "messages", prefix: rollingPrefix(nonSys) };
     return { explicitKey, firstUserHash, systemHash, messageCount: nonSys.length, history };
   }
 
@@ -316,7 +298,7 @@ export function extractConversationFingerprint(
     if (Array.isArray(input)) {
       const nonSys = input.slice(sysEnd);
       const firstUserHash = nonSys.length > 0 ? hashValue(nonSys[0]) : null;
-      const history: HistoryProof = { kind: "messages", prefix: rollingPrefix(nonSys, EMPTY_IGNORED) };
+      const history: HistoryProof = { kind: "messages", prefix: rollingPrefix(nonSys) };
       return { explicitKey, firstUserHash, systemHash, messageCount: nonSys.length, history };
     }
     if (typeof input === "string") {
@@ -328,7 +310,7 @@ export function extractConversationFingerprint(
         firstUserHash: input.length > 0 ? hashValue(asMessage) : null,
         systemHash,
         messageCount: 1,
-        history: { kind: "messages", prefix: input.length > 0 ? rollingPrefix([asMessage], EMPTY_IGNORED) : [] },
+        history: { kind: "messages", prefix: input.length > 0 ? rollingPrefix([asMessage]) : [] },
       };
     }
     return { explicitKey, firstUserHash: null, systemHash, messageCount: 0 };
