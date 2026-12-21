@@ -325,18 +325,34 @@ function promptEvidence(counters: PromptEvidence): PromptEvidence | undefined {
 }
 
 /**
- * Two copies of one request name different values for the same prompt counter. A measured copy
- * without a write count of its own (cacheWriteImplied) reports no writes to compare.
+ * Two copies of one request cannot describe one measurement: they name different values for the
+ * same prompt counter, or their counters together break a relation neither breaks alone (Astra T03,
+ * Neon S10). A measured copy without a write count of its own (cacheWriteImplied) reports no writes.
+ * - Codex: reads from one copy and writes from another must fit the whole prompt.
+ * - Claude: TTL buckets that only the two copies together report (5m from one, 1h from the other)
+ *   must fit the write count. A copy that reports both alone is billed in full (N05).
  */
 function evidenceConflicts(
   a: (PromptEvidence & { cacheWriteImplied?: boolean }) | undefined,
   b: (PromptEvidence & { cacheWriteImplied?: boolean }) | undefined
 ): boolean {
   if (a === undefined || b === undefined) return false;
-  const implied = a.cacheWriteImplied === true || b.cacheWriteImplied === true;
-  return EVIDENCE_KEYS.some(
-    (k) => !(implied && k === "cacheWriteTokens") && a[k] !== undefined && b[k] !== undefined && a[k] !== b[k]
-  );
+  const writesOf = (e: PromptEvidence & { cacheWriteImplied?: boolean }) => (e.cacheWriteImplied === true ? undefined : e.cacheWriteTokens);
+  const wa = writesOf(a);
+  const wb = writesOf(b);
+  if (wa !== undefined && wb !== undefined && wa !== wb) return true;
+  if (EVIDENCE_KEYS.some((k) => k !== "cacheWriteTokens" && a[k] !== undefined && b[k] !== undefined && a[k] !== b[k])) return true;
+  const writes = wa ?? wb;
+  const reads = a.cacheReadTokens ?? b.cacheReadTokens;
+  const prompt = a.totalPromptTokens ?? b.totalPromptTokens;
+  if (writes !== undefined && reads !== undefined && prompt !== undefined && reads + writes > prompt) return true;
+  const only = (x: PromptEvidence, y: PromptEvidence) =>
+    x.cacheWrite5mTokens !== undefined && x.cacheWrite1hTokens === undefined && y.cacheWrite1hTokens !== undefined && y.cacheWrite5mTokens === undefined;
+  if (writes !== undefined && (only(a, b) || only(b, a))) {
+    const split = (a.cacheWrite5mTokens ?? b.cacheWrite5mTokens ?? 0) + (a.cacheWrite1hTokens ?? b.cacheWrite1hTokens ?? 0);
+    if (split > writes) return true;
+  }
+  return false;
 }
 
 /** A counter a log reported below zero: no count, and no measurement of the request (R14). */
@@ -669,16 +685,28 @@ function parseCodexFile(out: SourceRows, scan: ScanState, logFile: LogFile): voi
         putUnmeasured(out, dedupeKey, { timestampMs: ts, streamKey: file, model: currentModel, contradictory: true }, true);
         continue;
       }
-      if (prompt === 0) continue;
+      // input_tokens holds the cached tokens too, so more cached than prompt tokens is impossible:
+      // contradictory, never clamped to a full hit (Neon S10). A promptless record with reads is too.
+      const cached = optNum(last.cached_input_tokens);
+      if (cached !== undefined && cached > prompt) {
+        putUnmeasured(out, dedupeKey, { timestampMs: ts, streamKey: file, model: currentModel, outputTokens: num(last.output_tokens), contradictory: true }, true);
+        continue;
+      }
+      // A request always has a prompt: zero prompt tokens beside output are no measurement, and the
+      // request still happened, so it interrupts the comparison around it (as for Claude, M4).
+      if (prompt === 0) {
+        if (num(last.output_tokens) > 0) putUnmeasured(out, dedupeKey, { timestampMs: ts, streamKey: file, model: currentModel, outputTokens: num(last.output_tokens) }, true);
+        continue;
+      }
 
-      if (optNum(last.cached_input_tokens) === undefined) {
+      if (cached === undefined) {
         // No cache-read counter: the hit rate and any loss are unknown, not 0.
         const reported = promptEvidence({ totalPromptTokens: prompt, cacheWriteTokens: reportedWrites });
         putUnmeasured(out, dedupeKey, { timestampMs: ts, streamKey: file, model: currentModel, outputTokens: num(last.output_tokens), reported }, true);
         continue;
       }
 
-      const cr = Math.min(prompt, num(last.cached_input_tokens));
+      const cr = cached;
       const cw = num(last.cache_write_input_tokens);
       // No write count is not an exact zero write (N06): a model with a write premium is then an estimate.
       const writeImplied = optNum(last.cache_write_input_tokens) === undefined;
