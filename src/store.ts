@@ -268,6 +268,13 @@ interface RawSessionAggRow {
  * estimate at the request start, so the proxy, the store and `report` agree. `costUsd` is only an
  * override for synthetic data (tests); live recording and the demo leave it unset.
  */
+/**
+ * Why a possible predecessor is not a proven one (B8-05): no conversation identity links the
+ * requests (a cache-routing key, a system prompt or nothing), or they share one but the recent
+ * requests with this system prompt do not form one chain.
+ */
+type UnprovenPredecessor = "no_identity" | "divergent";
+
 export type NewTurn = Omit<TurnRecord, "id" | "costUsd" | "costStatus" | "costUncertainReasons"> & {
   costUsd?: number | null;
 };
@@ -1214,9 +1221,12 @@ export class KvStore {
       let rejection = judged.rejection;
       let note: CompactionFacts | null = null;
       const possible = selection.possiblePredecessor;
-      if (options?.diagnose && possible && prevTurn === selection.turn) {
+      if (possible && prevTurn === selection.turn && !rejection) {
         if (openerSentBefore(selection)) {
           rejection = candidateRejection(possible, "unproven", "opener_sent_before");
+        } else if (!options?.diagnose) {
+          // Without the pure diagnosis the possible predecessor is not judged either (F01).
+          rejection = candidateRejection(possible, "unproven", "not_judged");
         } else {
           const against = options.diagnose(possible);
           note = possiblePredecessorNote(against, possible);
@@ -1228,11 +1238,13 @@ export class KvStore {
       // A truncated search is recorded whatever the diagnosis (R10).
       if (selection.searchTruncated) built = { ...built, diagnosis: { ...built.diagnosis, baselineSearchTruncated: true } };
       if (unreliableCandidates !== null && prevTurn === null && built.diagnosis.kind === "FIRST_TURN") {
+        // Not compared with anything, so the loss is unknown, not a measured $0 (R10).
         built = {
           ...built,
           diagnosis: {
             ...built.diagnosis,
             baselineUnreliable: true,
+            wastedUsd: null,
             summary: selection.searchTruncated
               ? `No reliable comparison: more than ${unreliableCandidates} earlier requests in this session start the same ` +
                 "conversation, the search stopped at its bound, and none of those read is a proven parent of this request."
@@ -1244,12 +1256,15 @@ export class KvStore {
           },
         };
       }
-      if (note) built = withPossiblePredecessor(built, note);
-      // Without the caller's pure diagnosis the store could not judge the provisional comparison
-      // (F01). A request with no other comparison is then recorded as not compared, with the turn it
-      // may continue named and an unknown loss: never as a first turn with a measured $0.
-      const unjudged = options?.diagnose || openerSentBefore(selection) ? null : selection.compactionCandidate;
-      if (unjudged && prevTurn === null && built.diagnosis.kind === "FIRST_TURN") {
+      if (note) built = withPossiblePredecessor(built, note, selection.possibleUnproven ?? "no_identity");
+      // A candidate the store could not judge (F01: no pure diagnosis; R05: the candidate's body or
+      // this turn's usage is not available). A request with no other comparison is then recorded as
+      // not compared, with the turn it may continue named and an unknown loss: never as a first turn
+      // with a measured $0.
+      if (rejection?.reason === "not_judged" && prevTurn === null && built.diagnosis.kind === "FIRST_TURN") {
+        const why = options?.diagnose
+          ? "that could not be judged (the earlier request's body is not available for a comparison)"
+          : "it was recorded without a diagnosis that could judge that (recordTurnAtomic without options.diagnose)";
         built = {
           ...built,
           diagnosis: {
@@ -1257,9 +1272,8 @@ export class KvStore {
             baselineUnreliable: true,
             wastedUsd: null,
             summary:
-              `No reliable comparison: this request may continue turn #${unjudged.turnIndex} after a context compaction, but it was ` +
-              "recorded without a diagnosis that could judge that (recordTurnAtomic without options.diagnose), so it is not " +
-              "compared with that turn and no loss is counted: a loss, if there was one, is unmeasured.",
+              `No reliable comparison: this request may continue turn #${rejection.candidateTurnIndex} after a context compaction, but ` +
+              `${why}, so it is not compared with that turn and no loss is counted: a loss, if there was one, is unmeasured.`,
           },
         };
       }
@@ -1342,8 +1356,16 @@ export class KvStore {
     unreliableCandidates: number | null;
     compactionCandidate: TurnRecord | null;
     possiblePredecessor: TurnRecord | null;
+    /** Why possiblePredecessor is not a proven predecessor (B8-05). */
+    possibleUnproven?: UnprovenPredecessor;
     /** The opener search stopped at its bound with candidates left unread (R10). */
     searchTruncated: boolean;
+    /**
+     * An earlier turn, however long, already opened with this request's first message (R13). Set
+     * only when there is a compaction candidate or possible predecessor and the opener search,
+     * which reads shorter turns only, found nothing.
+     */
+    openerSeenBefore?: boolean;
   } {
     fp = withoutInjectedKey(sessionId, fp);
     const startedBefore = opts.startedAtMs !== undefined ? `AND ${STARTED} < ?` : "";
@@ -1363,12 +1385,14 @@ export class KvStore {
     };
     let compactionCandidate: TurnRecord | null = null;
     let possiblePredecessor: TurnRecord | null = null;
+    let possibleUnproven: UnprovenPredecessor | undefined;
     let truncated = false;
     const found = (turn: TurnRecord | null, relation: BaselineRelation) => ({
       turn: turn ? { ...turn, baselineRelation: relation } : null,
       unreliableCandidates: null,
       compactionCandidate,
       possiblePredecessor,
+      ...(possibleUnproven ? { possibleUnproven } : {}),
       searchTruncated: truncated,
     });
 
@@ -1426,22 +1450,44 @@ export class KvStore {
       if (pick && pick.id !== chosen?.id) {
         const t = byId(pick.id);
         if (t && pick.relation === "predecessor") compactionCandidate = { ...t, baselineRelation: "predecessor" };
-        else if (t) possiblePredecessor = { ...t, baselineRelation: "unproven" };
+        else if (t) {
+          possiblePredecessor = { ...t, baselineRelation: "unproven" };
+          possibleUnproven = pick.unproven;
+        }
       }
       if (candidates.length > 0) {
         // Behind a truncated search the turns read are not all the candidates: an unseen stronger
         // ancestor or closer edit may exist, so nothing read is a reliable comparison unless the
         // newest candidate decides it on its own (R10).
         if (chosen === null || (truncated && !newestDecides(candidates, fp))) {
-          return { turn: null, unreliableCandidates: candidates.length, compactionCandidate, possiblePredecessor, searchTruncated: truncated };
+          return {
+            turn: null, unreliableCandidates: candidates.length, compactionCandidate, possiblePredecessor,
+            ...(possibleUnproven ? { possibleUnproven } : {}), searchTruncated: truncated,
+          };
         }
         return found(byId(chosen.id), chosen.relation);
+      }
+      // The opener search reads only turns no longer than this request. A compaction's summary is
+      // new, so an earlier turn of any length that opened with it rules the candidate out (R13).
+      if (compactionCandidate || possiblePredecessor) {
+        const seen = this.db
+          .prepare(`SELECT 1 AS seen FROM turns WHERE session_id = ? AND first_user_hash = ? AND explicit_key IS ? ${filters} LIMIT 1`)
+          .get(sessionId, fp.firstUserHash, fp.explicitKey, provider, ...startParams);
+        if (seen) {
+          return {
+            turn: null, unreliableCandidates: fp.messageCount > 1 ? 0 : null, compactionCandidate, possiblePredecessor,
+            ...(possibleUnproven ? { possibleUnproven } : {}), searchTruncated: false, openerSeenBefore: true,
+          };
+        }
       }
     }
 
     // Only a proven ancestor is a comparison (H4): a request that carries history no earlier turn is
     // proven a parent of gets no reliable comparison, never the newest turn with its system prompt.
-    return { turn: null, unreliableCandidates: fp.messageCount > 1 ? 0 : null, compactionCandidate, possiblePredecessor, searchTruncated: false };
+    return {
+      turn: null, unreliableCandidates: fp.messageCount > 1 ? 0 : null, compactionCandidate, possiblePredecessor,
+      ...(possibleUnproven ? { possibleUnproven } : {}), searchTruncated: false,
+    };
   }
 
   /**
@@ -1461,7 +1507,7 @@ export class KvStore {
     fp: ConversationFingerprint,
     filters: string,
     startParams: number[]
-  ): { id: number; relation: BaselineRelation } | null {
+  ): { id: number; relation: BaselineRelation; unproven?: UnprovenPredecessor } | null {
     if (!fp.history || fp.history.kind !== "messages" || fp.messageCount < 1) return null;
     const rows = this.db
       .prepare(`
@@ -1494,7 +1540,9 @@ export class KvStore {
       (p.prev_turn_index !== null && Number(p.prev_turn_index) === Number(q.turn_index) && compactionLink(p.break_kind, p.compaction_json));
     // A rewritten history proves nothing about ancestry: only a conversation identity links a
     // compaction to the conversation it continues (H4).
-    return { id: Number(p.id), relation: oneChain && identifiesConversation(fp.explicitKey) ? "predecessor" : "unproven" };
+    const identity = identifiesConversation(fp.explicitKey);
+    if (oneChain && identity) return { id: Number(p.id), relation: "predecessor" };
+    return { id: Number(p.id), relation: "unproven", unproven: identity ? "divergent" : "no_identity" };
   }
 
   /** The query plan of the opener lookup (rule 3), for checking it stays on an index. */
@@ -2136,14 +2184,19 @@ function possiblePredecessorNote(d: CacheDiagnosis, candidate: TurnRecord): Comp
  * loss becomes unknown instead of a recorded $0. A turn whose own diagnosis already carries
  * compaction facts, or whose usage was not measured, is left as built.
  */
-function withPossiblePredecessor(turn: NewTurn, note: CompactionFacts): NewTurn {
+function withPossiblePredecessor(turn: NewTurn, note: CompactionFacts, unproven: UnprovenPredecessor): NewTurn {
   const d = turn.diagnosis;
   if (d.compaction || d.kind === "USAGE_UNAVAILABLE") return turn;
   const notCompared = d.kind === "FIRST_TURN";
+  const why =
+    unproven === "divergent"
+      ? "it shares this conversation's identity, but the recent requests with this system prompt do not form one chain " +
+        "(they diverge), so the predecessor could not be established and it is not compared with it"
+      : "no conversation identity links it to that turn (they share a system prompt and at most a cache-routing key), " +
+        "so it is not compared with it";
   const text =
     ` Possibly a context compaction of turn #${note.predecessorTurnIndex} (${note.messagesBefore} → ${note.messagesAfter} messages): ` +
-    "the request is structured like one, but no conversation identity links it to that turn (they share a system prompt and " +
-    "at most a cache-routing key), so it is not compared with it" +
+    `the request is structured like one, but ${why}` +
     (notCompared
       ? " and no loss is counted: a loss on the unchanged tools and system prompt, if there was one, is unmeasured."
       : "; the comparison above stands.");
@@ -2160,8 +2213,8 @@ function withPossiblePredecessor(turn: NewTurn, note: CompactionFacts): NewTurn 
  * so such a request continues the conversation that summary opened, or nothing shows which turn it
  * continues: it is no compaction of the newest long turn, whatever its history looks like (R10).
  */
-function openerSentBefore(sel: { turn: TurnRecord | null; unreliableCandidates?: number | null }): boolean {
-  return sel.turn !== null || (sel.unreliableCandidates ?? 0) > 0;
+function openerSentBefore(sel: { turn: TurnRecord | null; unreliableCandidates?: number | null; openerSeenBefore?: boolean }): boolean {
+  return sel.turn !== null || (sel.unreliableCandidates ?? 0) > 0 || sel.openerSeenBefore === true;
 }
 
 /**
@@ -2171,7 +2224,7 @@ function openerSentBefore(sel: { turn: TurnRecord | null; unreliableCandidates?:
  * selection. Shared by recordTurnAtomic() and findBaselineTurn().
  */
 export function resolveBaseline(
-  sel: { turn: TurnRecord | null; compactionCandidate: TurnRecord | null; unreliableCandidates?: number | null },
+  sel: { turn: TurnRecord | null; compactionCandidate: TurnRecord | null; unreliableCandidates?: number | null; openerSeenBefore?: boolean },
   diagnose: (prevTurn: TurnRecord | null) => CacheDiagnosis
 ): TurnRecord | null {
   return judgeCompactionCandidate(sel, diagnose).turn;
@@ -2182,7 +2235,7 @@ export function resolveBaseline(
  * one (see CompactionCandidateRejection).
  */
 function judgeCompactionCandidate(
-  sel: { turn: TurnRecord | null; compactionCandidate: TurnRecord | null; unreliableCandidates?: number | null },
+  sel: { turn: TurnRecord | null; compactionCandidate: TurnRecord | null; unreliableCandidates?: number | null; openerSeenBefore?: boolean },
   diagnose: (prevTurn: TurnRecord | null) => CacheDiagnosis
 ): { turn: TurnRecord | null; rejection: CompactionCandidateRejection | null } {
   const candidate = sel.compactionCandidate;
@@ -2202,14 +2255,24 @@ function candidateRejection(
   return { candidateTurnIndex: candidate.turnIndex, link, reason, ...(evidenceGaps ? { evidenceGaps } : {}) };
 }
 
-/** Why the diagnosis against a candidate did not make it a compaction comparison (or a note). */
+/**
+ * Why the diagnosis against a candidate did not make it a compaction comparison (or a note). A
+ * diagnosis that could not look at the structure (this turn's usage unmeasured, the candidate's body
+ * unavailable: privacy mode, eviction, restart, prune) did not judge it (R05): only a comparison
+ * that ran and found no compaction shape is not_compaction. A Responses continuation carries no
+ * history to rewrite, so it is not one.
+ */
 function rejectionFromDiagnosis(
   against: CacheDiagnosis,
   candidate: TurnRecord,
   link: CompactionCandidateRejection["link"]
 ): CompactionCandidateRejection {
   const c = against.compaction;
-  if (!c) return candidateRejection(candidate, link, "not_compaction");
+  if (!c) {
+    const unjudgeable =
+      against.kind === "USAGE_UNAVAILABLE" || (against.locationUnavailable !== undefined && against.locationUnavailable !== "server_side_history");
+    return candidateRejection(candidate, link, unjudgeable ? "not_judged" : "not_compaction");
+  }
   return candidateRejection(candidate, link, "evidence_incomplete", [...(c.evidenceGaps ?? [])]);
 }
 

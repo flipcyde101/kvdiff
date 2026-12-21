@@ -239,7 +239,9 @@ describe("H4: a shared prompt_cache_key alone links no compaction", () => {
     expect(b.diagnosis.summary).toMatch(/not compared/);
     expect(b.diagnosis.summary).toMatch(/unmeasured/);
     const s = store.getSessionSummary("s")!;
-    expect(s).toMatchObject({ totalWastedTokens: 0, breakCount: 0, compactionCount: 0, knownWastedUsd: 0, unpricedWasteTurnCount: 0 });
+    // The first turn carries 20 messages no earlier turn is a proven parent of: not compared, so its
+    // loss is unknown too (eighth review, R10), and no turn has a measured loss.
+    expect(s).toMatchObject({ totalWastedTokens: 0, breakCount: 0, compactionCount: 0, knownWastedUsd: null, unpricedWasteTurnCount: 0, wasteUnknownTurnCount: 2 });
     expect(s.totalWastedUsd).toBeNull();
     expect(store.getLiveSessionSummary("s")).toEqual(s);
     expect(store.getSessionTurns("s")[1].diagnosis).toEqual(b.diagnosis);

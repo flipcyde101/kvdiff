@@ -133,7 +133,10 @@ describe("R10: a request whose opener was sent before is no compaction of the ne
       expect(s.compactionRecacheUsd).toBe(0);
       expect(s.breakCount).toBe(before.breakCount);
       expect(s.totalWastedTokens).toBe(before.totalWastedTokens);
-      expect(s.totalWastedUsd).toBe(before.totalWastedUsd);
+      // Not compared, so its loss is unknown, never a measured $0 (eighth review, R10).
+      expect(t.diagnosis.wastedUsd).toBeNull();
+      expect(s.wasteUnknownTurnCount).toBe((before.wasteUnknownTurnCount ?? 0) + 1);
+      expect(s.totalWastedUsd).toBeNull();
     }
   });
 });
