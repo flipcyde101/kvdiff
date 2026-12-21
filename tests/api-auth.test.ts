@@ -162,6 +162,23 @@ describe("H1: session API requires the per-launch access token", () => {
     for (const url of requested) expect(pathMatches(cookiePath, url.replace(/\$\{.*$/, "x")), url).toBe(true);
   });
 
+  it("N02: a cookie of the same name from another server on this host name does not lock the page out", async () => {
+    const proxy = await startProxy();
+    const host = { Host: `127.0.0.1:${proxy.port}` };
+    const name = `kvdiff_token_${proxy.port}`;
+    // Cookies ignore the port, so any server on this host name can set a cookie called
+    // kvdiff_token_<port>, and one with a longer path is sent before kvdiff's own. The token is
+    // accepted wherever it stands among them; without it the request is still refused.
+    const path = "/__kvdiff/api/sessions";
+    const status = async (cookie: string) => (await send(proxy.port, path, { ...host, Cookie: cookie })).status;
+    expect(await status(`${name}=not-the-token; ${name}=${proxy.accessToken}`)).toBe(200);
+    expect(await status(`${name}=${proxy.accessToken}; ${name}=not-the-token`)).toBe(200);
+    expect(await status(`other=1; ${name}=; ${name}=x; theme=dark; ${name}=${proxy.accessToken}`)).toBe(200);
+    expect(await status(`${name}=not-the-token; ${name}=also-wrong`)).toBe(401);
+    expect(await status(`${name}=not-the-token; kvdiff_token_1=${proxy.accessToken}`)).toBe(401);
+    expect(await status(`${name}x=${proxy.accessToken}; x${name}=${proxy.accessToken}`)).toBe(401);
+  });
+
   it("a wrong token on the link redirects without setting a cookie", async () => {
     const proxy = await startProxy();
     const res = await send(proxy.port, "/?token=nope", { Host: `127.0.0.1:${proxy.port}` });

@@ -46,14 +46,21 @@ export function buildAccessCookie(port: number, token: string): string {
   return `${accessCookieName(port)}=${token}; HttpOnly; SameSite=Strict; Path=${SESSION_API_PATH}`;
 }
 
-function readCookie(header: string | string[] | undefined, name: string): string | null {
+/**
+ * Every value the Cookie header carries under `name`. There can be more than one: cookies ignore
+ * the port, so another server on this host name can set a cookie with kvdiff's name, and a browser
+ * sends the one with the longer path first. Reading only the first would let that server lock the
+ * page out of its own session API (N02).
+ */
+function readCookies(header: string | string[] | undefined, name: string): string[] {
   const raw = Array.isArray(header) ? header.join("; ") : header ?? "";
+  const values: string[] = [];
   for (const part of raw.split(";")) {
     const eq = part.indexOf("=");
     if (eq < 0) continue;
-    if (part.slice(0, eq).trim() === name) return part.slice(eq + 1).trim();
+    if (part.slice(0, eq).trim() === name) values.push(part.slice(eq + 1).trim());
   }
-  return null;
+  return values;
 }
 
 function readBearer(header: string | string[] | undefined): string | null {
@@ -64,10 +71,8 @@ function readBearer(header: string | string[] | undefined): string | null {
 
 /** True when the request carries the access token as the port-scoped cookie or a Bearer header. */
 export function isAuthorizedRequest(req: http.IncomingMessage, token: string, port: number): boolean {
-  return (
-    tokensMatch(readBearer(req.headers.authorization), token) ||
-    tokensMatch(readCookie(req.headers.cookie, accessCookieName(port)), token)
-  );
+  if (tokensMatch(readBearer(req.headers.authorization), token)) return true;
+  return readCookies(req.headers.cookie, accessCookieName(port)).some((value) => tokensMatch(value, token));
 }
 
 /**
