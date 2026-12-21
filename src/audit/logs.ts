@@ -30,7 +30,7 @@ interface NormalizedLogRow {
   /**
    * The TTL buckets were put together from different copies and account for more writes than the
    * write count, and no single copy has reported that split yet (T02). Decided once every copy is
-   * read (settleSplits): such a request is unmeasured unless a copy reported the whole split.
+   * read (settleCopies): such a request is unmeasured unless a copy reported the whole split.
    */
   splitUnwitnessed?: boolean;
 }
@@ -388,12 +388,25 @@ interface UnmeasuredMarker {
 interface SourceRows {
   rows: Map<string, NormalizedLogRow>;
   unmeasured: Map<string, UnmeasuredMarker>;
+  /**
+   * What each unmeasured copy of a request reported, one entry per copy, kept whatever arrives
+   * later (Neon T03): a measured copy must not erase evidence a later copy is checked against.
+   * Settled once every copy is read (settleCopies).
+   */
+  evidence: Map<string, PromptEvidence[]>;
   /** Next first-seen ordinal. */
   seen: number;
 }
 
 function newSourceRows(): SourceRows {
-  return { rows: new Map(), unmeasured: new Map(), seen: 0 };
+  return { rows: new Map(), unmeasured: new Map(), evidence: new Map(), seen: 0 };
+}
+
+function keepEvidence(out: SourceRows, key: string, reported: PromptEvidence | undefined): void {
+  if (reported === undefined) return;
+  const list = out.evidence.get(key);
+  if (list) list.push(reported);
+  else out.evidence.set(key, [reported]);
 }
 
 /**
@@ -454,13 +467,34 @@ function reconcileCopies(a: NormalizedLogRow, b: Omit<NormalizedLogRow, "ordinal
 }
 
 /**
- * Once every copy is read: a request whose merged TTL split no copy reported in full is unmeasured
- * (S01), in whatever order its copies arrived (T02).
+ * Once every copy is read, so the outcome is the same in every arrival order (T02, Neon T03): a
+ * measured request is unmeasured when its merged TTL split was reported in full by no copy (S01),
+ * when any two of its unmeasured copies contradict each other or the measured counters, alone or
+ * together, or when TTL buckets only its unmeasured copies reported account for more writes than
+ * the measured write count: a measured copy that reports the whole split itself is its only
+ * witness (N05), a sparse copy never is.
  */
-function settleSplits(out: SourceRows): void {
-  for (const [key, row] of out.rows) {
-    if (row.splitUnwitnessed) markContradictory(out, key, row);
+function settleCopies(out: SourceRows): void {
+  for (const [key, row] of [...out.rows]) {
+    if (row.splitUnwitnessed || copiesConflict(row, out.evidence.get(key) ?? [])) markContradictory(out, key, row);
   }
+}
+
+function copiesConflict(row: NormalizedLogRow, evidence: readonly PromptEvidence[]): boolean {
+  if (evidence.length === 0) return false;
+  for (let i = 0; i < evidence.length; i++) {
+    if (evidenceConflicts(evidence[i], row)) return true;
+    for (let j = i + 1; j < evidence.length; j++) if (evidenceConflicts(evidence[i], evidence[j])) return true;
+  }
+  // The copies agree counter by counter, so their union is one consistent report.
+  const union: PromptEvidence = Object.assign({}, ...evidence);
+  if (evidenceConflicts(union, row)) return true;
+  if (row.cacheWriteImplied) return false;
+  const w5 = row.cacheWrite5mTokens ?? union.cacheWrite5mTokens;
+  const w1 = row.cacheWrite1hTokens ?? union.cacheWrite1hTokens;
+  const split = (w5 ?? 0) + (w1 ?? 0);
+  const ownSplit = (row.cacheWrite5mTokens ?? 0) + (row.cacheWrite1hTokens ?? 0);
+  return split > row.cacheWriteTokens && ownSplit !== split;
 }
 
 /** Make a measured request unmeasured for good: its copies contradict each other. */
@@ -518,6 +552,7 @@ function putMeasured(out: SourceRows, key: string, row: Omit<NormalizedLogRow, "
  * either order (N10).
  */
 function putUnmeasured(out: SourceRows, key: string, marker: Omit<UnmeasuredMarker, "ordinal">, modelFromContext: boolean): void {
+  keepEvidence(out, key, marker.reported);
   const known = out.rows.get(key) ?? out.unmeasured.get(key);
   if (known) {
     known.outputTokens = Math.max(known.outputTokens ?? 0, marker.outputTokens ?? 0);
@@ -751,7 +786,7 @@ function summarizeSource(
   parsed: SourceRows,
   minPromptTokens: number
 ): LogAuditSourceReport {
-  settleSplits(parsed);
+  settleCopies(parsed);
   const rows = [...parsed.rows.values()];
   const provider = source === "claude" ? "anthropic" : "openai";
   const streams = new Map<string, NormalizedLogRow[]>();
