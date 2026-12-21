@@ -153,7 +153,9 @@ const ABSENT = new Set(["ENOENT", "ENOTDIR"]);
  */
 function pathTaken(io: ShareExportIo, path: string): boolean {
   try {
-    (io.inspect ?? defaultShareExportIo.inspect!)(path);
+    // Called on its adapter: a stateful adapter's inspect may read `this` (Astra 10A01).
+    if (io.inspect) io.inspect(path);
+    else defaultShareExportIo.inspect!(path);
     return true;
   } catch (err) {
     const code = errnoOf(err);
