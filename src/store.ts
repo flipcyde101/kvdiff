@@ -69,16 +69,17 @@ const ANCESTRY_CANDIDATES = 64;
 /** Pages read before the search is reported as truncated (no reliable comparison). */
 const ANCESTRY_MAX_PAGES = 32;
 /**
- * Schema version this build writes (PRAGMA user_version): 8, the kvdiff 0.2.0 schema. The released
- * builds (0.1.0 to 0.1.2) never set it (0). Versions 1 to 7 were written only by unreleased 0.2
- * development builds, so there is no per-version upgrade chain: a database below 8 has every derived
+ * Schema version this build writes (PRAGMA user_version): 9, the kvdiff 0.2.0 schema. The released
+ * builds (0.1.0 to 0.1.2) never set it (0). Versions 1 to 8 were written only by unreleased 0.2
+ * development builds (9: key provenance from the heal record and uncompared first turns with an
+ * unknown loss, eighth review B8-03, R10), so there is no per-version upgrade chain: a database below 9 has every derived
  * field (fingerprints, hashed conversation keys and history hashes, prices, losses, hit rates, legacy
  * compaction downgrades, quarantine, excerpt provenance) recomputed once from its stored bodies, usage and diagnoses, by
  * the same passes a 0.1.x database gets. Those passes are a fixed point over their own output, so a
  * development build's settled rows (including what an earlier migration already transformed) end
  * up exactly as a 0.1.x upgrade leaves them.
  */
-const SCHEMA_VERSION = 8;
+const SCHEMA_VERSION = 9;
 /**
  * Cost and measurement semantics a row was written with (cost_version), versioned apart from the
  * fingerprint: the current dated rate table, failed generations unmeasured, losses only with token
@@ -870,7 +871,9 @@ export class KvStore {
     }
     let wastedUsd: number | null;
     let explicitZero = false;
-    if (!measuredUsage) {
+    // A first turn that was compared with nothing has an unknown loss, never a measured $0 (R10).
+    const uncompared = kind === "FIRST_TURN" && diagnosis.baselineUnreliable === true;
+    if (!measuredUsage || uncompared) {
       wastedUsd = null;
     } else if (typeof lost === "number" && Number.isFinite(lost)) {
       if (lost > 0) {
