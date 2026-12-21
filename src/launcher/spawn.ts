@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { constants as osConstants } from "node:os";
-import { dirname, extname, join, resolve } from "node:path";
+import { dirname, extname, isAbsolute, join, resolve } from "node:path";
 
 export interface RunWrappedOptions {
   command: string[];
@@ -121,13 +121,14 @@ const NPM_SHIM_RUN = /^endLocal & goto #_undefined_# 2>NUL \|\| title %COMSPEC% 
 const NPM_SHIM_MAX_BYTES = 4096;
 
 /**
- * The node executable and script an npm command shim starts, when `shimPath` is npm's shim text
+ * Exported for tests. The node executable and script an npm command shim starts, when `shimPath` is npm's shim text
  * exactly (any other batch file, a pnpm or hand-written wrapper included, is null and runs through
  * cmd.exe). Starting node itself keeps the arguments away from cmd.exe altogether (N01): nothing in
  * them is expanded, split or run, and a line break is just a character. As in the shim, a node.exe
  * beside it wins over the one on PATH; unlike cmd.exe, the current directory is never searched.
+ * An npm shim with neither throws: cmd.exe would find `node` in the current directory (U06).
  */
-function npmShimTarget(shimPath: string, env: NodeJS.ProcessEnv): { node: string; script: string } | null {
+export function npmShimTarget(shimPath: string, env: NodeJS.ProcessEnv): { node: string; script: string } | null {
   let text: string;
   try {
     if (statSync(shimPath).size > NPM_SHIM_MAX_BYTES) return null;
@@ -146,7 +147,14 @@ function npmShimTarget(shimPath: string, env: NodeJS.ProcessEnv): { node: string
   // S18: the executable by its own name, so a PATHEXT that lists `.COM` or `.BAT` first cannot
   // pick another `node` (or none, when it leaves `.EXE` out).
   const node = isFile(beside) ? beside : resolveWindowsBinary("node.exe", env);
-  return /\.exe$/i.test(node) && isFile(node) ? { node, script } : null;
+  if (isAbsolute(node) && /\.exe$/i.test(node) && isFile(node)) return { node, script };
+  // Neon U06: a miss on PATH returns the bare name, and a relative PATH entry a relative path;
+  // either is read against the current directory, which is never searched. Nor is the shim handed
+  // to cmd.exe, whose own lookup of `node` starts in the current directory.
+  throw new Error(
+    `cannot start ${JSON.stringify(shimPath)}: no node.exe beside it or in an absolute PATH directory. ` +
+      "kvdiff never runs a node.exe from the current directory; put Node.js on PATH."
+  );
 }
 
 /** An argument cmd.exe and a batch file's own argument splitting leave alone without quotes. */
