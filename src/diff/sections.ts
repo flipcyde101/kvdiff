@@ -516,9 +516,13 @@ export function findSectionBreak(
         }
         const d = firstStructuralDiff(pv[i], cv[i], ignore);
         // A one-part text list and the equal string are one message to Anthropic (see comparableMessage).
-        const sameMessage =
-          d === null || (provider === "anthropic" && firstStructuralDiff(comparableMessage(pv[i]), comparableMessage(cv[i]), ignore) === null);
-        if (!sameMessage) return report("history", [...sec.path, i, ...d!], sec.path.length + 1);
+        const asSent = d !== null && provider === "anthropic" ? firstStructuralDiff(comparableMessage(pv[i]), comparableMessage(cv[i]), ignore) : d;
+        if (d !== null && asSent !== null) {
+          // When only the content's spelling differs there, the change is elsewhere in the message
+          // (eighth review, R20). comparableMessage rewrites the content only, so the path holds.
+          const at = d[0] === "content" && asSent[0] !== "content" ? asSent : d;
+          return report("history", [...sec.path, i, ...at], sec.path.length + 1);
+        }
         stable += spanByteLength(currBuf, [...sec.path, i]);
       }
       continue;
