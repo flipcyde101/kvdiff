@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { KvStore } from "../src/store.js";
 import { diagnoseCacheBreak } from "../src/diff/diagnose.js";
+import { detectCompaction } from "../src/diff/compaction.js";
 import { extractConversationFingerprint } from "../src/diff/thread.js";
 import type { NewTurn } from "../src/store.js";
 import type { CacheDiagnosis, ProviderKind, TokenUsage, TurnRecord } from "../src/types.js";
@@ -101,17 +102,19 @@ for (const judge of [false, true]) {
       expect(t2.diagnosis.kind).not.toBe("FIRST_TURN");
       expect(t2.diagnosis.kind).not.toBe("COMPACTED");
       expect(t2.diagnosis.prevTurnIndex).toBe(t1.turnIndex);
-      expect(t2.diagnosis.wastedTokens).toBe(82_800 - 45_000);
+      // The kept part's proven shortfall (eighth review, B8-01): uncached tokens beyond the summary's bytes.
+      const newBytes = detectCompaction("anthropic", JSON.parse(t1.rawRequestBody), JSON.parse(t2.rawRequestBody))!.newItemBytes;
+      expect(t2.diagnosis.wastedTokens).toBe(82_800 - 45_000 - newBytes);
       expect(t2.diagnosis.compaction?.confidence).toBe("possible");
       expect(t2.diagnosis.compaction?.evidenceGaps).toEqual(["prefix_not_served"]);
-      expect(t2.diagnosis.summary).toMatch(/Possibly a context compaction/);
+      expect(t2.diagnosis.summary).toMatch(/Possible context compaction/);
       const s = store.getSessionSummary("s")!;
-      expect(s.totalWastedTokens).toBe(37_800);
+      expect(s.totalWastedTokens).toBe(37_800 - newBytes);
       expect(s.breakCount).toBe(1);
       expect(s.compactionCount).toBe(0);
       expect(store.getLiveSessionSummary("s")).toEqual(s);
       const reopened = store.getSessionTurns("s")[1];
-      expect(reopened.diagnosis.wastedTokens).toBe(37_800);
+      expect(reopened.diagnosis.wastedTokens).toBe(37_800 - newBytes);
     });
   });
 

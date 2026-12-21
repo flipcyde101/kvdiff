@@ -45,6 +45,17 @@ describe("seedDemoSession (--demo fixture)", () => {
     expect(turn16.diagnosis.jsonPath).toBe("$.messages[15]");
   });
 
+  it("keeps the figures the demo is shown with: turn 17 COMPACTED and $0.3767 lost to misses", () => {
+    store = new KvStore(":memory:");
+    const sessionId = seedDemoSession(store);
+    const turn17 = store.getSessionTurns(sessionId)[16];
+    expect(turn17.diagnosis.kind).toBe("COMPACTED");
+    const s = store.getSessionSummary(sessionId)!;
+    expect(s.knownWastedUsd!.toFixed(4)).toBe("0.3767");
+    expect(s.totalWastedUsd!.toFixed(4)).toBe("0.3767");
+    expect(s.compactionCount).toBe(1);
+  });
+
   it("ends with a Claude Code /compact turn: tools and system still cached, history re-cached once", () => {
     store = new KvStore(":memory:");
     const sessionId = seedDemoSession(store);

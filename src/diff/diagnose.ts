@@ -327,15 +327,20 @@ function usageUnavailableSummary(usage: TokenUsage): string {
  * What the provider's token counts show about a compaction's kept part (tools, system prompt, kept
  * messages), in tokens. Providers report how many prompt tokens were read from cache, not where the
  * read ended, so only two things can be shown:
- * - served: the reads reach an upper bound of the kept part's tokens, less the provider's fixed
- *   floor. The bound is the smaller of the baseline's prompt (which held the kept part) and the
- *   kept part's canonical bytes (a token spans at least one byte). A cache read is a prefix, so one
- *   that long covers the kept part.
- * - short: nothing was read, or more stayed uncached than the new items can hold (their bytes
- *   bound their tokens, unless they point at content outside the request), so part of the kept
- *   part was processed again.
- * Everything else is unknown: a breakpoint on the kept part, the time since the baseline or a
- * plausible bytes-per-token ratio prove neither (T01, R04). Real text runs about four bytes a token,
+ * - served: the reads reach an upper bound of the kept part's tokens, with no tolerance (a tolerance
+ *   proves nothing was missed only up to itself, R04). The bound is the smaller of the baseline's
+ *   measured prompt (which held the kept part) and the kept part's token bound from its bytes (see
+ *   CompactionShape.keptTokenBound, null where its bytes bound nothing, R06). A cache read is a
+ *   prefix, so one that long covers the kept part. An empty kept part is served: nothing kept can
+ *   be missed (B8-01).
+ * - short: more stayed uncached than the new items can hold, by more than the provider's floor
+ *   (their bytes bound their tokens, unless they are opaque), so at least the difference is kept
+ *   tokens processed again: `shortfallTokens`, a proven minimum. A difference larger than the kept
+ *   part can hold contradicts a bound, and proves nothing.
+ * Everything else is unknown, zero reads included: the kept part's share of the uncached tokens
+ * cannot be told from the new content's, and a kept part below the provider's minimum was never
+ * cacheable (B8-01). A breakpoint on the kept part, the time since the baseline or a plausible
+ * bytes-per-token ratio prove nothing either (T01, R04). Real text runs about four bytes a token,
  * so a kept part that was served in full is usually unknown, not served (N08).
  */
 function keptPrefixService(
@@ -344,12 +349,16 @@ function keptPrefixService(
   baselinePromptTokens: number,
   cacheReadTokens: number,
   uncachedTokens: number
-): PrefixService {
-  const floor = LOSS_FLOOR_TOKENS[provider];
-  if (cacheReadTokens > 0 && cacheReadTokens + floor >= Math.min(baselinePromptTokens, shape.keptPrefixBytes)) return "served";
-  if (cacheReadTokens === 0) return "short";
-  if (!shape.opaqueNewContent && uncachedTokens > shape.newItemBytes + floor) return "short";
-  return "unknown";
+): { service: PrefixService; shortfallTokens?: number } {
+  if (shape.keptPrefixEmpty) return { service: "served" };
+  const bounds = [shape.keptTokenBound, baselinePromptTokens > 0 ? baselinePromptTokens : null].filter((n): n is number => n !== null);
+  const keptBound = bounds.length > 0 ? Math.min(...bounds) : null;
+  if (keptBound !== null && keptBound > 0 && cacheReadTokens >= keptBound) return { service: "served" };
+  const shortfall = shape.opaqueNewContent ? null : uncachedTokens - shape.newItemBytes;
+  if (shortfall !== null && shortfall > LOSS_FLOOR_TOKENS[provider] && (keptBound === null || shortfall <= keptBound - cacheReadTokens)) {
+    return { service: "short", shortfallTokens: shortfall };
+  }
+  return { service: "unknown" };
 }
 
 /** Provider-specific advice for keeping the prefix in front of the history cached across compaction. */
@@ -396,9 +405,30 @@ function uncachedText(facts: CompactionFacts, followingItems: number): string {
   return `The other ${fmtInt(uncached)} prompt tokens, ${what}, were processed without a cache read${split}`;
 }
 
+/**
+ * "The provider processed 6,000 prompt tokens without a cache read (...): its counts cannot show how
+ * many belonged to the summary and what follows it, and how many to the unchanged part." For a kept
+ * part whose service is not known, no share is assigned to either (B8-04).
+ */
+function uncachedNeutralText(facts: CompactionFacts, followingItems: number): string {
+  const uncached = facts.uncachedTokens ?? facts.rewrittenTokens;
+  const what = followingItems > 0 ? "the summary and what follows it" : "the summary";
+  const writes = facts.cacheWriteTokens;
+  const split =
+    typeof writes === "number"
+      ? ` (${fmtInt(writes)} written to the cache, ${fmtInt(Math.max(0, uncached - writes))} as ordinary input)`
+      : "";
+  return (
+    `The provider processed ${fmtInt(uncached)} prompt tokens without a cache read${split}: its counts cannot show how many ` +
+    `belonged to ${what} and how many to the unchanged part`
+  );
+}
+
 /** The COMPACTED summary: what was replaced, what still hit, what was processed again and what it cost. */
 function compactionSummary(provider: ProviderKind, facts: CompactionFacts, followingItems: number, wastedMs: number | null): string {
-  const kept = `Tools and system prompt were unchanged and fully served from cache (${fmtInt(facts.keptPrefixTokens)} prompt tokens).`;
+  const kept = facts.keptPrefixEmpty
+    ? "Nothing was kept in front of the summary (no tools, system prompt or kept messages), so nothing cached could be missed."
+    : `Tools and system prompt were unchanged and fully served from cache (${fmtInt(facts.keptPrefixTokens)} prompt tokens).`;
   const bound = facts.attribution === "upper_bound";
   const time = wastedMs !== null ? `, ${formatSeconds(wastedMs)}` : "";
   const cost =
@@ -427,7 +457,23 @@ function unmeasuredCompactionSummary(facts: CompactionFacts, followingItems: num
     `Possible context compaction (${fmtInt(facts.messagesBefore)} → ${fmtInt(facts.messagesAfter)} messages): ${replacedText(facts)}, ` +
     `with tools and system prompt unchanged. ${fmtInt(facts.keptPrefixTokens)} prompt tokens were read from cache, but ${SERVICE_UNKNOWN_TEXT}, ` +
     "so the turn is not confirmed as a compaction and no loss is counted: a loss on the unchanged part, if there was one, is unmeasured. " +
-    `${uncachedText(facts, followingItems)}.`
+    `${uncachedNeutralText(facts, followingItems)}.`
+  );
+}
+
+/**
+ * An agent's own compaction of its proven predecessor whose kept part was proven short (see
+ * keptPrefixService): only the kept part's shortfall is a loss, never the summary or the request
+ * behind it, and the counts prove a minimum of it (B8-01).
+ */
+function shortfallSummary(facts: CompactionFacts, followingItems: number, newItemBytes: number, shortfall: number): string {
+  const what = followingItems > 0 ? "the summary and what follows it" : "the summary";
+  return (
+    `Possible context compaction (${fmtInt(facts.messagesBefore)} → ${fmtInt(facts.messagesAfter)} messages): ${replacedText(facts)}, ` +
+    `with tools and system prompt unchanged, but they were not fully served from cache. Of the ${fmtInt(facts.uncachedTokens ?? 0)} ` +
+    `prompt tokens processed without a cache read, ${what} hold at most ${fmtInt(newItemBytes)} (one per byte), so at least ` +
+    `${fmtInt(shortfall)} belong to the unchanged part. Counted as a miss of at least ${fmtInt(shortfall)} prompt tokens: how much ` +
+    "more of the unchanged part was missed cannot be told from the counts."
   );
 }
 
@@ -618,7 +664,7 @@ export function diagnoseCacheBreak(params: {
     // proof, in tokens, that it was served in full now; a proven shortfall keeps ordinary accounting;
     // anything between is unknown, neither a confirmation nor a loss (see keptPrefixService).
     const uncachedTokens = Math.max(0, totalPrompt - currUsage.cacheReadTokens);
-    const service = keptPrefixService(provider, compactionShape, expectedCacheable, currUsage.cacheReadTokens, uncachedTokens);
+    const { service, shortfallTokens } = keptPrefixService(provider, compactionShape, expectedCacheable, currUsage.cacheReadTokens, uncachedTokens);
     if (service === "short") gaps.push("prefix_not_served");
     // A separate write count exists only where the provider reports one (Anthropic).
     const writesReported =
@@ -635,9 +681,39 @@ export function diagnoseCacheBreak(params: {
       ...(writesReported ? { cacheWriteTokens: Math.min(uncachedTokens, currUsage.cacheWriteTokens) } : {}),
       prefixService: service,
       rewrittenTokens: uncachedTokens,
+      ...(compactionShape.keptPrefixEmpty ? { keptPrefixEmpty: true as const } : {}),
     };
     if (gaps.length > 0 || service !== "served") {
       possibleCompaction = { ...shapeFacts, recacheUsd: null, confidence: "possible", evidenceGaps: gaps, expected: false };
+      // An agent's own compaction of its proven predecessor whose kept part was proven short: the loss
+      // is that part's shortfall, of which the counts prove a minimum; the summary and the request
+      // behind it were never cached, so they are no loss (B8-01). Within the ordinary margin it is a
+      // plain hit, handled below.
+      if (gaps.length === 1 && gaps[0] === "prefix_not_served" && shortfallTokens !== undefined && !isHealthyHit) {
+        const facts: CompactionFacts = { ...possibleCompaction, keptShortfallTokens: shortfallTokens };
+        const lossUsd =
+          wastedUsd === null
+            ? null
+            : estimateCost(currModel, currUsage, currUsage.cacheReadTokens + shortfallTokens, {
+                provider,
+                ttl1h: provider === "anthropic" && ttl === 60 * MINUTE_MS,
+                atMs,
+              }).wastedUsd;
+        let shortMs: number | null = null;
+        if (typeof currUsage.promptMs === "number" && currUsage.promptMs > 0 && typeof currUsage.promptEvalTokens === "number" && currUsage.promptEvalTokens > 0) {
+          shortMs = Math.round(currUsage.promptMs * Math.min(1, shortfallTokens / currUsage.promptEvalTokens));
+        }
+        return {
+          ...base,
+          kind: "HISTORY_MUTATED",
+          summary: shortfallSummary(facts, compactionShape.followingItems, compactionShape.newItemBytes, shortfallTokens) + INFERRED_TEXT,
+          wastedUsd: lossUsd,
+          wastedTokens: shortfallTokens,
+          wastedMs: shortMs,
+          compaction: facts,
+          baselineInferred: true,
+        };
+      }
       // An agent's own compaction of its proven predecessor whose kept part's service is unknown:
       // missing proof is not a measured shortfall, so nothing is counted and the loss is unmeasured
       // (T01). Within the ordinary margin it is a plain hit with a measured zero, handled below.

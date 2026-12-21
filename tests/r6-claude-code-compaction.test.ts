@@ -298,10 +298,10 @@ describe("absence of proof is neither a measured shortfall nor a confirmation (T
     expect(d.compaction).toMatchObject({ confidence: "possible", expected: false, prefixService: "short" });
     expect(d.compaction?.evidenceGaps).toEqual(["prefix_not_served"]);
     expect(d.prevTurnIndex).toBe(summarize.turnIndex);
-    expect(d.wastedTokens).toBe(afterUsage.inputTokens + afterUsage.cacheWriteTokens);
-    expect(afterUsage.inputTokens + afterUsage.cacheWriteTokens).toBeGreaterThan(
-      detectCompaction("anthropic", request([...history(41), SUMMARIZE]), request([SUMMARY, NEXT]))!.newItemBytes
-    );
+    const newBytes = detectCompaction("anthropic", request([...history(41), SUMMARIZE]), request([SUMMARY, NEXT]))!.newItemBytes;
+    expect(afterUsage.inputTokens + afterUsage.cacheWriteTokens).toBeGreaterThan(newBytes);
+    // Only the kept part's proven shortfall is counted (eighth review, B8-01).
+    expect(d.wastedTokens).toBe(afterUsage.inputTokens + afterUsage.cacheWriteTokens - newBytes);
     expect(store.getSessionSummary("s")!.breakCount).toBe(1);
   });
 });

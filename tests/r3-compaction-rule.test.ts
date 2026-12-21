@@ -144,14 +144,16 @@ describe("R04: the uncached prompt is not all compaction cost", () => {
   });
   const curr = { model, system, tools, messages: [{ role: "user", content: CC_SUMMARY }, { role: "user", content: "Add a regression test that replays the same webhook twice." }] };
 
-  it("an expired prefix (nothing read from cache) keeps ordinary miss accounting", () => {
+  it("an expired prefix (nothing read from cache) is no confirmation, and no invented loss (eighth review, B8-01)", () => {
     const d = diagnose("anthropic", model, p, curr, {
       inputTokens: 160, cacheReadTokens: 0, cacheWriteTokens: 82_640, outputTokens: 50, totalPromptTokens: 82_800,
     });
     expect(d.kind).not.toBe("COMPACTED");
-    expect(d.compaction?.evidenceGaps).toContain("prefix_not_served");
-    expect(d.wastedTokens).toBe(82_800);
-    expect(d.wastedUsd).toBeGreaterThan(0);
+    expect(d.compaction?.prefixService).not.toBe("served");
+    // Zero reads do not say how many of the uncached tokens were the kept part's: the loss is
+    // unmeasured, never the whole prompt.
+    expect(d.wastedTokens ?? 0).toBe(0);
+    expect(d.wastedUsd).toBeNull();
   });
 
   it("a confirmed compaction reports every uncached token, as an upper bound when a request follows the summary: no estimated split (R04)", () => {

@@ -201,9 +201,14 @@ export interface CompactionCandidateRejection {
  * evidence is confirmed (`confidence: "confirmed"`, `expected: true`) and the turn is kept out of
  * breaks and losses. Another kind can carry `confidence: "possible"` facts as a note: the history
  * is shaped like a compaction but the evidence is incomplete (see evidenceGaps and prefixService).
- * With evidence gaps the turn keeps ordinary miss accounting. With none and prefixService "unknown"
- * (kind NONE, wastedUsd null) nothing is counted and the loss is unmeasured: the structure is an
- * agent's own compaction, but the provider's counts cannot show the kept part was served.
+ * With structural or continuity gaps the turn keeps ordinary miss accounting. With the single gap
+ * prefix_not_served (kind HISTORY_MUTATED) the counted loss is the kept part's proven shortfall
+ * (keptShortfallTokens), a minimum, never the new content. With no gaps and prefixService
+ * "unknown" nothing is counted: the structure is an agent's own compaction, but the provider's
+ * counts cannot show the kept part was served. Its loss is then unmeasured (kind NONE, wastedUsd
+ * null), except on a healthy hit (no more uncached than the ordinary margin), which records a
+ * measured zero (kind NONE, wastedTokens 0, wastedUsd 0) like any hit (B8-06). Read wastedUsd, not
+ * the facts, to tell a measured zero from an unknown loss.
  * With predecessorTurnIndex set the turn was not compared with that turn at all: it is only a
  * possible predecessor (no conversation identity links them), so the facts are a note, nothing is
  * counted, and on a turn with no other comparison (FIRST_TURN) the loss is unmeasured (wastedUsd null).
@@ -228,12 +233,25 @@ export interface CompactionFacts {
   /**
    * What the provider's token counts show about the part in front of the rewrite (tools, system
    * prompt, kept items); absent on rows recorded before this field existed.
-   * - served: the cache reads reach an upper bound of that part's tokens (confirmed compactions only).
-   * - short: demonstrably not fully served (see the prefix_not_served gap).
+   * - served: the cache reads reach an upper bound of that part's tokens, or nothing was kept
+   *   (keptPrefixEmpty).
+   * - short: demonstrably not fully served (see the prefix_not_served gap and keptShortfallTokens).
    * - unknown: neither can be shown from the counts. Never a reason to count a loss, and never a
    *   confirmation.
    */
   prefixService?: "served" | "short" | "unknown";
+  /**
+   * Nothing was kept in front of the rewrite (no tools, system prompt, instructions or kept items),
+   * so nothing cached could be missed (B8-01).
+   */
+  keptPrefixEmpty?: true;
+  /**
+   * With prefixService "short" on an agent's compaction of its proven predecessor: the kept part's
+   * tokens the counts prove were processed again (uncached tokens beyond what the new items' bytes
+   * can hold). The turn's wastedTokens and wastedUsd are this minimum: more of the kept part may
+   * have been missed, which the counts cannot separate from the new content (B8-01).
+   */
+  keptShortfallTokens?: number;
   /**
    * The tokens processed without a cache read on a confirmed compaction: all of uncachedTokens (the
    * kept prefix was fully served, so nothing else was missed). The compaction's own re-cache when

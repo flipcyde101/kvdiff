@@ -110,6 +110,8 @@ describe("R04: an independent prefix loss is never folded into the compaction ex
   const bigTools = [{ name: "bash_exec", description: "Execute a shell command. " + "x".repeat(60_000), input_schema: { type: "object" } }];
 
   it("78,000-token stable prefix, 45,000 reads and a 4,800-token summary: loss stays visible", () => {
+    // Bytes enough to hold 82,000 kept tokens (a token spans at least one byte).
+    const bigTools = [{ name: "bash_exec", description: "Execute a shell command. " + "x".repeat(320_000), input_schema: { type: "object" } }];
     const p = prev("anthropic", model, { model, system, tools: bigTools, messages: history(20) }, {
       inputTokens: 100, cacheReadTokens: 120_000, cacheWriteTokens: 1_900, outputTokens: 50, totalPromptTokens: 122_000,
     });
@@ -119,8 +121,10 @@ describe("R04: an independent prefix loss is never folded into the compaction ex
     });
     expect(d.kind).not.toBe("COMPACTED");
     expect(d.compaction?.evidenceGaps).toContain("prefix_not_served");
-    // Ordinary accounting: every uncached token of the shrunken prompt is a counted loss.
-    expect(d.wastedTokens).toBe(82_800 - 45_000);
+    // The kept part's proven shortfall is counted: the uncached tokens beyond what the summary's
+    // bytes can hold (eighth review, B8-01), never the summary itself.
+    const newBytes = detectCompaction("anthropic", JSON.parse(p.rawRequestBody), curr)!.newItemBytes;
+    expect(d.wastedTokens).toBe(82_800 - 45_000 - newBytes);
   });
 
   it("the same compaction with the whole prefix served is confirmed", () => {

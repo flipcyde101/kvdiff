@@ -207,16 +207,13 @@ describe("served: the reads reach an upper bound of the kept part", () => {
   });
 });
 
-describe("short: a proven shortfall keeps ordinary, counted accounting", () => {
-  it("nothing read from cache", () => {
+describe("short: a proven shortfall is counted, and only the kept part's share of it", () => {
+  it("nothing read from cache, with more new bytes than uncached tokens: the kept part's share is unknown (eighth review, B8-01)", () => {
     const d = diagnose("anthropic", claude, n09Prev, n09Curr, {
       inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 27_990, outputTokens: 50, totalPromptTokens: 28_000,
     });
     expect(d.kind).not.toBe("COMPACTED");
-    expect(d.kind).not.toBe("NONE");
-    expect(d.compaction).toMatchObject({ confidence: "possible", expected: false, evidenceGaps: ["prefix_not_served"], prefixService: "short" });
-    expect(d.wastedTokens).toBe(28_000);
-    expect(d.summary).toMatch(/counted as an ordinary miss/);
+    expectUnmeasured(d);
   });
 
   it("more uncached than the new items' bytes can hold", () => {
@@ -225,7 +222,9 @@ describe("short: a proven shortfall keeps ordinary, counted accounting", () => {
       inputTokens: 10, cacheReadTokens: 4_000, cacheWriteTokens: 15_990, outputTokens: 50, totalPromptTokens: 20_000,
     });
     expect(d.compaction).toMatchObject({ evidenceGaps: ["prefix_not_served"], prefixService: "short" });
-    expect(d.wastedTokens).toBe(16_000);
+    const newBytes = detectCompaction("anthropic", JSON.parse(n09Prev.rawRequestBody), { model: claude, system: system64k, tools: tools16k, messages: [small] })!.newItemBytes;
+    expect(d.wastedTokens).toBe(16_000 - newBytes);
+    expect(d.compaction!.keptShortfallTokens).toBe(16_000 - newBytes);
     expect(d.wastedUsd).toBeGreaterThan(0);
   });
 

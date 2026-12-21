@@ -45,11 +45,24 @@ export interface CompactionShape {
   /** Structural evidence that is missing; empty when the shape alone confirms a compaction. */
   gaps: CompactionEvidenceGap[];
   /**
-   * Canonical bytes of the part in front of the rewrite (tools, system prompt, kept items). A token
-   * spans at least one byte, so the kept part holds at most this many tokens (R04): a bound, not an
-   * estimate of its size.
+   * Canonical bytes of the part in front of the rewrite (tools, system prompt, kept items), without
+   * the provider's breakpoint markers (and nothing else, R04). Not itself a token bound: see
+   * keptTokenBound.
    */
   keptPrefixBytes: number;
+  /**
+   * Nothing is kept in front of the rewrite: no tools, system prompt, instructions, MCP servers,
+   * server-side prompt or kept items. Nothing kept can then be missed (B8-01).
+   */
+  keptPrefixEmpty: boolean;
+  /**
+   * An upper bound of the kept part's prompt tokens from its bytes: a token spans at least one byte,
+   * plus the hidden framing a provider renders around tool definitions. 0 when the kept part is
+   * empty. Null when the kept part holds content its bytes do not bound (server-defined tools, MCP
+   * servers, a stored prompt or context cache, file references, inline media or documents, a
+   * structured-output schema), R06.
+   */
+  keptTokenBound: number | null;
   /**
    * Canonical bytes of this request's items from the first rewritten one on (the summary and what
    * follows it). A token spans at least one byte, so they hold at most this many tokens: when more
@@ -61,7 +74,8 @@ export interface CompactionShape {
   followingItems: number;
   /**
    * The new items point at content that is not in the request (a file or image by id or URL, a
-   * Responses item reference) or carry it encrypted, so their bytes say nothing about their tokens.
+   * Responses item reference), carry it encrypted, or carry media or a document inline (rendered by
+   * pages or pixels, not bytes: R12), so their bytes say nothing about their tokens.
    */
   opaqueNewContent: boolean;
 }
@@ -132,63 +146,192 @@ function conversationItems(provider: ProviderKind, obj: Record<string, unknown>)
   return null;
 }
 
-/** Canonical text of an item, with keys that do not change the cached prefix removed. */
-function canonical(value: unknown, ignore: ReadonlySet<string>): string {
-  const strip = (v: unknown): unknown => {
-    if (Array.isArray(v)) return v.map(strip);
-    if (isRecord(v)) {
-      // No prototype: on a plain object, assigning a "__proto__" key sets the prototype, not a property (N35).
-      const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-      for (const k of Object.keys(v)) if (!ignore.has(k)) out[k] = strip(v[k]);
-      return out;
-    }
-    return v;
-  };
-  return JSON.stringify(strip(value)) ?? "";
+/** A copy of `v` without its own `key`, or `v` itself when it has none. No prototype (N35). */
+function withoutKey(v: unknown, key: string): unknown {
+  if (!isRecord(v) || !Object.prototype.hasOwnProperty.call(v, key)) return v;
+  const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  for (const k of Object.keys(v)) if (k !== key) out[k] = v[k];
+  return out;
+}
+
+/** A copy of record `v` with `key` set to `value`, keys in their order. No prototype (N35). */
+function withKey(v: Record<string, unknown>, key: string, value: unknown): Record<string, unknown> {
+  const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  for (const k of Object.keys(v)) out[k] = k === key ? value : v[k];
+  return out;
+}
+
+const withoutBreakpoint = (v: unknown): unknown => withoutKey(v, "cache_control");
+
+/**
+ * An Anthropic message without its breakpoints where the Messages API defines them: on the message,
+ * on its content blocks and on the blocks of a tool_result's content. A key named cache_control
+ * anywhere else (a tool call's arguments, a document's text) is prompt content (T01).
+ */
+function messageWithoutBreakpoints(m: unknown): unknown {
+  const msg = withoutBreakpoint(m);
+  if (!isRecord(msg) || !Array.isArray(msg.content)) return msg;
+  const content = msg.content.map((block) => {
+    const b = withoutBreakpoint(block);
+    return isRecord(b) && b.type === "tool_result" && Array.isArray(b.content) ? withKey(b, "content", b.content.map(withoutBreakpoint)) : b;
+  });
+  return withKey(msg, "content", content);
+}
+
+/** Anthropic tools or system blocks without their breakpoints (on each listed item only, R04). */
+function listWithoutBreakpoints(v: unknown): unknown {
+  return Array.isArray(v) ? v.map(withoutBreakpoint) : v;
+}
+
+/** Canonical text of a value (breakpoints are removed by the caller, where the provider defines them). */
+function canonical(value: unknown): string {
+  return JSON.stringify(value) ?? "";
+}
+
+/** An absent, null, empty-string or empty-list value: nothing is rendered for it. */
+function isBlank(v: unknown): boolean {
+  return v === undefined || v === null || v === "" || (Array.isArray(v) && v.length === 0);
+}
+
+/** The leading system and developer messages of a Chat or Responses list. */
+function leadSystem(arr: unknown): unknown[] {
+  if (!Array.isArray(arr)) return [];
+  const out: unknown[] = [];
+  for (const m of arr) {
+    if (!isSystemRole(m)) break;
+    out.push(m);
+  }
+  return out;
 }
 
 /**
- * Canonical text of what renders in front of the history: tools and the system prompt. With
- * `withoutBilling`, an Anthropic system prompt is read without Claude Code's billing line (see
- * systemWithoutBillingLine).
+ * The parts of a request rendered in front of the history: tools and the system prompt, plus what
+ * can hold more of it server-side (Anthropic MCP servers, an OpenAI stored prompt, a Gemini context
+ * cache), each only when sent. With `withoutBilling`, an Anthropic system prompt is read without
+ * Claude Code's billing line (see systemWithoutBillingLine).
  */
-function contextKey(provider: ProviderKind, obj: Record<string, unknown>, ignore: ReadonlySet<string>, withoutBilling = false): string {
-  const lead = (arr: unknown): unknown[] => {
-    if (!Array.isArray(arr)) return [];
-    const out: unknown[] = [];
-    for (const m of arr) {
-      if (!isSystemRole(m)) break;
-      out.push(m);
-    }
-    return out;
-  };
-  const parts: Record<string, unknown> = { tools: obj.tools ?? null };
-  if (provider === "anthropic") parts.system = (withoutBilling ? systemWithoutBillingLine(obj.system) : obj.system) ?? null;
-  else if (provider === "gemini") parts.system = obj.systemInstruction ?? obj.system_instruction ?? null;
-  else {
+function contextParts(provider: ProviderKind, obj: Record<string, unknown>, withoutBilling = false): Record<string, unknown> {
+  const parts: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  if (provider === "anthropic") {
+    parts.tools = listWithoutBreakpoints(obj.tools) ?? null;
+    parts.system = listWithoutBreakpoints(withoutBilling ? systemWithoutBillingLine(obj.system) : obj.system) ?? null;
+    if (obj.mcp_servers !== undefined) parts.mcp_servers = obj.mcp_servers;
+  } else if (provider === "gemini") {
+    parts.tools = obj.tools ?? null;
+    parts.system = obj.systemInstruction ?? obj.system_instruction ?? null;
+    const cached = obj.cachedContent ?? obj.cached_content;
+    if (cached !== undefined) parts.cachedContent = cached;
+  } else {
+    parts.tools = obj.tools ?? null;
     parts.instructions = obj.instructions ?? null;
-    parts.system = Array.isArray(obj.messages) ? lead(obj.messages) : lead(obj.input);
+    parts.system = Array.isArray(obj.messages) ? leadSystem(obj.messages) : leadSystem(obj.input);
+    if (obj.prompt !== undefined) parts.prompt = obj.prompt;
   }
-  return canonical(parts, ignore);
+  return parts;
+}
+
+/** Canonical text of what renders in front of the history (see contextParts). */
+function contextKey(provider: ProviderKind, obj: Record<string, unknown>, withoutBilling = false): string {
+  return canonical(contextParts(provider, obj, withoutBilling));
+}
+
+/** Nothing renders in front of the history (see CompactionShape.keptPrefixEmpty). */
+function contextEmpty(parts: Record<string, unknown>): boolean {
+  return Object.keys(parts).every((k) => isBlank(parts[k]));
 }
 
 /** Keys whose value names content held elsewhere (a file, an image, a stored item) or encrypted. */
 const OPAQUE_KEYS: ReadonlySet<string> = new Set([
-  "file_id", "fileId", "file_uri", "fileUri", "file_url", "image_url", "url", "uri", "encrypted_content",
+  "file_id", "fileId", "file_uri", "fileUri", "file_url", "image_url", "url", "uri", "encrypted_content", "file_data",
 ]);
+/**
+ * Content parts a provider renders by pages, pixels or samples rather than by their bytes (R12):
+ * images, documents, files and audio, inline or not.
+ */
+const MEDIA_TYPES: ReadonlySet<string> = new Set([
+  "image", "document", "file", "audio", "video", "image_url", "input_image", "input_file", "input_audio", "input_video",
+]);
+/** Gemini parts that carry media or a file. */
+const MEDIA_KEYS: ReadonlySet<string> = new Set(["inlineData", "inline_data", "fileData", "file_data"]);
 
-/** The value references content outside the request, or carries it encrypted (see opaqueNewContent). */
+/**
+ * The value references content outside the request, carries it encrypted, or carries media or a
+ * document (inline data: URLs and base64 included: their bytes do not bound their tokens, R12).
+ */
 function hasOpaqueContent(value: unknown): boolean {
   if (Array.isArray(value)) return value.some(hasOpaqueContent);
   if (!isRecord(value)) return false;
   if (value.type === "item_reference") return true;
+  if (typeof value.type === "string" && MEDIA_TYPES.has(value.type)) return true;
   for (const k of Object.keys(value)) {
     const v = value[k];
-    // An inline data: URL is in the request, so its bytes still bound its tokens.
-    if (OPAQUE_KEYS.has(k) && typeof v === "string" && v.length > 0 && !/^data:/i.test(v)) return true;
+    if (MEDIA_KEYS.has(k) && v !== undefined && v !== null) return true;
+    if (OPAQUE_KEYS.has(k) && typeof v === "string" && v.length > 0) return true;
     if (hasOpaqueContent(v)) return true;
   }
   return false;
+}
+
+/**
+ * A tool the provider defines and expands itself (Anthropic `bash_20250124`, OpenAI `web_search`,
+ * Gemini `googleSearch`): its definition's tokens are not in the request (R06).
+ */
+function isServerTool(provider: ProviderKind, tool: unknown): boolean {
+  if (!isRecord(tool)) return true;
+  if (provider === "anthropic") return tool.type !== undefined && tool.type !== "custom";
+  if (provider === "gemini") return Object.keys(tool).some((k) => k !== "functionDeclarations" && k !== "function_declarations");
+  return tool.type !== "function" && tool.type !== "custom";
+}
+
+/** A schema the provider renders into the prompt for structured output, which is not in the context bytes. */
+function hasOutputSchema(obj: Record<string, unknown>): boolean {
+  const rf = obj.response_format;
+  if (isRecord(rf) && rf.type !== "text" && rf.type !== undefined) return true;
+  const text = obj.text;
+  if (isRecord(text) && isRecord(text.format) && text.format.type !== "text") return true;
+  if (obj.output_format !== undefined || obj.output_config !== undefined) return true;
+  const gc = obj.generationConfig ?? obj.generation_config;
+  return isRecord(gc) && ["responseSchema", "response_schema", "responseJsonSchema", "response_json_schema"].some((k) => gc[k] !== undefined);
+}
+
+/**
+ * Hidden tokens a provider renders around tool definitions (Anthropic's tool-use system prompt is
+ * a few hundred tokens; OpenAI and Gemini render a similar header), generously: the bytes of the
+ * definitions bound their own text, not this framing.
+ */
+const TOOL_FRAMING_TOKENS = 1_000;
+const TOOL_FRAMING_PER_TOOL = 64;
+
+/** Tool definitions in a request, Gemini's function declarations counted one by one. */
+function toolCount(provider: ProviderKind, tools: unknown): number {
+  if (!Array.isArray(tools)) return 0;
+  if (provider !== "gemini") return tools.length;
+  let n = 0;
+  for (const t of tools) {
+    if (!isRecord(t)) continue;
+    for (const list of [t.functionDeclarations, t.function_declarations]) if (Array.isArray(list)) n += list.length;
+  }
+  return n;
+}
+
+/**
+ * The kept part's token bound (see CompactionShape.keptTokenBound): its bytes plus tool framing, or
+ * null when part of it is not bounded by its bytes.
+ */
+function keptTokenBound(
+  provider: ProviderKind,
+  obj: Record<string, unknown>,
+  parts: Record<string, unknown>,
+  keptItems: unknown[],
+  keptBytes: number
+): number | null {
+  const tools = Array.isArray(parts.tools) ? parts.tools : [];
+  if (tools.some((t) => isServerTool(provider, t))) return null;
+  if (!isBlank(parts.mcp_servers) || !isBlank(parts.prompt) || !isBlank(parts.cachedContent)) return null;
+  if (hasOutputSchema(obj)) return null;
+  if (hasOpaqueContent(parts.tools) || hasOpaqueContent(parts.system) || hasOpaqueContent(parts.instructions) || hasOpaqueContent(keptItems)) return null;
+  const n = toolCount(provider, parts.tools);
+  return keptBytes + (n > 0 ? TOOL_FRAMING_TOKENS + n * TOOL_FRAMING_PER_TOOL : 0);
 }
 
 export function detectCompaction(
@@ -203,13 +346,14 @@ export function detectCompaction(
   const curr = conversationItems(provider, currObj);
   if (!prev || !curr || prev.length < 2 || curr.length === 0) return null;
 
-  const ignore: ReadonlySet<string> = provider === "anthropic" ? new Set(["cache_control"]) : new Set();
   // Items are compared in their comparable form (a one-part text list reads as its string, see
-  // comparableMessage); sizes are measured on the items as sent.
-  const comparable = (m: unknown): string => canonical(provider === "anthropic" ? comparableMessage(m) : m, ignore);
+  // comparableMessage); sizes are measured on the items as sent. Anthropic breakpoints are removed
+  // where they are defined, and only there (R04, T01).
+  const anthropic = provider === "anthropic";
+  const comparable = (m: unknown): string => canonical(anthropic ? messageWithoutBreakpoints(comparableMessage(m)) : m);
   const prevKeys = prev.map(comparable);
   const currKeys = curr.map(comparable);
-  const sentKeys = curr.map((m) => canonical(m, ignore));
+  const sentKeys = curr.map((m) => canonical(anthropic ? messageWithoutBreakpoints(m) : m));
 
   let b = 0;
   while (b < prevKeys.length && b < currKeys.length && prevKeys[b] === currKeys[b]) b++;
@@ -235,14 +379,14 @@ export function detectCompaction(
   if (replaced < 2) return null;
 
   const gaps: CompactionEvidenceGap[] = [];
-  const currContext = contextKey(provider, currObj, ignore);
+  const currParts = contextParts(provider, currObj);
+  const currContext = canonical(currParts);
   // Claude Code's billing line follows the first message, so it changes with the summary: when both
   // requests carry it and the first item was rewritten, only the rest of the context must match.
-  const billingFollowsSummary =
-    provider === "anthropic" && b === 0 && hasBillingLine(prevObj.system) && hasBillingLine(currObj.system);
+  const billingFollowsSummary = anthropic && b === 0 && hasBillingLine(prevObj.system) && hasBillingLine(currObj.system);
   const contextKept =
-    contextKey(provider, prevObj, ignore) === currContext ||
-    (billingFollowsSummary && contextKey(provider, prevObj, ignore, true) === contextKey(provider, currObj, ignore, true));
+    contextKey(provider, prevObj) === currContext ||
+    (billingFollowsSummary && contextKey(provider, prevObj, true) === contextKey(provider, currObj, true));
   if (!contextKept) gaps.push("context_changed");
   if (prev.length < MIN_PREV_ITEMS) gaps.push("small_history");
   if (replaced < Math.max(MIN_REPLACED, Math.ceil(prev.length / 2))) gaps.push("few_replaced");
@@ -251,13 +395,18 @@ export function detectCompaction(
   if (currTail.length - 1 > MAX_NEW_ITEMS) gaps.push("too_many_new_items");
 
   const bytes = (k: string): number => Buffer.byteLength(k, "utf8");
+  const keptItems = curr.slice(0, b);
+  const empty = b === 0 && contextEmpty(currParts) && !hasOutputSchema(currObj);
+  const keptPrefixBytes = bytes(currContext) + sentKeys.slice(0, b).reduce((acc, k) => acc + bytes(k), 0);
   return {
     messagesBefore: prev.length,
     messagesAfter: curr.length,
     keptMessages: b,
     replacedMessages: replaced,
     gaps,
-    keptPrefixBytes: bytes(currContext) + sentKeys.slice(0, b).reduce((acc, k) => acc + bytes(k), 0),
+    keptPrefixBytes,
+    keptPrefixEmpty: empty,
+    keptTokenBound: empty ? 0 : keptTokenBound(provider, currObj, currParts, keptItems, keptPrefixBytes),
     newItemBytes: sentKeys.slice(b).reduce((acc, k) => acc + bytes(k), 0),
     followingItems: currTail.length - 1,
     opaqueNewContent: hasOpaqueContent(curr.slice(b)),

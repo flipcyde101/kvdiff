@@ -2126,7 +2126,7 @@ function possiblePredecessorNote(d: CacheDiagnosis, candidate: TurnRecord): Comp
   const c = d.compaction;
   if (!c || c.confidence !== "possible" || !c.evidenceGaps || !c.evidenceGaps.includes("baseline_not_proven")) return null;
   if (c.evidenceGaps.some((g) => g !== "baseline_not_proven" && g !== "prefix_not_served")) return null;
-  const { prefixService: _judgedAgainstCandidate, ...facts } = c;
+  const { prefixService: _judgedAgainstCandidate, keptShortfallTokens: _shortfallAgainstCandidate, ...facts } = c;
   return { ...facts, evidenceGaps: ["baseline_not_proven"], recacheUsd: null, expected: false, predecessorTurnIndex: candidate.turnIndex };
 }
 

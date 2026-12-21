@@ -6,9 +6,10 @@ import type { TokenUsage, TurnRecord } from "../src/types.js";
 /**
  * Sixth review, R04: no byte-share estimate splits a compaction's miss. A compaction is confirmed
  * only when the kept prefix was fully served from cache: the cache reads reach the baseline's cached
- * prefix for the kept part, bounded by the kept part's size (a token spans at least one byte), less
- * a small fixed tolerance. Then every uncached token is the expected re-cache; otherwise the turn is
- * an ordinary, counted miss with a possible-compaction note.
+ * prefix for the kept part, bounded by the kept part's size (a token spans at least one byte). The
+ * eighth review removed the fixed tolerance (R04-A) and counts only the kept part's proven
+ * shortfall (B8-01). Then every uncached token is the expected re-cache; otherwise a proven
+ * shortfall is a counted miss of at least that much, with a possible-compaction note.
  */
 
 const model = "claude-sonnet-4-5";
@@ -39,14 +40,17 @@ function diagnose(prev: TurnRecord, tools: unknown[], usage: TokenUsage) {
   });
 }
 
-function keptBytes(tools: unknown[]): number {
-  const shape = detectCompaction(
+function shapeOf(tools: unknown[]) {
+  return detectCompaction(
     "anthropic",
     { model, system, tools, messages: history(20) },
     { model, system, tools, messages: [{ role: "user", content: CC_SUMMARY }] }
-  );
-  return shape!.keptPrefixBytes;
+  )!;
 }
+/** The kept part's token bound: its bytes plus the tool-use framing (eighth review, R06). */
+const keptBound = (tools: unknown[]): number => shapeOf(tools).keptTokenBound!;
+/** What the summary's bytes can hold; uncached tokens beyond it are the kept part's proven shortfall (B8-01). */
+const newBytes = (): number => shapeOf(smallTools).newItemBytes;
 
 const bigPrev: TokenUsage = { inputTokens: 100, cacheReadTokens: 120_000, cacheWriteTokens: 1_900, outputTokens: 50, totalPromptTokens: 122_000 };
 
@@ -59,8 +63,11 @@ describe("R04: a partly served kept prefix is an ordinary miss", () => {
     expect(d.kind).not.toBe("COMPACTED");
     expect(d.compaction).toMatchObject({ confidence: "possible", expected: false });
     expect(d.compaction?.evidenceGaps).toContain("prefix_not_served");
-    expect(d.wastedTokens).toBe(50_000 - 30_000);
-    expect(d.summary).toMatch(/Possibly a context compaction/);
+    // Only the kept part's shortfall is a loss, and the counts prove at least this much of it (B8-01).
+    expect(d.wastedTokens).toBe(50_000 - 30_000 - newBytes());
+    expect(d.compaction?.keptShortfallTokens).toBe(d.wastedTokens);
+    expect(d.summary).toMatch(/Possible context compaction/);
+    expect(d.summary).toMatch(/at least/);
   });
 
   it("the 37,800-token shortfall stays a counted miss whatever the byte proportions", () => {
@@ -70,31 +77,35 @@ describe("R04: a partly served kept prefix is an ordinary miss", () => {
     });
     expect(d.kind).not.toBe("COMPACTED");
     expect(d.compaction?.evidenceGaps).toEqual(["prefix_not_served"]);
-    expect(d.wastedTokens).toBe(37_800);
+    expect(d.wastedTokens).toBe(37_800 - newBytes());
   });
 
-  it("the fixed tolerance: a few tokens short is served, more is not", () => {
-    const bound = keptBytes(smallTools);
+  it("no tolerance (eighth review, R04-A): reads reaching the bound are served, one token fewer is not", () => {
+    const bound = keptBound(smallTools);
     const usage = (read: number): TokenUsage => ({
-      inputTokens: 100, cacheReadTokens: read, cacheWriteTokens: 2_000, outputTokens: 50, totalPromptTokens: read + 2_100,
+      inputTokens: 100, cacheReadTokens: read, cacheWriteTokens: 100, outputTokens: 50, totalPromptTokens: read + 200,
     });
-    expect(diagnose(prevTurn(smallTools, bigPrev), smallTools, usage(bound - 60)).kind).toBe("COMPACTED");
-    const short = diagnose(prevTurn(smallTools, bigPrev), smallTools, usage(bound - 100));
+    expect(diagnose(prevTurn(smallTools, bigPrev), smallTools, usage(bound)).kind).toBe("COMPACTED");
+    const short = diagnose(prevTurn(smallTools, bigPrev), smallTools, usage(bound - 1));
     expect(short.kind).not.toBe("COMPACTED");
-    expect(short.compaction?.evidenceGaps).toContain("prefix_not_served");
+    expect(short.compaction?.prefixService).not.toBe("served");
   });
 
   it("no reads at all is never served", () => {
     const d = diagnose(prevTurn(smallTools, bigPrev), smallTools, {
       inputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 5_000, outputTokens: 50, totalPromptTokens: 5_100,
     });
-    expect(d.compaction?.evidenceGaps).toContain("prefix_not_served");
+    expect(d.kind).not.toBe("COMPACTED");
+    expect(d.compaction?.prefixService).not.toBe("served");
+    // 5,100 uncached tokens cannot fit the kept part's bound and the summary's bytes together: the
+    // counts contradict a bound, so they prove no shortfall either, and no loss is counted.
+    expect(d.wastedUsd).toBeNull();
   });
 });
 
 describe("R04: a fully served kept prefix makes every uncached token the expected re-cache", () => {
   it("reads covering the kept part: COMPACTED, all uncached tokens re-cached, no estimated split", () => {
-    const bound = keptBytes(smallTools);
+    const bound = keptBound(smallTools);
     const usage: TokenUsage = { inputTokens: 160, cacheReadTokens: bound + 10, cacheWriteTokens: 4_640, outputTokens: 50, totalPromptTokens: bound + 10 + 4_800 };
     const d = diagnose(prevTurn(smallTools, bigPrev), smallTools, usage);
     expect(d.kind).toBe("COMPACTED");
