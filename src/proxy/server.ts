@@ -796,13 +796,14 @@ function promptBatchSize(prompt: unknown): number | null {
 }
 
 /**
- * The number of choices a chat/completions or legacy completions request asked for, when more
- * than one; otherwise null. Chat: `n`. Legacy completions: `n` for each prompt of the request (a
- * batch of two prompts with `n: 2` returns four choices, indexes 0 to 3). The stream accumulator
- * waits for that many choices to finish before a stream without [DONE] counts as complete, and a
- * buffered reply must carry exactly that many (M3).
+ * The number of choices a chat/completions or legacy completions request asked for, one included,
+ * or null when it is unknown (not a choice route, no readable request, an unreadable prompt batch).
+ * Chat: `n` (default 1). Legacy completions: `n` for each prompt of the request (a batch of two
+ * prompts with `n: 2` returns four choices, indexes 0 to 3). A buffered reply must carry exactly
+ * that many (M3; round 9: a single-choice request is a known count of one, so two choices to it
+ * are not a complete reply).
  */
-export function requestedChoiceCount(
+export function expectedChoiceCount(
   provider: ProviderKind,
   generationRoute: string,
   reqObj: Record<string, unknown> | null
@@ -812,8 +813,22 @@ export function requestedChoiceCount(
   const perPrompt = typeof n === "number" && Number.isInteger(n) && n > 1 ? n : 1;
   const prompts = /(?:^|\/)chat\/completions$/.test(generationRoute) ? 1 : promptBatchSize(reqObj.prompt);
   if (prompts === null) return null;
-  const total = perPrompt * prompts;
-  return total > 1 ? total : null;
+  return perPrompt * prompts;
+}
+
+/**
+ * The stream accumulator's convention: the expected choice count when more than one, otherwise
+ * null (a stream of one choice ends on that choice's finish, as without an expectation). The
+ * accumulator waits for that many choices to finish before a stream without [DONE] counts as
+ * complete.
+ */
+export function requestedChoiceCount(
+  provider: ProviderKind,
+  generationRoute: string,
+  reqObj: Record<string, unknown> | null
+): number | null {
+  const total = expectedChoiceCount(provider, generationRoute, reqObj);
+  return total !== null && total > 1 ? total : null;
 }
 
 function extractModelFromRequest(
@@ -843,8 +858,8 @@ function extractModelFromRequest(
  *   scalar. Nothing reliable about usage or completion can be read from it.
  * `generationRoute` is the provider route without the proxy's route prefix (see
  * `healOperationForRoute`); without it, the evidence of whichever operation the body's shape
- * shows is read. `requestedChoices` is the number of choices the request asked for (see
- * `requestedChoiceCount`).
+ * shows is read. `requestedChoices` is the number of choices the request asked for, one included
+ * (see `expectedChoiceCount`); null or absent when it is unknown.
  */
 export type ProviderBodyOutcome =
   | { kind: "readable"; payload: object; usage: TokenUsage; providerError: string | null; generationStatus: GenerationStatus }
@@ -924,15 +939,16 @@ const responsesEvidence: Classifier = (obj, known) => {
   return status !== null && RESPONSES_TERMINAL_STATUS.has(status) && outputOk ? "complete" : "unterminated";
 };
 
-/**
- * Every choice finished, and the choices are exactly the expected ones: `n` of them when `n > 1`
- * was requested, else as many as were returned (round 7: never more, so a repeated index cannot
- * hide among them), each index an integer from 0 below that count, none repeated. A choice
- * without an `index` member takes its position; an explicit `index: null` is not a position.
- */
 /** R18: a terminal reason is a nonempty string, as the streaming accumulators require. */
 const isReason = (v: unknown): boolean => typeof v === "string" && v.length > 0;
 
+/**
+ * Every choice finished, and the choices are exactly the expected ones: as many as the request
+ * asked for (one when it asked for one, M3 round 9), or as many as were returned when that count
+ * is unknown (round 7: never more, so a repeated index cannot hide among them), each index an
+ * integer from 0 below that count, none repeated. A choice without an `index` member takes its
+ * position; an explicit `index: null` is not a position.
+ */
 const choicesEvidence: Classifier = (obj, _known, requestedChoices) => {
   if (!("choices" in obj) && obj.object !== "chat.completion" && obj.object !== "text_completion") return null;
   const choices = Array.isArray(obj.choices) ? obj.choices.map(asObj) : null;
@@ -2089,7 +2105,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
                   provider,
                   respDecoded.body.toString("utf8"),
                   route,
-                  hasChoiceStream(provider, route) ? requestedChoiceCount(provider, route, requestObject()) : null
+                  hasChoiceStream(provider, route) ? expectedChoiceCount(provider, route, requestObject()) : null
                 );
                 if (parsedBody.kind === "malformed") {
                   // An HTTP 2xx alone is not a complete generation: an unreadable body is no turn.
