@@ -103,6 +103,7 @@ All notable changes to kvdiff are recorded here. The format follows [Keep a Chan
 - A Responses API request's `conversation` (`"conv_..."` or `{"id": "conv_..."}`) is part of its conversation identity (fingerprint version 7). Requests in two server-side conversations are never each other's comparison, even when their own input is the same, so `--heal-timestamps` no longer pins one conversation's request with another's clock. Within one server conversation the ordinary rules apply.
 - A possible compaction within the ordinary hit margin no longer records a measured $0: its loss is unknown like every possible compaction's (owner decision for 0.2.0). An ordinary hit that is not shaped like a compaction keeps its measured $0, and a database from a 0.2 development build has such stored turns re-evaluated to an unknown loss.
 - A generation the provider did not complete no longer keeps a compaction note's claims. Whatever the turn's kind, the note's kept-part service is `unknown` with no re-cache, a confirmed compaction downgraded for it loses its `attribution`, and a hit's "no loss is recorded" wording is replaced, since the loss of such a turn is unknown.
+- Content a provider holds or renders by something other than its bytes (assistant audio, encrypted reasoning, media, file references) is recognized only where the provider defines it. A tool schema property or a tool call argument named `audio`, `url` or `inlineData` is plain text, so it no longer removes the kept part's bound and with it a compaction's confirmation.
 
 ### Known limitations
 

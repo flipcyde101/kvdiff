@@ -246,22 +246,38 @@ const MEDIA_TYPES: ReadonlySet<string> = new Set([
 /** Gemini parts that carry media or a file. */
 const MEDIA_KEYS: ReadonlySet<string> = new Set(["inlineData", "inline_data", "fileData", "file_data"]);
 
+/** Keys that hold a JSON Schema: application text the provider renders by its bytes (Astra B10-02). */
+const SCHEMA_KEYS: ReadonlySet<string> = new Set(["input_schema", "parameters", "parametersJsonSchema", "parameters_json_schema"]);
+
+/**
+ * Application data inside a content object: a tool's schema, or a tool call's arguments (Anthropic
+ * `tool_use`/`server_tool_use` input, Gemini `functionCall.args`; OpenAI's arguments are a string).
+ * Its keys are the application's, so a property named `audio` or `url` there is plain text.
+ */
+function isApplicationData(parent: Record<string, unknown>, key: string, parentKey: string | null): boolean {
+  if (SCHEMA_KEYS.has(key)) return true;
+  if (key === "input" && (parent.type === "tool_use" || parent.type === "server_tool_use")) return true;
+  return key === "args" && (parentKey === "functionCall" || parentKey === "function_call");
+}
+
 /**
  * The value references content outside the request, carries it encrypted, or carries media or a
  * document (inline data: URLs and base64 included: their bytes do not bound their tokens, R12).
+ * Recognized where providers put it, never inside a schema or a tool call's arguments (Astra B10-02).
  */
-function hasOpaqueContent(value: unknown): boolean {
-  if (Array.isArray(value)) return value.some(hasOpaqueContent);
+function hasOpaqueContent(value: unknown, parentKey: string | null = null): boolean {
+  if (Array.isArray(value)) return value.some((v) => hasOpaqueContent(v, parentKey));
   if (!isRecord(value)) return false;
   if (value.type === "item_reference") return true;
   if (typeof value.type === "string" && MEDIA_TYPES.has(value.type)) return true;
   for (const k of Object.keys(value)) {
     const v = value[k];
+    if (isApplicationData(value, k, parentKey)) continue;
     if (MEDIA_KEYS.has(k) && v !== undefined && v !== null) return true;
-    // An OpenAI Chat assistant's audio, held by the server by id (Neon S13).
-    if (k === "audio" && isRecord(v)) return true;
+    // An OpenAI Chat assistant's audio, held by the server by id (Neon S13): on the message itself.
+    if (k === "audio" && isRecord(v) && value.role === "assistant") return true;
     if (OPAQUE_KEYS.has(k) && typeof v === "string" && v.length > 0) return true;
-    if (hasOpaqueContent(v)) return true;
+    if (hasOpaqueContent(v, k)) return true;
   }
   return false;
 }
