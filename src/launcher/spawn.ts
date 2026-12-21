@@ -35,32 +35,43 @@ function isFile(p: string): boolean {
   }
 }
 
-function resolveWindowsBinary(bin: string, env: NodeJS.ProcessEnv): string {
-  const pathExts = (env.PATHEXT || ".COM;.EXE;.BAT;.CMD")
+/**
+ * The file Windows would start for `bin`, found the way cmd.exe finds it (R04):
+ * - a name whose extension is not in PATHEXT (none, or a dot inside the name such as `my.agent`)
+ *   tries each PATHEXT extension first. npm puts an extensionless `#!/bin/sh` script beside every
+ *   `.cmd` shim, and Windows cannot start that script (EFTYPE);
+ * - a path-qualified name is looked up where it points, a bare name in each PATH directory;
+ * - PATH and PATHEXT are read whatever the case of their names (`path` under Git Bash and MSYS2),
+ *   and a quoted PATH entry (`"C:\\Program Files\\nodejs"`) has its quotes removed.
+ * Nothing found: the name as given, so the spawn error names it.
+ */
+export function resolveWindowsBinary(bin: string, env: NodeJS.ProcessEnv): string {
+  const pathExts = (windowsEnv(env, "PATHEXT") || ".COM;.EXE;.BAT;.CMD")
     .split(";")
     .map((e) => e.trim())
     .filter(Boolean);
+  const ext = extname(bin).toUpperCase();
+  const hasPathExt = ext !== "" && pathExts.some((e) => e.toUpperCase() === ext);
+  /** The file for `base`: as written when it has a PATHEXT extension, else with one added. */
+  const lookIn = (base: string): string | undefined => {
+    if (hasPathExt) return isFile(base) ? base : undefined;
+    for (const e of pathExts) {
+      if (isFile(`${base}${e}`)) return `${base}${e}`;
+    }
+    return undefined;
+  };
 
   if (bin.includes("\\") || bin.includes("/")) {
-    if (isFile(bin)) return bin;
-    for (const ext of pathExts) {
-      if (isFile(`${bin}${ext}`)) return `${bin}${ext}`;
-    }
-    return bin;
+    return lookIn(bin) ?? bin;
   }
 
-  const pathDirs = (env.PATH || env.Path || "").split(";").filter(Boolean);
-  const hasExt = extname(bin) !== "";
+  const pathDirs = (windowsEnv(env, "PATH") || "")
+    .split(";")
+    .map((d) => d.trim().replace(/^"(.*)"$/, "$1"))
+    .filter(Boolean);
   for (const dir of pathDirs) {
-    if (hasExt) {
-      const candidate = join(dir, bin);
-      if (isFile(candidate)) return candidate;
-    } else {
-      for (const ext of pathExts) {
-        const candidate = join(dir, `${bin}${ext}`);
-        if (isFile(candidate)) return candidate;
-      }
-    }
+    const found = lookIn(join(dir, bin));
+    if (found) return found;
   }
   return bin;
 }
