@@ -51,7 +51,8 @@ function isFile(p: string): boolean {
  * - PATHEXT entries are trimmed and given their dot (`CMD` is `.CMD`); a PATHEXT with none left
  *   (only spaces or semicolons) is the default `.COM;.EXE;.BAT;.CMD`;
  * - a name with a runnable extension (`claude.cmd`, `run.exe`) is also tried as written when
- *   PATHEXT does not list it, so its npm shim is still found.
+ *   PATHEXT does not list it, so its npm shim is still found; an existing file of that name comes
+ *   before any name with an extension added.
  * Nothing found: the name as given, so the spawn error names it.
  */
 export function resolveWindowsBinary(bin: string, env: NodeJS.ProcessEnv): string {
@@ -64,13 +65,18 @@ export function resolveWindowsBinary(bin: string, env: NodeJS.ProcessEnv): strin
   const ext = extname(bin).toUpperCase();
   const hasPathExt = ext !== "" && pathExts.some((e) => e.toUpperCase() === ext);
   const runnableAsWritten = hasPathExt || DEFAULT_PATHEXT.includes(ext);
-  /** The file for `base`: as written when it has a PATHEXT (or runnable) extension, else with one added. */
+  /**
+   * The file for `base`: as written first when it has a PATHEXT (or runnable) extension and is there,
+   * so `run.exe` is never passed over for a `run.exe.CMD` beside it (Astra round 10); else with an
+   * extension added.
+   */
   const lookIn = (base: string): string | undefined => {
-    if (hasPathExt) return isFile(base) ? base : undefined;
+    if (runnableAsWritten && isFile(base)) return base;
+    if (hasPathExt) return undefined;
     for (const e of pathExts) {
       if (isFile(`${base}${e}`)) return `${base}${e}`;
     }
-    return runnableAsWritten && isFile(base) ? base : undefined;
+    return undefined;
   };
 
   if (bin.includes("\\") || bin.includes("/") || /^[A-Za-z]:/.test(bin)) {
