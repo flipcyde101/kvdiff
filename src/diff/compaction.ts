@@ -182,8 +182,12 @@ function outputSchemas(obj: Record<string, unknown>): Record<string, unknown> {
   if (present(obj.output_format)) out.output_format = obj.output_format;
   const oc = obj.output_config;
   if (isRecord(oc) && present(oc.format)) out.output_config_format = oc.format;
-  const gc = obj.generationConfig ?? obj.generation_config;
-  if (isRecord(gc)) for (const k of GEMINI_SCHEMA_KEYS) if (present(gc[k])) out[k] = gc[k];
+  // Both spellings of the container are read: a camelCase one without a schema must not hide a
+  // snake_case one's (Neon T13). A key both carry is kept twice, the snake_case one under its path.
+  for (const [container, gc] of [["generationConfig", obj.generationConfig], ["generation_config", obj.generation_config]] as const) {
+    if (!isRecord(gc)) continue;
+    for (const k of GEMINI_SCHEMA_KEYS) if (present(gc[k])) out[k in out ? `${container}.${k}` : k] = gc[k];
+  }
   return out;
 }
 
@@ -203,8 +207,13 @@ function contextParts(provider: ProviderKind, obj: Record<string, unknown>, with
   } else if (provider === "gemini") {
     parts.tools = obj.tools ?? null;
     parts.system = obj.systemInstruction ?? obj.system_instruction ?? null;
-    const cached = obj.cachedContent ?? obj.cached_content;
+    // An empty camelCase cache must not hide a snake_case one (Neon T13): a blank spelling yields to
+    // the other, and two named caches are both kept.
+    const camel = obj.cachedContent;
+    const snake = obj.cached_content;
+    const cached = isBlank(camel) && !isBlank(snake) ? snake : (camel ?? snake);
     if (cached !== undefined) parts.cachedContent = cached;
+    if (!isBlank(camel) && !isBlank(snake)) parts.cached_content = snake;
   } else {
     parts.tools = obj.tools ?? null;
     parts.instructions = obj.instructions ?? null;
@@ -396,7 +405,10 @@ export function detectCompaction(
 
   const bytes = (k: string): number => Buffer.byteLength(k, "utf8");
   const keptItems = curr.slice(0, b);
-  const empty = b === 0 && contextEmpty(currParts);
+  // When only the billing line made the contexts differ, it changed with the summary and keeps no
+  // cached bytes: without it, a request with nothing else in front keeps nothing (Neon T13).
+  const keptParts = billingFollowsSummary && contextKey(provider, prevObj) !== currContext ? contextParts(provider, currObj, true) : currParts;
+  const empty = b === 0 && contextEmpty(keptParts);
   const keptPrefixBytes = bytes(currContext) + sentKeys.slice(0, b).reduce((acc, k) => acc + bytes(k), 0);
   return {
     messagesBefore: prev.length,

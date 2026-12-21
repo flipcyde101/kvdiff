@@ -107,6 +107,7 @@ All notable changes to kvdiff are recorded here. The format follows [Keep a Chan
 - An Anthropic `cache_control` breakpoint inside a `tool_result`'s content blocks counts for the cache lifetime: a `ttl: "1h"` there prices cache writes at the 1-hour rate and sets the 1-hour expiry, and a request whose only breakpoint sits there writes a cache, so `TTL_EXPIRED` is still detected after it.
 - An invalid optional token counter (NaN, infinite or negative), such as one cache-write TTL bucket, is treated as not reported rather than as 0, so the other bucket is no longer inferred as the whole write and priced at the opposite lifetime. The prompt size every rate uses is always a finite number.
 - `--heal-timestamps` no longer pins a clock where it cannot save a cache prefix: not across a model switch (a Gemini model named in the URL included), and on Anthropic not when the tools, which render in front of the system prompt, differ from the baseline's (per-tool breakpoints aside, in sorted order when `--heal` sorts them). The clock is forwarded as sent.
+- A Gemini request that spells a container both ways is read in full: a `generationConfig` without a schema no longer hides a `generation_config` response schema, nor an empty `cachedContent` a `cached_content` context cache. A Claude Code request with no tools whose only system block is its billing line keeps nothing in front of the summary, so its compaction is not confirmed on the line's bytes.
 
 ### Known limitations
 
