@@ -482,12 +482,14 @@ function settleCopies(out: SourceRows): void {
 
 function copiesConflict(row: NormalizedLogRow, evidence: readonly PromptEvidence[]): boolean {
   if (evidence.length === 0) return false;
-  for (let i = 0; i < evidence.length; i++) {
-    if (evidenceConflicts(evidence[i], row)) return true;
-    for (let j = i + 1; j < evidence.length; j++) if (evidenceConflicts(evidence[i], evidence[j])) return true;
+  // One pass (Astra B11-02): copies read so far agree counter by counter, so each counter of their
+  // union is every one of those copies' value, and checking a copy against the union checks it
+  // against each of them; a relation the union breaks is checked once below.
+  const union: PromptEvidence = {};
+  for (const e of evidence) {
+    if (evidenceConflicts(e, row) || evidenceConflicts(e, union)) return true;
+    Object.assign(union, e);
   }
-  // The copies agree counter by counter, so their union is one consistent report.
-  const union: PromptEvidence = Object.assign({}, ...evidence);
   if (evidenceConflicts(union, row)) return true;
   if (row.cacheWriteImplied) return false;
   const w5 = row.cacheWrite5mTokens ?? union.cacheWrite5mTokens;
