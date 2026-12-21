@@ -17,17 +17,27 @@ function isFiniteNum(v: unknown): v is number {
 
 /**
  * The model part of a Gemini route, as the proxy records generations (GENERATION_ROUTES.gemini in
- * src/proxy/server.ts): `/v1`, `/v1beta` or `/v1alpha`, optionally the Vertex AI
- * `projects/<p>/locations/<l>/publishers/google/` segment, then `models/<model>`. Not anchored at
- * the start of the path: a route prefix may come before the API version (N14).
+ * src/proxy/server.ts): `/v1`, `/v1beta`, `/v1beta1` (Vertex AI) or `/v1alpha`, optionally the
+ * Vertex AI `projects/<p>/locations/<l>/publishers/google/` segment, then `models/<model>`. Not
+ * anchored at the start of the path: a route prefix may come before the API version (N14).
  */
-const GEMINI_MODEL_ROUTE = String.raw`(?:^|\/)v1(?:beta|alpha)?\/(?:projects\/[^/]+\/locations\/[^/]+\/publishers\/google\/)?models\/([^/:]+)`;
-const GEMINI_MODEL = new RegExp(GEMINI_MODEL_ROUTE, "i");
-const GEMINI_GENERATION = new RegExp(`${GEMINI_MODEL_ROUTE}:(?:streamGenerateContent|generateContent)`, "i");
+const GEMINI_MODEL_ROUTE = String.raw`(?:^|\/)v1(?:beta1?|alpha)?\/(?:projects\/[^/]+\/locations\/[^/]+\/publishers\/google\/)?models\/([^/:]+)`;
+/**
+ * A generation: the model route followed by a supported method that ends the path. Detection and
+ * model capture share this one matcher, so a route prefix that looks like a model route never names
+ * the model (eighth review, B8-02).
+ */
+const GEMINI_GENERATION = new RegExp(`${GEMINI_MODEL_ROUTE}:(?:streamGenerateContent|generateContent)$`, "i");
+/** A model-only path (no generation method): the last model route in it. */
+const GEMINI_MODEL_ANY = new RegExp(GEMINI_MODEL_ROUTE, "gi");
 
 export function extractGeminiModel(urlPath: string): string {
   const cleanPath = urlPath.split("?")[0] || "";
-  return GEMINI_MODEL.exec(cleanPath)?.[1] ?? "gemini-unknown";
+  const generation = GEMINI_GENERATION.exec(cleanPath);
+  if (generation) return generation[1]!;
+  let last: string | undefined;
+  for (const m of cleanPath.matchAll(GEMINI_MODEL_ANY)) last = m[1];
+  return last ?? "gemini-unknown";
 }
 
 /** A Gemini generation route (generateContent or streamGenerateContent), with or without a route prefix. */
