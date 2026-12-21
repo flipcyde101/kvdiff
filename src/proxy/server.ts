@@ -1029,6 +1029,32 @@ function namedOperation(provider: ProviderKind, obj: JsonObj): HealOperation | n
   return named.find((op): op is HealOperation => op !== null && NAMEABLE_OPERATIONS[provider].has(op)) ?? null;
 }
 
+/** The member that holds each operation's generation container (llama.cpp's `stop` is a flag, so it has none). */
+const CONTAINER_MEMBER: Partial<Record<HealOperation, string>> = {
+  "openai.responses": "output",
+  "openai.chat": "choices",
+  "openai.completions": "choices",
+  "anthropic.messages": "content",
+  "gemini.generateContent": "candidates",
+};
+
+/**
+ * 7A01 (round 9): the order an unnamed body on an unknown route is read in. The provider's own
+ * operations, most specific first, except that an operation whose container member holds only a
+ * string, number or boolean comes last: that is a gateway's metadata (`"output": "display text"`),
+ * not a generation container, and must not hide the finished choices beside it. A member that is
+ * null, an object or a list may be a broken container of its operation, so it keeps its place.
+ */
+function unnamedReadingOrder(provider: ProviderKind, obj: JsonObj): HealOperation[] {
+  const scalarOnly = (op: HealOperation): boolean => {
+    const key = CONTAINER_MEMBER[op];
+    const v = key === undefined ? undefined : obj[key];
+    return typeof v === "string" || typeof v === "number" || typeof v === "boolean";
+  };
+  const ops = PROVIDER_OPERATIONS[provider];
+  return [...ops.filter((op) => !scalarOnly(op)), ...ops.filter(scalarOnly)];
+}
+
 /**
  * M3 / C02: completion evidence for one buffered response object, provider-specific and positive.
  * 1. A known nonterminal `status` (queued, in_progress, ...) wins on any operation, and a failed or
@@ -1041,7 +1067,8 @@ function namedOperation(provider: ProviderKind, obj: JsonObj): HealOperation | n
  *    or the prompt was blocked; llama.cpp says `stop: true`. Another provider's fields are not read.
  *    The operation is the route's. On an unknown route (7A01) it is the one the body names itself
  *    (`namedOperation`), read just as strictly; a body that names none is read as the first of the
- *    provider's own operations whose container it carries.
+ *    provider's own operations whose container it carries (a scalar in a container's place is
+ *    metadata, read last: see `unnamedReadingOrder`).
  * 3. Only a usage-only reply (see `isUsageOnlyReply`) falls back to real prompt counters.
  */
 function bufferedObjectStatus(provider: ProviderKind, operation: HealOperation | null, obj: JsonObj, requestedChoices: number | null): GenerationStatus {
@@ -1049,7 +1076,7 @@ function bufferedObjectStatus(provider: ProviderKind, operation: HealOperation |
   if (status !== null && FAILED_STATUS.has(status)) return "provider_error";
   if (status !== null && NONTERMINAL_STATUS.has(status)) return "unterminated";
   const established = operation ?? namedOperation(provider, obj);
-  const operations = established !== null ? [established] : PROVIDER_OPERATIONS[provider];
+  const operations = established !== null ? [established] : unnamedReadingOrder(provider, obj);
   for (const op of operations) {
     const evidence = CLASSIFIERS[op](obj, established !== null, requestedChoices);
     if (evidence !== null) return evidence;
