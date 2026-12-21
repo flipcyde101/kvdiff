@@ -35,7 +35,7 @@ function screen(active: string | null, sessions: SessionSummary[]) {
     setRefreshing: () => {},
     setLoaded: () => {},
     setUpdated: () => {},
-    reconcile: { ambiguous: () => {}, settled: () => {} },
+    reconcile: { ambiguous: () => {}, settled: () => {}, cancel: () => {} },
   };
   return { state, refresher: createSessionsRefresher(target) };
 }

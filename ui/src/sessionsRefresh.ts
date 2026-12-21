@@ -20,7 +20,7 @@ export interface RefreshTarget {
   setLoaded(): void;
   /** Fresh data is on screen. */
   setUpdated(): void;
-  reconcile: { ambiguous(): void; settled(): void };
+  reconcile: { ambiguous(): void; settled(): void; cancel(): void };
 }
 
 export interface SessionsRefresher {
@@ -57,6 +57,12 @@ export function createSessionsRefresher(t: RefreshTarget): SessionsRefresher {
     // IDs); another refresh is then scheduled, and so on until a snapshot is unambiguous.
     let ambiguous: boolean | null = null;
     const replaced = () => request !== ctrl || ctrl.signal.aborted;
+    // R19: a server that refused the token gets no more refreshes until the user signs in again.
+    const signInNeeded = () => {
+      ambiguous = null;
+      t.reconcile.cancel();
+      t.setAuthNeeded(true);
+    };
     try {
       const snapshot = await t.fetchSessions(ctrl.signal);
       if (replaced()) return;
@@ -81,7 +87,7 @@ export function createSessionsRefresher(t: RefreshTarget): SessionsRefresher {
       // Null: a newer selection or refresh replaced this load; its answer is dropped.
       if (!view || replaced()) return;
       if (view.status === "unauthorized") {
-        t.setAuthNeeded(true);
+        signInNeeded();
         return;
       }
       if (view.status === "error") {
@@ -94,7 +100,7 @@ export function createSessionsRefresher(t: RefreshTarget): SessionsRefresher {
     } catch (err) {
       if (ctrl.signal.aborted) return;
       if (err instanceof UnauthorizedError) {
-        t.setAuthNeeded(true);
+        signInNeeded();
         return;
       }
       // Keep the last good data on screen and say what failed.

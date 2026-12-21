@@ -59,7 +59,11 @@ function screen() {
     setRefreshing: (on) => void (state.refreshing = on),
     setLoaded: () => void (state.loaded = true),
     setUpdated: () => void state.updates++,
-    reconcile: { ambiguous: () => void state.reconciled.push("ambiguous"), settled: () => void state.reconciled.push("settled") },
+    reconcile: {
+      ambiguous: () => void state.reconciled.push("ambiguous"),
+      settled: () => void state.reconciled.push("settled"),
+      cancel: () => void state.reconciled.push("cancel"),
+    },
   };
   return { state, sessionsCalls, turnsCalls, refresher: createSessionsRefresher(target) };
 }
@@ -188,5 +192,33 @@ describe("the refresh keeps doing what it did", () => {
     expect(state.sessions.map((s) => s.id)).toEqual(["S1"]);
     turnsCalls[1].answer.resolve(ready("S1", []));
     await again;
+  });
+});
+
+/*
+ * Neon R19: a refresh whose session list overlapped a live event ambiguously scheduled one more
+ * refresh even when its turns came back HTTP 401 (kvdiff restarted with a new token), sending it
+ * into the server that had just refused, and a 401 left a reconciliation scheduled earlier in
+ * place. A 401 now cancels any scheduled reconciliation and schedules none.
+ */
+describe("R19: HTTP 401 stops the reconciliation", () => {
+  it("an ambiguous snapshot whose turns are refused schedules no follow-up", async () => {
+    const { state, sessionsCalls, turnsCalls, refresher } = screen();
+    const run = refresher.refresh(true);
+    refresher.noteLive(session("S9", 3));
+    sessionsCalls[0].resolve([session("S1")]);
+    await settle();
+    turnsCalls[0].answer.resolve({ sessionId: "S9", turns: [], status: "unauthorized", error: null });
+    await run;
+    expect(state.authNeeded).toBe(true);
+    expect(state.reconciled).toEqual(["cancel"]);
+  });
+
+  it("a refused session list cancels a scheduled reconciliation", async () => {
+    const { state, sessionsCalls, refresher } = screen();
+    const run = refresher.refresh(true);
+    sessionsCalls[0].reject(new UnauthorizedError());
+    await run;
+    expect(state.reconciled).toEqual(["cancel"]);
   });
 });
