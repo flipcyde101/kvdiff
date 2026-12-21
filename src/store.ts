@@ -2594,7 +2594,8 @@ function hydrateTurnSummary(row: RawTurnSummaryRow): TurnSummary {
     statusCode: Number(row.status_code),
     latencyMs: Number(row.latency_ms),
     healed: row.healed === 1,
-    healChanges: JSON.parse(row.heal_changes_json) as string[],
+    // A record the fingerprint pass reads as missing is no record here either (Neon U10).
+    healChanges: parseHealChanges(row.heal_changes_json) ?? [],
     usage: JSON.parse(row.usage_json) as TokenUsage,
     costUsd: isCostAvailable(costStatus) ? Number(row.cost_usd) : null,
     costStatus,
