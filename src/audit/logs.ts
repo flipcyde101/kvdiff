@@ -355,9 +355,13 @@ function evidenceConflicts(
   return false;
 }
 
-/** A counter a log reported below zero: no count, and no measurement of the request (R14). */
-function negativeCounter(...values: unknown[]): boolean {
-  return values.some((v) => typeof v === "number" && v < 0);
+/**
+ * A counter a log reported below zero or not finite (JSON's 1e309 parses as Infinity): no count, and
+ * no measurement of the request (R14, Neon T06). Checked on the raw values, before optNum() turns a
+ * non-finite one into a missing counter.
+ */
+function invalidCounter(...values: unknown[]): boolean {
+  return values.some((v) => typeof v === "number" && (!Number.isFinite(v) || v < 0));
 }
 
 /** Where a request without enough cache counters sat in its stream (it bounds the comparisons around it). */
@@ -614,7 +618,7 @@ function parseClaudeFile(out: SourceRows, scan: ScanState, logFile: LogFile): vo
       const w1 = optNum(cc.ephemeral_1h_input_tokens);
       const aggregate = optNum(usage.cache_creation_input_tokens);
       const writeMeasured = aggregate !== undefined || (w5 !== undefined && w1 !== undefined);
-      if (negativeCounter(usage.input_tokens, usage.cache_read_input_tokens, aggregate, w5, w1, usage.output_tokens)) {
+      if (invalidCounter(usage.input_tokens, usage.cache_read_input_tokens, usage.cache_creation_input_tokens, cc.ephemeral_5m_input_tokens, cc.ephemeral_1h_input_tokens, usage.output_tokens)) {
         putUnmeasured(out, dedupeKey, { timestampMs: ts, streamKey, model, contradictory: true }, false);
         continue;
       }
@@ -714,7 +718,7 @@ function parseCodexFile(out: SourceRows, scan: ScanState, logFile: LogFile): voi
       // whatever the reads were (T03): checked before a copy without reads is taken as sparse.
       const reportedWrites = optNum(last.cache_write_input_tokens);
       if (
-        negativeCounter(last.input_tokens, last.cached_input_tokens, last.cache_write_input_tokens, last.output_tokens) ||
+        invalidCounter(last.input_tokens, last.cached_input_tokens, last.cache_write_input_tokens, last.output_tokens) ||
         (reportedWrites !== undefined && reportedWrites > prompt)
       ) {
         putUnmeasured(out, dedupeKey, { timestampMs: ts, streamKey: file, model: currentModel, contradictory: true }, true);
