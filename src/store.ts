@@ -447,10 +447,11 @@ function retiredCompactionLoss(d: Partial<CacheDiagnosis>): boolean {
   if (d.kind === "COMPACTED") return c.keptPrefixEmpty === true;
   if (c.confidence !== "possible" || !Array.isArray(c.evidenceGaps)) return false;
   const agentsOwn = c.evidenceGaps.every((g) => g === RETIRED_GAP || CONTINUITY_GAPS.has(g as string));
-  if (d.kind === "HISTORY_MUTATED") return agentsOwn;
+  // A possible-predecessor note sits on a turn compared with its own baseline, so its comparison
+  // stands, a break (Neon U05) as much as a hit.
+  if (d.kind === "HISTORY_MUTATED") return agentsOwn && c.predecessorTurnIndex === undefined;
   // A possible compaction recorded as a hit with a measured $0 (the healthy-hit exception this build
-  // retired, Astra B10-03). A possible-predecessor note sits on a turn compared with its own
-  // baseline, so its hit stands; an unknown loss is already this build's form.
+  // retired, Astra B10-03); an unknown loss is already this build's form.
   return d.kind === "NONE" && agentsOwn && c.predecessorTurnIndex === undefined && typeof d.wastedUsd === "number";
 }
 
