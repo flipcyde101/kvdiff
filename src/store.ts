@@ -82,6 +82,8 @@ const ANCESTRY_MAX_PAGES = 32;
  * up exactly as a 0.1.x upgrade leaves them.
  */
 const SCHEMA_VERSION = 11;
+/** A row that still holds its request body (plain or compressed). */
+const HAS_STORED_BODY = "(length(raw_request_body) > 0 OR COALESCE(length(raw_request_body_gz), 0) > 0)";
 /**
  * Cost and measurement semantics a row was written with (cost_version), versioned apart from the
  * fingerprint: the current dated rate table, failed generations unmeasured, losses only with token
@@ -734,12 +736,14 @@ export class KvStore {
       // on a row healed for another reason (Neon S12, Astra B8-03).
       // Collapsed chain (see SCHEMA_VERSION): every row a development build settled is re-evaluated
       // from its stored data by the passes below, like a 0.1.x row.
-      // A schema-10 database is the one exception: every bodyless row it settled (fp_version 0) already
-      // has this build's key form, which a second pass cannot reproduce (a hashed key is dropped, see
+      // A schema-10 database is the one exception: every bodyless row it settled already has this
+      // build's key form, which a second pass cannot reproduce (a hashed key is dropped, see
       // storedKeyId), so only those whose key that build kept as written are taken again (Neon T01).
+      // A bodyless row is one with no stored body, whatever its fp_version: --no-store-body and a
+      // prune leave that build's own version (6) on it, not 0 (Neon U04).
       this.db.exec(
         version === 10
-          ? `UPDATE turns SET fp_version = NULL WHERE fp_version IS NOT NULL AND (fp_version <> 0 OR explicit_key LIKE '${UNPROVEN_KEY_PREFIX}%');
+          ? `UPDATE turns SET fp_version = NULL WHERE fp_version IS NOT NULL AND (${HAS_STORED_BODY} OR explicit_key LIKE '${UNPROVEN_KEY_PREFIX}%');
              UPDATE turns SET cost_version = NULL WHERE cost_version IS NOT NULL;`
           : "UPDATE turns SET fp_version = NULL, cost_version = NULL WHERE fp_version IS NOT NULL OR cost_version IS NOT NULL;"
       );
