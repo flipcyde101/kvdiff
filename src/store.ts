@@ -636,6 +636,8 @@ export class KvStore {
         ON turns (session_id, provider, system_hash, ${STARTED} DESC, id DESC);
       CREATE INDEX IF NOT EXISTS idx_turns_session_explicit_key
         ON turns (session_id, explicit_key, turn_index DESC);
+      CREATE INDEX IF NOT EXISTS idx_turns_session_first_user_count
+        ON turns (session_id, first_user_hash, explicit_key, message_count);
       CREATE INDEX IF NOT EXISTS idx_turns_session_response_id
         ON turns (session_id, response_id);
     `);
@@ -1684,9 +1686,9 @@ export class KvStore {
 
 
     if (fp.firstUserHash) {
-      // Newest first, a page at a time (R10). The search stops early only when the newest candidate is
-      // a proven ancestor with no other candidate sharing its start (nothing older can change the
-      // choice, see chooseAncestor); otherwise every candidate is read, since an older one can be a
+      // Newest first, a page at a time (R10). The search stops early only when a proven ancestor read
+      // so far is as long as any unread candidate can be (nothing older can change the choice, see
+      // chooseAncestor, Neon V02); otherwise every candidate is read, since an older one can be a
       // longer ancestor or a closer edit. The search is bounded: one that ends at the bound gives no
       // comparison at all (searchTruncated), never a claim that none exists.
       const page = this.db.prepare(`
@@ -1706,6 +1708,37 @@ export class KvStore {
           history_hashes: r.history_hashes,
           started: Number(r.started),
         }));
+      // Neon V02: an unread (older) candidate that could hold a longer history than `length`. Only
+      // such a turn can be a longer ancestor or share more than `length` messages with this request.
+      const longerUnread = (length: number): boolean => {
+        if (cursor === null) return true;
+        const after = `AND (${STARTED} < ? OR (${STARTED} = ? AND id < ?))`;
+        const at = [cursor.started, cursor.started, cursor.id];
+        if (fp.history?.kind === "prompt") {
+          // A raw-text prompt's stored length is in its proof (p1:<length>:<hash>).
+          return Boolean(
+            this.db
+              .prepare(`SELECT 1 AS hit FROM turns WHERE session_id = ? AND first_user_hash = ? AND explicit_key IS ? ${filters} ${after}
+                  AND history_hashes LIKE 'p1:%' AND CAST(substr(history_hashes, 4) AS INTEGER) > ? LIMIT 1`)
+              .get(sessionId, fp.firstUserHash, fp.explicitKey, provider, ...startParams, ...at, length)
+          );
+        }
+        // A message history holds one hash per message, so its length is the turn's message count.
+        return Boolean(
+          this.db
+            .prepare(`SELECT 1 AS hit FROM turns WHERE session_id = ? AND first_user_hash = ? AND explicit_key IS ?
+                AND message_count > ? AND message_count <= ? ${filters} ${after} LIMIT 1`)
+            .get(sessionId, fp.firstUserHash, fp.explicitKey, length, fp.messageCount, provider, ...startParams, ...at)
+        );
+      };
+      // The candidates read decide the choice: a proven ancestor among them is as long as any unread
+      // turn can be (chooseAncestor prefers the longest, and the newest of equal ones, which is read).
+      let best: number | null = null;
+      const decided = (rows: AncestryCandidate[]): boolean => {
+        const longest = longestAncestor(rows, fp);
+        if (longest !== null && (best === null || longest > best)) best = longest;
+        return best !== null && !longerUnread(best);
+      };
       for (let pages = 0; ; pages++) {
         if (pages === ANCESTRY_MAX_PAGES) {
           // At the bound, one more read tells an exhausted search from a truncated one (R10).
@@ -1715,9 +1748,9 @@ export class KvStore {
         const rows = readPage();
         candidates.push(...rows);
         if (rows.length < ANCESTRY_CANDIDATES) break;
-        if (newestDecides(candidates, fp)) break;
         const last: AncestryCandidate = rows[rows.length - 1];
         cursor = { started: Number(last.started), id: last.id };
+        if (decided(rows)) break;
       }
       const chosen = candidates.length > 0 ? chooseAncestor(candidates, fp) : null;
       // A compaction keeps the opener (Codex keeps its context items) but is longer before than after,
@@ -1734,9 +1767,9 @@ export class KvStore {
       }
       if (candidates.length > 0) {
         // Behind a truncated search the turns read are not all the candidates: an unseen stronger
-        // ancestor or closer edit may exist, so nothing read is a reliable comparison unless the
-        // newest candidate decides it on its own (R10).
-        if (chosen === null || (truncated && !newestDecides(candidates, fp))) {
+        // ancestor or closer edit may exist, so nothing read is a reliable comparison (R10). A search
+        // the candidates read had decided stopped before the bound and is not truncated.
+        if (chosen === null || truncated) {
           return {
             turn: null, unreliableCandidates: candidates.length, compactionCandidate, possiblePredecessor,
             ...(possibleUnproven ? { possibleUnproven } : {}), searchTruncated: truncated,
@@ -2737,10 +2770,10 @@ function hydrateTurnSummary(row: RawTurnSummaryRow): TurnSummary {
 
 /**
  * Among the earlier turns that share this request's opener (newest first), the baseline and how it
- * relates to the request (see BaselineRelation):
- * - the newest, when it is a proven ancestor (its stored history is a prefix of this request) and no
- *   other candidate started at the same time: ancestor;
- * - else a turn that shares more leading messages with this request than the longest proven
+ * relates to the request (see BaselineRelation). A proven ancestor's stored history is a prefix of
+ * this request's; a newer, shorter one (a concurrent subagent's turn with the same opener) never
+ * beats a longer one (Neon V02):
+ * - a turn that shares more leading messages with this request than the longest proven
  *   ancestor holds, when exactly one such turn, or one chain of them, shares the most: edited (an
  *   inferred edit; a concurrent branch would look the same);
  * - else the longest proven ancestor: ancestor;
@@ -2757,13 +2790,14 @@ interface AncestryCandidate {
   started?: number;
 }
 
-/**
- * The newest candidate is a proven ancestor and no other candidate shares its start: it is the
- * comparison whatever older candidates hold (a tie is no proof of which request came later, M6).
- */
-function newestDecides(candidates: AncestryCandidate[], fp: ConversationFingerprint): boolean {
-  if (candidates.length === 0 || !compareHistory(candidates[0].history_hashes, fp.history)?.ancestor) return false;
-  return candidates.length === 1 || candidates[1].started === undefined || candidates[1].started !== candidates[0].started;
+/** The length of the longest proven ancestor among the candidates, or null when none is proven. */
+function longestAncestor(candidates: AncestryCandidate[], fp: ConversationFingerprint): number | null {
+  let best: number | null = null;
+  for (const c of candidates) {
+    const cmp = compareHistory(c.history_hashes, fp.history);
+    if (cmp?.ancestor && (best === null || cmp.length > best)) best = cmp.length;
+  }
+  return best;
 }
 
 function chooseAncestor(candidates: AncestryCandidate[], fp: ConversationFingerprint): { id: number; relation: BaselineRelation } | null {
@@ -2772,7 +2806,6 @@ function chooseAncestor(candidates: AncestryCandidate[], fp: ConversationFingerp
     const only = compared[0];
     return { id: only.id, relation: only.cmp?.ancestor ? "ancestor" : only.cmp ? "edited" : "unproven" };
   }
-  if (newestDecides(candidates, fp)) return { id: compared[0].id, relation: "ancestor" };
   const known = compared.filter((c) => c.cmp !== null);
   if (known.length === 0) return { id: compared[0].id, relation: "unproven" };
   const ancestors = known.filter((c) => c.cmp!.ancestor);
