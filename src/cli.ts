@@ -812,7 +812,7 @@ export function formatNotBreakLines(report: SessionReportPayload): string[] {
   const incomplete = report.turns.filter(isIncompleteGeneration).length;
   if (incomplete > 0) {
     lines.push(
-      `  ${incomplete} incomplete ${incomplete === 1 ? "generation" : "generations"} (provider error or unfinished stream; usage can be partial, not counted as breaks)`
+      `  ${incomplete} incomplete ${incomplete === 1 ? "generation" : "generations"} (provider error or unfinished generation; usage can be partial, not counted as breaks)`
     );
   }
   return lines;
