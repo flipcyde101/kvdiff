@@ -1,5 +1,5 @@
 import type { TokenUsage, UsageConflict } from "../types.js";
-import { errorLabel, isCount, type StreamOutcome, type UsageAccumulator } from "./anthropic.js";
+import { errorLabel, isCount, isInvalidCount, type StreamOutcome, type UsageAccumulator } from "./anthropic.js";
 
 function asRecord(v: unknown): Record<string, unknown> | null {
   return v !== null && typeof v === "object" && !Array.isArray(v)
@@ -58,6 +58,10 @@ export function createGeminiUsageAccumulator(): UsageAccumulator {
   let sawThoughts = false;
   let sawPrompt = false;
   let sawCandidates = false;
+  // Neon V04: a counter Gemini sent invalid, at any point of the response.
+  let badPrompt = false;
+  let badCacheRead = false;
+  let badOutput = false;
   let terminal = false;
   let providerError: string | null = null;
 
@@ -80,6 +84,13 @@ export function createGeminiUsageAccumulator(): UsageAccumulator {
     inspectOutcome(obj);
     const meta = asRecord(obj.usageMetadata);
     if (!meta) return;
+    if (isInvalidCount(meta.promptTokenCount)) badPrompt = true;
+    if (isInvalidCount(meta.cachedContentTokenCount)) badCacheRead = true;
+    // Output is read from the candidates and thoughts counts, or what the total leaves over the
+    // prompt and the tool-use prompt: an invalid one of them leaves it unknown.
+    for (const k of ["candidatesTokenCount", "thoughtsTokenCount", "toolUsePromptTokenCount", "totalTokenCount"]) {
+      if (isInvalidCount(meta[k])) badOutput = true;
+    }
     if (isFiniteNum(meta.promptTokenCount)) {
       sawPrompt = true;
       totalPrompt = Math.max(totalPrompt, meta.promptTokenCount);
@@ -144,15 +155,17 @@ export function createGeminiUsageAccumulator(): UsageAccumulator {
       }
       // Thoughts alone with no total: the candidates part is unknown, so output stays unreported.
       // Gemini omits cachedContentTokenCount when nothing came from cache, so a reported prompt
-      // also reports the cache read; there is no separate cache-write counter.
-      const reported = { prompt: sawPrompt, cacheRead: sawPrompt, cacheWrite: true, output: sawOutput };
+      // also reports the cache read, unless it sent an invalid one (Neon V04); there is no separate
+      // cache-write counter.
+      const promptOk = sawPrompt && !badPrompt;
+      const reported = { prompt: promptOk, cacheRead: promptOk && !badCacheRead, cacheWrite: true, output: sawOutput && !badOutput };
       const result: TokenUsage = {
         inputTokens,
         cacheReadTokens: cacheRead,
         cacheWriteTokens: 0,
         outputTokens,
         totalPromptTokens: totalPrompt,
-        usageAvailable: sawPrompt,
+        usageAvailable: reported.prompt && reported.cacheRead,
         reported,
       };
       if (sawThoughts) result.reasoningTokens = thoughtsTokens;

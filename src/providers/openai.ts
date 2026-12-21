@@ -1,5 +1,5 @@
 import type { TokenUsage } from "../types.js";
-import { errorLabel, isCount, type StreamOutcome, type UsageAccumulator } from "./anthropic.js";
+import { errorLabel, isCount, isInvalidCount, type StreamOutcome, type UsageAccumulator } from "./anthropic.js";
 
 function asRecord(v: unknown): Record<string, unknown> | null {
   return v !== null && typeof v === "object" && !Array.isArray(v)
@@ -34,6 +34,11 @@ export function createOpenAiUsageAccumulator(): UsageAccumulator {
   let sawPrompt = false;
   let sawCacheRead = false;
   let sawOutput = false;
+  // Neon V04: a counter the provider sent invalid, at any point of the response.
+  let badPrompt = false;
+  let badCacheRead = false;
+  let badCacheWrite = false;
+  let badOutput = false;
   let terminal = false;
   /** The chat/completions [DONE] sentinel arrived (see outcome()). */
   let done = false;
@@ -84,24 +89,29 @@ export function createOpenAiUsageAccumulator(): UsageAccumulator {
     const timings = asRecord(obj.timings);
 
     if (usage) {
+      // Neon V04: an invalid alias is not masked by a valid one, and the latest valid value counts,
+      // a 0 included (the final chunk of a stream is the provider's own total).
+      if (isInvalidCount(usage.prompt_tokens) || isInvalidCount(usage.input_tokens)) badPrompt = true;
       if (isFiniteNum(usage.prompt_tokens) || isFiniteNum(usage.input_tokens)) {
         sawPrompt = true;
-        const prompt = num(usage.prompt_tokens) || num(usage.input_tokens);
-        if (prompt > 0) totalPrompt = prompt;
+        totalPrompt = isFiniteNum(usage.prompt_tokens) ? usage.prompt_tokens : num(usage.input_tokens);
       }
 
+      if (isInvalidCount(usage.completion_tokens) || isInvalidCount(usage.output_tokens)) badOutput = true;
       if (isFiniteNum(usage.completion_tokens) || isFiniteNum(usage.output_tokens)) {
         sawOutput = true;
-        const out = num(usage.completion_tokens) || num(usage.output_tokens);
-        if (out > 0) outputTokens = Math.max(outputTokens, out);
+        const out = isFiniteNum(usage.completion_tokens) ? usage.completion_tokens : num(usage.output_tokens);
+        outputTokens = Math.max(outputTokens, out);
       }
 
       const promptDetails = asRecord(usage.prompt_tokens_details) ?? asRecord(usage.input_tokens_details);
+      if (promptDetails && isInvalidCount(promptDetails.cached_tokens)) badCacheRead = true;
       if (promptDetails && isFiniteNum(promptDetails.cached_tokens)) {
         sawCacheRead = true;
-        if (promptDetails.cached_tokens > 0) cacheRead = promptDetails.cached_tokens;
+        cacheRead = promptDetails.cached_tokens;
       }
       // An explicit cache-write count (part of the prompt tokens), where the usage carries one.
+      if (isInvalidCount(promptDetails?.cache_write_tokens) || isInvalidCount(usage.cache_write_input_tokens)) badCacheWrite = true;
       const writeCount = isFiniteNum(promptDetails?.cache_write_tokens)
         ? promptDetails?.cache_write_tokens
         : usage.cache_write_input_tokens;
@@ -120,6 +130,9 @@ export function createOpenAiUsageAccumulator(): UsageAccumulator {
       // llama.cpp: prompt_n tokens were evaluated (not cached) in prompt_ms milliseconds;
       // cache_n tokens were reused from the KV cache.
       if (isFiniteNum(timings.prompt_ms)) promptMs = timings.prompt_ms;
+      if (isInvalidCount(timings.prompt_n)) badPrompt = true;
+      if (isInvalidCount(timings.cache_n)) badCacheRead = true;
+      if (isInvalidCount(timings.predicted_n)) badOutput = true;
       if (isFiniteNum(timings.prompt_n)) promptEvalTokens = timings.prompt_n;
       if (isFiniteNum(timings.cache_n)) {
         sawCacheRead = true;
@@ -164,17 +177,23 @@ export function createOpenAiUsageAccumulator(): UsageAccumulator {
       const inputTokens = Math.max(0, totalPrompt - cacheRead - writes);
       // Without a write count, writes are inside the prompt tokens (implied, never a gap); a model
       // with a write premium is then priced with CACHE_WRITE_UNREPORTED (see estimateCost).
-      const reported = { prompt: sawPrompt, cacheRead: sawCacheRead, cacheWrite: true, output: sawOutput };
+      // An invalid write count is neither a count nor a sign that writes are implied (Neon V04).
+      const reported = {
+        prompt: sawPrompt && !badPrompt,
+        cacheRead: sawCacheRead && !badCacheRead,
+        cacheWrite: !badCacheWrite,
+        output: sawOutput && !badOutput,
+      };
       const result: TokenUsage = {
         inputTokens,
         cacheReadTokens: cacheRead,
         cacheWriteTokens: writes,
         outputTokens,
         totalPromptTokens: totalPrompt,
-        usageAvailable: reported.prompt && reported.cacheRead,
+        usageAvailable: reported.prompt && reported.cacheRead && reported.cacheWrite,
         reported,
       };
-      if (!sawCacheWrite) result.cacheWriteImplied = true;
+      if (!sawCacheWrite && !badCacheWrite) result.cacheWriteImplied = true;
       // An explicit write count larger than the prompt left after reads cannot all be writes, and
       // which counter is wrong is unknown: keep both values, and treat the write counter as
       // unreported so neither the price nor the cache measurement is stated as exact (R11).

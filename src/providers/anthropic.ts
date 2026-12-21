@@ -61,6 +61,15 @@ export function isCount(v: unknown): v is number {
   return typeof v === "number" && Number.isFinite(v) && v >= 0;
 }
 
+/**
+ * A counter the provider sent that is no count (see isCount); `null` and an absent member are
+ * simply unreported. Neon V04: such a value makes its measurement unknown for the whole response,
+ * whatever a neighbouring alias, bucket or another stream chunk says, never the earlier value.
+ */
+export function isInvalidCount(v: unknown): boolean {
+  return v !== undefined && v !== null && !isCount(v);
+}
+
 export function createAnthropicUsageAccumulator(): UsageAccumulator {
   let inputTokens = 0;
   let cacheReadTokens = 0;
@@ -75,11 +84,28 @@ export function createAnthropicUsageAccumulator(): UsageAccumulator {
   let saw5m = false;
   let saw1h = false;
   let sawOutput = false;
+  // Neon V04: a counter the provider sent invalid, at any point of the response.
+  let badInput = false;
+  let badCacheRead = false;
+  let badCacheWrite = false;
+  let badOutput = false;
   let terminal = false;
   let providerError: string | null = null;
 
   const applyUsage = (u: AnthropicUsageShape | null | undefined): void => {
     if (!u) return;
+    if (isInvalidCount(u.input_tokens)) badInput = true;
+    if (isInvalidCount(u.cache_read_input_tokens)) badCacheRead = true;
+    if (isInvalidCount(u.output_tokens)) badOutput = true;
+    // The write count and its TTL split are one measurement: an invalid bucket leaves the split,
+    // and with it the price of the writes, unknown even beside a valid aggregate.
+    const rawCc = asRecord(u.cache_creation);
+    if (
+      isInvalidCount(u.cache_creation_input_tokens) ||
+      (rawCc && (isInvalidCount(rawCc.ephemeral_5m_input_tokens) || isInvalidCount(rawCc.ephemeral_1h_input_tokens)))
+    ) {
+      badCacheWrite = true;
+    }
     if (isCount(u.input_tokens)) {
       inputTokens = u.input_tokens;
       sawInput = true;
@@ -142,15 +168,20 @@ export function createAnthropicUsageAccumulator(): UsageAccumulator {
     },
     finish(): TokenUsage {
       // The prompt is input + cache reads + cache writes; the cache is measured only when all three were reported.
-      const sawCacheWrite = sawWriteAggregate || (saw5m && saw1h);
-      const reported = { prompt: sawInput, cacheRead: sawCacheRead, cacheWrite: sawCacheWrite, output: sawOutput };
+      const sawCacheWrite = (sawWriteAggregate || (saw5m && saw1h)) && !badCacheWrite;
+      const reported = {
+        prompt: sawInput && !badInput,
+        cacheRead: sawCacheRead && !badCacheRead,
+        cacheWrite: sawCacheWrite,
+        output: sawOutput && !badOutput,
+      };
       const result: TokenUsage = {
         inputTokens,
         cacheReadTokens,
         cacheWriteTokens,
         outputTokens,
         totalPromptTokens: inputTokens + cacheReadTokens + cacheWriteTokens,
-        usageAvailable: sawInput && sawCacheRead && sawCacheWrite,
+        usageAvailable: reported.prompt && reported.cacheRead && reported.cacheWrite,
         reported,
       };
       if (cacheWrite5mTokens !== undefined) result.cacheWrite5mTokens = cacheWrite5mTokens;
