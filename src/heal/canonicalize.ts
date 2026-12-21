@@ -1432,9 +1432,10 @@ function timestampEdits(
   baselineBody: string,
   forwardedTools: Buffer | null
 ): ByteEdit[] {
-  // N34: the baseline is read on its own. One that cannot be read safely (a duplicate key inside
-  // a system block throws) gives no pin; it must not stop the other transformations of the
-  // current request, which is read outside this guard.
+  // N34: the baseline is read on its own. One whose root cannot be read (not JSON, or a reader that
+  // throws) gives no pin at all; it must not stop the other transformations of the current request,
+  // which is read outside this guard. A later malformed block (one naming a key twice) does not throw
+  // here: the prefix walk ends at it and keeps the eligible pins before it (Neon U13, Astra 12A01).
   let base: Buffer;
   let baseBlocks: SystemBlock[];
   try {
