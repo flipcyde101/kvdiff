@@ -134,6 +134,7 @@ All notable changes to kvdiff are recorded here. The format follows [Keep a Chan
 - The live UI keeps the sign-in notice when a refresh answered with HTTP 401 (kvdiff restarted) lands in the same instant a session chosen by hand finishes loading from the old server. The selection now checks that nothing cancelled or replaced its load before it shows the turns; before, it cleared the notice and showed the pre-restart turns.
 - Upgrading a schema-10 or schema-11 database keeps the fingerprint of a body-less turn on its own `unproven-key:<turn>` partition (a healed turn whose key origin is unknown), as it keeps every other body-less turn of that build. It used to lose its history hashes. From schema 10, a client key that build stored as written is still hashed.
 - Wrap mode's `--fail-on-compaction` reads the session summary and its turns in one database snapshot, so the turns it checks for possible compactions are exactly the turns the summary counts, even while another process records or prunes turns.
+- An option the command does not read is now an error (exit 1), as `--help` already said, instead of being silently ignored: for example `kvdiff --demo --db ./my.db` (the demo is in memory), `--heal-cache-key`, `--heal-timestamps` or `--no-store-body` with `--demo`, proxy options with `sessions`, `report` or `prune`, `--db` with `audit-logs`, and `--json` with `serve`, `ui` or wrap mode.
 
 ### Known limitations
 

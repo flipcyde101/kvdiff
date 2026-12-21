@@ -251,7 +251,8 @@ Usage:
   kvdiff --demo [options]         Launch pre-baked 17-turn Claude+MCP & Antigravity/Gemini demo
 
   One command per run. Anything kvdiff would not use is an error (exit 1), never ignored: a command
-  to wrap that is not after "--", an empty "--", a second session id, a CI gate outside wrap mode.
+  to wrap that is not after "--", an empty "--", a second session id, a CI gate outside wrap mode,
+  an option the command does not read (--demo --db, sessions --heal, serve --json).
   The session id of report may stand before or after its options.
 
 Options:
@@ -409,8 +410,11 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env):
   let demo = false;
   // Every word that is neither an option nor an option's value, in order (N05).
   const words: string[] = [];
+  // Every option given, for the per-command checks (Neon V22).
+  const given = new Set<string>();
   for (let i = 0; i < kvArgs.length; i++) {
     const arg = kvArgs[i];
+    if (arg.startsWith("--")) given.add(arg);
     if (arg === "-h" || arg === "--help") {
       parsed.mode = "help";
       return parsed;
@@ -523,6 +527,7 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env):
   validatePruneOptions(parsed, keepProvided);
   validateReportOptions(parsed, formatProvided);
   validateAuditLogsOptions(parsed);
+  validateModeOptions(parsed.mode, given);
 
   // Capture the child's current destinations before buildProxyEnv redirects it to
   // localhost. Explicit upstream flags retain priority; standalone serve/ui
@@ -648,6 +653,48 @@ function validateGateOptions(parsed: ParsedArgs): void {
   if (gates.length > 0) {
     throw new Error(`${gates.join(", ")} ${gates.length > 1 ? "apply" : "applies"} only to a wrapped command: kvdiff [options] -- <command...>`);
   }
+}
+
+/** Options of the proxy (serve, ui and wrap mode); --demo uses only --port, --host and --heal. */
+const PROXY_OPTIONS = [
+  "--port",
+  "--host",
+  "--heal",
+  "--heal-cache-key",
+  "--heal-timestamps",
+  "--no-store-body",
+  "--upstream-anthropic",
+  "--upstream-openai",
+  "--upstream-gemini",
+  "--upstream-local",
+  "--route-prefix",
+] as const;
+
+/** The proxy, storage and output options each command reads; the other commands' checks cover the rest. */
+const MODE_OPTIONS: Partial<Record<ParsedArgs["mode"], readonly string[]>> = {
+  serve: [...PROXY_OPTIONS, "--db"],
+  ui: [...PROXY_OPTIONS, "--db"],
+  wrap: [...PROXY_OPTIONS, "--db"],
+  demo: ["--port", "--host", "--heal"],
+  sessions: ["--db", "--json"],
+  report: ["--db", "--json"],
+  prune: ["--db", "--json"],
+  "audit-logs": ["--json"],
+};
+
+/**
+ * Neon V22: a proxy, storage or --json option the command does not read is an error, never
+ * silently ignored (--demo --db, sessions --heal, serve --json).
+ */
+function validateModeOptions(mode: ParsedArgs["mode"], given: ReadonlySet<string>): void {
+  const reads = MODE_OPTIONS[mode];
+  if (reads === undefined) return;
+  const unused = [...PROXY_OPTIONS, "--db", "--json"].filter((f) => given.has(f) && !reads.includes(f));
+  if (unused.length === 0) return;
+  const command = mode === "wrap" ? "kvdiff [options] -- <command...>" : mode === "demo" ? "kvdiff --demo" : `kvdiff ${mode}`;
+  throw new Error(
+    `"${command}" does not use ${unused.join(", ")}; remove ${unused.length > 1 ? "them" : "it"}. Run "kvdiff --help" for the options of each command.`
+  );
 }
 
 /** Reject prune option combinations that would otherwise be silently ignored or misread. */
