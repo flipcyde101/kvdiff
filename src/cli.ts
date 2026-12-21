@@ -131,7 +131,7 @@ export function latestAccessTokenFilePath(env: NodeJS.ProcessEnv = process.env):
   return join(kvdiffHome(env), "ui-token");
 }
 
-/** Test seams for long-running modes. Defaults: console.log and waiting for SIGINT/SIGTERM. */
+/** Test seams for long-running modes. Defaults: console.log and waiting for a shutdown signal. */
 export interface MainHooks {
   log?: (line: string) => void;
   untilShutdown?: () => Promise<void>;
@@ -195,11 +195,14 @@ function armShutdownSignals(): { received: Promise<NodeJS.Signals>; disarm: () =
   };
 }
 
-function waitForSignal(): Promise<void> {
-  return new Promise<void>((resolve) => {
-    process.once("SIGINT", resolve);
-    process.once("SIGTERM", resolve);
-  });
+/**
+ * How serve, ui and --demo wait to stop (R08): the test hook when given, else every shutdown
+ * signal, armed until `done()` after the cleanup, so a second signal cannot cut it short.
+ */
+function shutdownWaiter(hook: MainHooks["untilShutdown"]): { wait: () => Promise<unknown>; done: () => void } {
+  if (hook) return { wait: hook, done: () => {} };
+  const shutdown = armShutdownSignals();
+  return { wait: () => shutdown.received, done: shutdown.disarm };
 }
 
 export function parseDurationMs(raw: string): number {
@@ -1141,7 +1144,6 @@ export async function main(
   hooks: MainHooks = {}
 ): Promise<void> {
   const log = hooks.log ?? ((line: string) => console.log(line));
-  const untilShutdown = hooks.untilShutdown ?? waitForSignal;
   const isInteractive = hooks.isInteractive ?? defaultIsInteractive;
   let args: ParsedArgs;
   try {
@@ -1197,6 +1199,7 @@ export async function main(
 
   if (args.mode === "demo") {
     const store = new KvStore(":memory:");
+    let shutdown: ReturnType<typeof shutdownWaiter> | null = null;
     try {
       seedDemoSession(store);
       const proxy = await createProxyServer({
@@ -1212,18 +1215,21 @@ export async function main(
         log(`[kvdiff] Open that link to view the UI. Session API token for scripts: ${tokenFile}`);
         log(`[kvdiff] Seeded 17-turn Claude Code + MCP session (Turn 14 cache bust + Turn 15 --heal + Turn 17 /compact) & Antigravity/Gemini session.`);
         log(`[kvdiff] Press Ctrl+C to stop.`);
-        await untilShutdown();
+        shutdown = shutdownWaiter(hooks.untilShutdown);
+        await shutdown.wait();
       } finally {
         withdrawAccessToken(env, args.host, proxy.port, proxy.accessToken);
         await proxy.close();
       }
     } finally {
       store.close();
+      shutdown?.done();
     }
     return;
   }
 
   const store = new KvStore(args.dbPath);
+  let serveShutdown: ReturnType<typeof shutdownWaiter> | null = null;
   try {
     if (args.mode === "sessions") {
       const sessions = store.listSessions();
@@ -1326,7 +1332,8 @@ export async function main(
               (proxy.clientUrl === proxy.url ? "" : " (on this machine; from another one, use this machine's address)")
           );
         }
-        await untilShutdown();
+        serveShutdown = shutdownWaiter(hooks.untilShutdown);
+        await serveShutdown.wait();
       } finally {
         withdrawAccessToken(env, args.host, proxy.port, proxy.accessToken);
         await proxy.close();
@@ -1470,6 +1477,7 @@ export async function main(
     }
   } finally {
     store.close();
+    serveShutdown?.done();
   }
 }
 
