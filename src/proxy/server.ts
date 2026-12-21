@@ -35,6 +35,7 @@ import {
   tokensMatch,
   UNAUTHORIZED_MESSAGE,
 } from "./auth.js";
+import { validateUpstreamUrl } from "./upstream-url.js";
 
 const DEFAULT_MAX_REQUEST_BYTES = 32 * 1024 * 1024;
 /** How long close() waits for in-flight turn recordings before closing the listener. */
@@ -1370,6 +1371,15 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
   /** Drains pending recordings (bounded), then stops the listener. */
   close: (opts?: { drainTimeoutMs?: number }) => Promise<void>;
 }> {
+  // Neon V03: a blank local upstream used to count as none, sending local traffic to OpenAI.
+  for (const [source, url] of [
+    ["upstreamAnthropic", opts.upstreamAnthropic],
+    ["upstreamOpenAi", opts.upstreamOpenAi],
+    ["upstreamGemini", opts.upstreamGemini],
+    ["upstreamLocal", opts.upstreamLocal],
+  ] as const) {
+    if (url !== undefined) validateUpstreamUrl(source, url);
+  }
   const host = opts.host ?? "127.0.0.1";
   const accessToken = opts.accessToken ?? generateAccessToken();
   const allowedHostnames = buildAllowedHostnames(host);

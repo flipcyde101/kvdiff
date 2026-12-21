@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { KvStore } from "./store.js";
 import { createProxyServer, type DrainResult } from "./proxy/server.js";
 import { removeAccessTokenFile, writeAccessTokenFile } from "./proxy/auth.js";
+import { validateUpstreamUrl } from "./proxy/upstream-url.js";
 import { seedDemoSession } from "./demo/fixture.js";
 import { runWrappedCommand } from "./launcher/spawn.js";
 import { formatExitSummary, formatTurnLine } from "./launcher/hud.js";
@@ -297,6 +298,8 @@ Options:
   --upstream-openai <url>         Override OpenAI API base URL
   --upstream-gemini <url>         Override Google Gemini / Antigravity API base URL
   --upstream-local <url>          Route OpenAI-compatible traffic to local llama.cpp/vLLM
+                                  Each --upstream-* value must be an http:// or https:// URL with a
+                                  host; a blank or malformed one is an error (exit 1), never ignored
   --route-prefix <path>           Path clients put before provider routes (e.g. /gw for /gw/v1/messages);
                                   only exact generation routes are recorded, everything else streams through
   -v, --version                   Show version
@@ -475,13 +478,13 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env):
     } else if (arg === "--db") {
       parsed.dbPath = requireValue("--db", ++i);
     } else if (arg === "--upstream-anthropic") {
-      parsed.upstreamAnthropic = requireValue("--upstream-anthropic", ++i);
+      parsed.upstreamAnthropic = validateUpstreamUrl("--upstream-anthropic", requireValue("--upstream-anthropic", ++i));
     } else if (arg === "--upstream-openai") {
-      parsed.upstreamOpenAi = requireValue("--upstream-openai", ++i);
+      parsed.upstreamOpenAi = validateUpstreamUrl("--upstream-openai", requireValue("--upstream-openai", ++i));
     } else if (arg === "--upstream-gemini") {
-      parsed.upstreamGemini = requireValue("--upstream-gemini", ++i);
+      parsed.upstreamGemini = validateUpstreamUrl("--upstream-gemini", requireValue("--upstream-gemini", ++i));
     } else if (arg === "--upstream-local") {
-      parsed.upstreamLocal = requireValue("--upstream-local", ++i);
+      parsed.upstreamLocal = validateUpstreamUrl("--upstream-local", requireValue("--upstream-local", ++i));
     } else if (arg === "--route-prefix") {
       parsed.routePrefix = requireValue("--route-prefix", ++i);
     } else if (arg === "--format") {
@@ -521,15 +524,20 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env):
   // localhost. Explicit upstream flags retain priority; standalone serve/ui
   // keep their existing defaults.
   if (parsed.mode === "wrap") {
+    // An empty variable is no upstream, as before; one that is set must be a usable URL (Neon V03).
+    const inherited = (...names: string[]): string | undefined => {
+      const name = names.find((n) => env[n]);
+      return name === undefined ? undefined : validateUpstreamUrl(name, env[name]!);
+    };
     if (parsed.upstreamOpenAi === undefined) {
-      const inheritedOpenAi = env.OPENAI_BASE_URL || env.OPENAI_API_BASE;
+      const inheritedOpenAi = inherited("OPENAI_BASE_URL", "OPENAI_API_BASE");
       if (inheritedOpenAi) {
         parsed.upstreamOpenAi = inheritedOpenAi;
         parsed.upstreamOpenAiIsClientBase = true;
       }
     }
-    parsed.upstreamAnthropic ??= env.ANTHROPIC_BASE_URL || undefined;
-    parsed.upstreamGemini ??= env.GOOGLE_GEMINI_BASE_URL || env.GEMINI_API_BASE_URL || undefined;
+    parsed.upstreamAnthropic ??= inherited("ANTHROPIC_BASE_URL");
+    parsed.upstreamGemini ??= inherited("GOOGLE_GEMINI_BASE_URL", "GEMINI_API_BASE_URL");
   }
 
   return parsed;

@@ -107,6 +107,11 @@ used for the Gemini upstream. If it is unset or empty, `GEMINI_API_BASE_URL`
 is used instead. `--upstream-gemini <url>` takes priority over either
 environment variable. Query parameters embedded in upstream base URLs are not
 currently preserved. Standalone `serve` and `ui` modes use explicit flags.
+Every `--upstream-*` value, and every base URL variable wrap mode reads, must
+be an `http://` or `https://` URL with a host. A blank flag (an unset
+`--upstream-local "$LOCAL_URL"`) or a malformed value such as `localhost:8080`
+stops kvdiff before it listens (exit 1); an empty environment variable is
+treated as unset.
 
 Or run as a persistent local proxy for Antigravity, Cursor, IDE plugins, or local `llama.cpp`/vLLM:
 
