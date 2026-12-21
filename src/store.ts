@@ -1416,6 +1416,10 @@ export class KvStore {
             summary: selection.searchTruncated
               ? `No reliable comparison: more than ${unreliableCandidates} earlier requests in this session start the same ` +
                 "conversation, the search stopped at its bound, and none of those read is a proven parent of this request."
+              : selection.parentMissing === true
+                ? "No reliable comparison: this request continues an earlier response (previous_response_id) that no " +
+                  "successful recorded turn of this session produced (it predates kvdiff, failed or was not recorded), so " +
+                  "its cache use is not compared and no loss is counted: a loss, if there was one, is unmeasured."
               : selection.openerSeenBefore === true
                 ? OPENER_SEEN_SUMMARY
                 : unreliableCandidates === 0
@@ -1537,6 +1541,8 @@ export class KvStore {
      * T04). Set when the opener search, which reads shorter turns only, found nothing.
      */
     openerSeenBefore?: boolean;
+    /** The request names a parent response (previous_response_id) no recorded turn produced (U08). */
+    parentMissing?: boolean;
   } {
     const startedBefore = opts.startedAtMs !== undefined ? `AND ${STARTED} < ?` : "";
     const startParams: number[] = opts.startedAtMs !== undefined ? [opts.startedAtMs] : [];
@@ -1572,7 +1578,10 @@ export class KvStore {
       const row = this.db
         .prepare(`SELECT id FROM turns WHERE session_id = ? AND response_id = ? ${eligible} ${order} LIMIT 1`)
         .get(sessionId, fp.previousResponseId, provider) as { id: number } | undefined;
-      return found(row ? byId(Number(row.id)) : null, "ancestor");
+      const parent = row ? byId(Number(row.id)) : null;
+      // Neon U08: a named parent no recorded turn produced leaves no reliable comparison, never a
+      // first turn: the request continues a conversation kvdiff cannot see.
+      return parent ? found(parent, "ancestor") : { ...found(null, "ancestor"), unreliableCandidates: 0, parentMissing: true };
     }
 
 
