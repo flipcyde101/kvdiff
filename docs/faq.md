@@ -37,11 +37,11 @@ kvdiff recognises the compacted request from its structure: the history got shor
 }
 ```
 
-**A possible compaction** is a note on a turn that keeps its own kind (`"confidence": "possible"`, `"expected": false`, `"recacheUsd": null`). Real prompts run about four bytes per token, so the proof above is rarely possible, and this is how a real compaction normally appears. No loss is counted unless the counts prove a miss:
+**A possible compaction** is a turn that keeps the compaction facts (`"confidence": "possible"`, `"expected": false`, `"recacheUsd": null`) without the proof above. Real prompts run about four bytes per token, so the proof is rarely possible, and this is how a real compaction normally appears. kvdiff counts no loss on a compaction, so a possible compaction's loss is not measured: it is shown as unknown, never as $0.
 
-- The counts cannot tell (`"prefixService": "unknown"`, `"evidenceGaps": []`), the usual outcome for a recognised compaction with a Claude Code session identity: the turn is a hit (`NONE`) whose loss is unknown (`wastedUsd: null`), because a loss on the unchanged part, if there was one, cannot be measured.
-- The counts prove a shortfall (`"prefixService": "short"`, `"evidenceGaps": ["prefix_not_served"]`): nothing was read from cache, or more tokens stayed uncached than the new messages can hold. This is an ordinary, counted miss that carries the note.
-- There is no conversation identity (`"evidenceGaps": ["baseline_not_proven"]`, `predecessorTurnIndex`): OpenAI/Codex, Gemini and local requests carry none, and a `prompt_cache_key` routes a cache without naming a conversation. The request keeps its ordinary result, usually a first turn with no reliable comparison, and the note names the turn it may have compacted. These compactions are never confirmed.
+- The counts cannot tell (`"prefixService": "unknown"`, `"evidenceGaps": []`), the usual outcome for a recognised compaction with a Claude Code session identity. The turn is kind `NONE` with `wastedUsd: null` and counts in the session's `wasteUnknownTurnCount`. A turn within the ordinary hit margin stays a hit with a measured $0.
+- The bound is unknown: the request carries context kvdiff cannot size (server tools, MCP servers, stored prompts, context caches, output schemas, OpenAI Chat `functions` or `web_search_options`, inline media or documents), or nothing was kept in front of the summary. The reads cannot confirm anything, so the turn is a possible compaction as above.
+- There is no conversation identity (`"evidenceGaps": ["baseline_not_proven"]`, `predecessorTurnIndex`): OpenAI/Codex, Gemini and local requests carry none, and a `prompt_cache_key` routes a cache without naming a conversation. The note names the turn the request may have compacted, it is not compared with that turn, and its loss is unknown too. These compactions are never confirmed.
 
 The UI tags such a turn "Possible compaction"; the terminal summary, `kvdiff report` and the share report list the turns.
 
