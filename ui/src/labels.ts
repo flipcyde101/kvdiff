@@ -499,7 +499,7 @@ function lossFigure(t: TurnSummary): string {
   const d = t.diagnosis;
   // A compaction's figure is its one-time re-cache: an upper bound when new items follow the summary.
   const bound = d.kind === "COMPACTED" && recacheIsUpperBound(d.compaction) ? UPPER_BOUND_PREFIX : "";
-  if (d.wastedUsd !== null && d.wastedUsd > 0) return `${bound}${formatUsd(d.wastedUsd)}`;
+  if (d.wastedUsd !== null && d.wastedUsd > 0) return `${bound}${bound ? formatUsdUpperBound(d.wastedUsd) : formatUsd(d.wastedUsd)}`;
   const tokens = d.wastedTokens ?? 0;
   if (tokens > 0) {
     const price = d.wastedUsd === null && t.costStatus !== "local" ? " · price unknown" : "";
@@ -512,6 +512,11 @@ function lossFigure(t: TurnSummary): string {
   // A possible compaction with no dollar figure: nothing was counted because a loss on the unchanged
   // part could not be measured, so its zero re-read count is not a measurement either.
   if (d.wastedUsd === null && possibleCompactionFacts(d) !== null) return "unknown";
+  // R10: neither is the zero re-read count of a turn whose loss is unknown for another reason: an
+  // incomplete generation, a turn with no reliable comparison, an unjudged compaction candidate.
+  if (d.wastedUsd === null && (isIncompleteTurn(t) || d.baselineUnreliable === true || d.compactionCandidateRejected?.reason === "not_judged")) {
+    return "unknown";
+  }
   if (d.wastedUsd === 0 || d.wastedTokens === 0) return "none";
   return "unknown";
 }
