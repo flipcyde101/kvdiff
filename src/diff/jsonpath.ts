@@ -31,7 +31,8 @@ export const MAX_JSON_DEPTH = 256;
  * A Gemini request's system instruction, read under both spellings (Neon U14). Which one the
  * provider reads when a body carries both is not said, so a null or empty one never hides the
  * other: with values under both, both are returned (camelCase first); with one, that one; with
- * neither, what the camelCase member holds if present, else the snake_case one (null or undefined).
+ * neither, undefined. JSON null is no instruction, as omitting it is (the API's proto3 JSON mapping
+ * reads null as unset), so the fingerprint, the section diff and the compaction check agree (Neon V20).
  */
 export function geminiSystemInstruction(obj: Record<string, unknown>): unknown {
   const camel = obj.systemInstruction;
@@ -39,15 +40,16 @@ export function geminiSystemInstruction(obj: Record<string, unknown>): unknown {
   const has = (v: unknown) => v !== undefined && v !== null;
   if (has(camel) && has(snake)) return [camel, snake];
   if (has(camel) || has(snake)) return has(camel) ? camel : snake;
-  return "systemInstruction" in obj ? camel : snake;
+  return undefined;
 }
 
-/** The members geminiSystemInstruction() reads: both spellings when both hold a value. */
+/**
+ * The members geminiSystemInstruction() reads: both spellings when both hold a value, else the one
+ * that does. With neither, an empty list (no instruction to compare).
+ */
 export function geminiSystemKeys(obj: Record<string, unknown>): string[] {
   const has = (v: unknown) => v !== undefined && v !== null;
-  const keys = ["systemInstruction", "system_instruction"].filter((k) => has(obj[k]));
-  if (keys.length > 0) return keys;
-  return ["systemInstruction" in obj ? "systemInstruction" : "system_instruction"];
+  return ["systemInstruction", "system_instruction"].filter((k) => has(obj[k]));
 }
 
 /**

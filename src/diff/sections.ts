@@ -144,10 +144,15 @@ function cacheSections(
     // Neon U14: a body naming the instruction both ways is compared under both spellings.
     const currSys = geminiSystemKeys(currObj);
     const prevSys = geminiSystemKeys(prevObj);
+    // Neon V20: an instruction on one side only is reported under the spelling that side used; null
+    // and omitted are both no instruction, so two requests without one have no system section.
+    const only = currSys[0] ?? prevSys[0];
     const system: Section[] =
       currSys.length > 1 || prevSys.length > 1
         ? (["systemInstruction", "system_instruction"] as const).map((k): Section => ({ type: "fixed", section: "system", path: [k] }))
-        : [{ type: "fixed", section: "system", path: [currSys[0]], prevPath: [prevSys[0]] }];
+        : only === undefined
+          ? []
+          : [{ type: "fixed", section: "system", path: [currSys[0] ?? only], prevPath: [prevSys[0] ?? only] }];
     return [
       ...system,
       { type: "fixed", section: "tools", path: ["tools"] },
