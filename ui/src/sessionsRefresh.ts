@@ -23,6 +23,37 @@ export interface RefreshTarget {
   reconcile: { ambiguous(): void; settled(): void; cancel(): void };
 }
 
+/** What showing a session chosen by hand changes on the screen. */
+export interface SelectionTarget {
+  setAuthNeeded(needed: boolean): void;
+  setErrorMsg(message: string | null): void;
+  /** Choose the turn to show from the session's turns (the worst break, else the newest). */
+  selectWorst(turns: TurnSummary[]): void;
+  reconcile: { cancel(): void };
+}
+
+/**
+ * Show the turns of a session chosen by hand. Null: a newer load replaced this one, so nothing
+ * changes. HTTP 401 (kvdiff restarted with a new token) cancels any scheduled reconciliation, which
+ * would only reach the server that refused (Neon S16, as a refresh does since R19); a loaded session
+ * clears the sign-in notice.
+ */
+export function applySelectedSessionView(view: SessionTurnsView | null, t: SelectionTarget): void {
+  if (!view) return;
+  if (view.status === "unauthorized") {
+    t.reconcile.cancel();
+    t.setAuthNeeded(true);
+    return;
+  }
+  if (view.status === "error") {
+    t.setErrorMsg(`Couldn't load that session (${view.error}).`);
+    return;
+  }
+  t.setErrorMsg(null);
+  t.setAuthNeeded(false);
+  t.selectWorst(view.turns);
+}
+
 export interface SessionsRefresher {
   /** Reload the session list and the active session's turns. A newer call replaces an older one. */
   refresh(preserveSelection?: boolean): Promise<void>;
@@ -84,8 +115,13 @@ export function createSessionsRefresher(t: RefreshTarget): SessionsRefresher {
       if (targetId !== currentActive) t.resetFilters();
       t.setActiveSessionId(targetId);
       const view = await t.loadTurns(targetId);
-      // Null: a newer selection or refresh replaced this load; its answer is dropped.
-      if (!view || replaced()) return;
+      // Null: a newer selection or refresh replaced this load; its answer is dropped, and so is the
+      // follow-up the snapshot asked for: the selection that replaced it owns the screen (Neon S16).
+      if (!view) {
+        ambiguous = null;
+        return;
+      }
+      if (replaced()) return;
       if (view.status === "unauthorized") {
         signInNeeded();
         return;

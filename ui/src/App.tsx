@@ -10,7 +10,7 @@ import {
 import { DiffInspector } from "./DiffInspector.js";
 import { shouldScrollToInspector } from "./layout.js";
 import { startRecoveryProbe } from "./recoveryProbe.js";
-import { createSessionsRefresher, type SessionsRefresher } from "./sessionsRefresh.js";
+import { applySelectedSessionView, createSessionsRefresher, type SessionsRefresher } from "./sessionsRefresh.js";
 import {
   createReconcileScheduler,
   createTurnsLoader,
@@ -198,18 +198,12 @@ export function App() {
     setBreaksOnly(false);
     setSelectedTurnId(null);
     // Cancels any earlier load; the list shows nothing from the previous session meanwhile.
-    const view = await loader.load(id);
-    if (!view) return;
-    if (view.status === "unauthorized") {
-      setAuthNeeded(true);
-      return;
-    }
-    if (view.status === "error") {
-      setErrorMsg(`Couldn't load that session (${view.error}).`);
-      return;
-    }
-    setErrorMsg(null);
-    setSelectedTurnId(pickWorstBreak(view.turns)?.id ?? view.turns[view.turns.length - 1]?.id ?? null);
+    applySelectedSessionView(await loader.load(id), {
+      setAuthNeeded,
+      setErrorMsg,
+      selectWorst: (turns) => setSelectedTurnId(pickWorstBreak(turns)?.id ?? turns[turns.length - 1]?.id ?? null),
+      reconcile,
+    });
   };
 
   // N8: the decision comes from the rendered layout. Side by side the page stays put and the
