@@ -87,6 +87,13 @@ const SCHEMA_VERSION = 12;
 /** A row that still holds its request body (plain or compressed). */
 const HAS_STORED_BODY = "(length(raw_request_body) > 0 OR COALESCE(length(raw_request_body_gz), 0) > 0)";
 /**
+ * A Responses row whose fingerprint predates the server-conversation partition (version 7) and whose
+ * body is gone, so it cannot be recomputed: its key cannot tell a `conversation` from a stateless
+ * request, so it is no evidence that another request shares its conversation (Astra B12-02).
+ */
+const AMBIGUOUS_CONVERSATION = `(provider IN ('openai', 'local-openai') AND endpoint LIKE '%responses%'
+  AND fp_version IS NOT NULL AND fp_version < 7 AND NOT ${HAS_STORED_BODY})`;
+/**
  * Cost and measurement semantics a row was written with (cost_version), versioned apart from the
  * fingerprint: the current dated rate table, failed generations unmeasured, losses only with token
  * evidence, compactions only under the strict rule. NULL: written by an older build (any 0.1.x or
@@ -1251,7 +1258,8 @@ export class KvStore {
   /**
    * Whether an earlier turn the live opener search would read already opened with this row's first
    * message (see selectBaseline): same session, provider and conversation key, an eligible turn whose
-   * request started before this one. A continuation of a named parent is not an opener search.
+   * request started before this one. A continuation of a named parent is not an opener search. A row
+   * whose conversation identity cannot be recovered is not read (AMBIGUOUS_CONVERSATION).
    */
   private openerSentEarlier(r: RepriceRow): boolean {
     if (!r.first_user_hash || r.previous_response_id) return false;
@@ -1263,6 +1271,7 @@ export class KvStore {
           AND status_code >= 200 AND status_code < 300
           AND (generation_status IS NULL OR generation_status = 'complete') AND break_kind != 'USAGE_UNAVAILABLE'
           AND ${STARTED} < ?
+          AND NOT ${AMBIGUOUS_CONVERSATION}
         LIMIT 1
       `)
       .get(r.session_id, r.first_user_hash, r.explicit_key, r.id, r.provider, started);
