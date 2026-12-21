@@ -745,6 +745,11 @@ const R_PART = tagged({
 const R_TOOL_OUTPUT = content(tagged({ input_text: R_INPUT_TEXT, input_image: R_INPUT_IMAGE, input_file: R_INPUT_FILE }));
 /** An item's server status, echoed back when a client replays an earlier output item. */
 const R_STATUS = { status: opt(STR) };
+/**
+ * 9A01: a safety check the API raised on a computer call, and the one the client acknowledges on
+ * its output: a nonempty `id`, with an optional `code` and `message`.
+ */
+const R_SAFETY_CHECK = record({ id: NAME, code: opt(orNull(STR)), message: opt(orNull(STR)) });
 /** An input item that is not a message: it never carries a role. */
 const item = (spec: Record<string, MemberRule>): ObjectRule =>
   members({ ...spec, ...R_STATUS, role: opt((_buf, _span, path) => `${path} is not allowed on this item`) });
@@ -770,12 +775,12 @@ const R_ITEM = tagged(
       id: opt(STR),
     }),
     local_shell_call_output: item({ id: NAME, output: STR }),
-    computer_call: item({ call_id: NAME, action: OPAQUE, id: opt(STR), pending_safety_checks: opt(list(OPAQUE)) }),
+    computer_call: item({ call_id: NAME, action: OPAQUE, id: opt(STR), pending_safety_checks: opt(list(R_SAFETY_CHECK)) }),
     computer_call_output: item({
       call_id: NAME,
       output: tagged({ computer_screenshot: members({ image_url: opt(STR), file_id: opt(STR) }, ["image_url", "file_id"]) }),
       id: opt(STR),
-      acknowledged_safety_checks: opt(orNull(list(OPAQUE))),
+      acknowledged_safety_checks: opt(orNull(list(R_SAFETY_CHECK))),
     }),
     web_search_call: item({ id: NAME, action: opt(OPAQUE) }),
     file_search_call: item({ id: NAME, queries: opt(list(STR)), results: opt(orNull(list(OPAQUE))) }),
