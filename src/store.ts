@@ -161,7 +161,10 @@ const GENERATION_COMPLETE = `${GENERATION_STATUS("t")} = 'complete'`;
 /** The effective (billed) prompt size the hit rates use; must match effectivePromptTokens(). */
 const EFFECTIVE_PROMPT = "COALESCE(json_extract(t.usage_json, '$.effectivePromptTokens'), json_extract(t.usage_json, '$.totalPromptTokens'), 0)";
 const PROMPT_MEASURED = `${EFFECTIVE_PROMPT} > 0`;
-const HIT_RATE_TURN = `(t.break_kind NOT IN ('FIRST_TURN', 'USAGE_UNAVAILABLE') AND ${GENERATION_COMPLETE} AND ${PROMPT_MEASURED})`;
+// A turn with no rate (cacheHitRate null: not a measurement, or counters this build rejects) is not
+// one, whatever its break kind; the NOT NULL column holds 0 for it (Neon V08). Must match foldTurn().
+const HIT_RATE_TURN = `(t.break_kind NOT IN ('FIRST_TURN', 'USAGE_UNAVAILABLE') AND ${GENERATION_COMPLETE} AND ${PROMPT_MEASURED}
+  AND json_extract(t.diagnosis_json, '$.cacheHitRate') IS NOT NULL)`;
 /**
  * Break turns: misses with something to fix. A context compaction (COMPACTED) rewrites history on
  * purpose, so it is counted separately (compaction_count) and never as a break; it stays a hit-rate turn.
@@ -323,7 +326,8 @@ interface LiveAggregate {
 /** The stored values of one turn that the session aggregate reads. */
 interface FoldedTurn {
   kind: string;
-  cacheHitRate: number;
+  /** Null when the turn has no hit rate (see HIT_RATE_TURN). */
+  cacheHitRate: number | null;
   cacheReadTokens: number;
   totalPromptTokens: number;
   costStatus: CostStatus;
@@ -346,7 +350,8 @@ const addNullable = (a: number | null, b: number): number => (a ?? 0) + b;
 /** Apply one turn to an aggregate; each line matches a column of TURN_AGGREGATE_COLUMNS or getSessionSummary. */
 function foldTurn(agg: LiveAggregate, t: FoldedTurn): void {
   const r = agg.row;
-  const hitRate = t.kind !== "FIRST_TURN" && t.kind !== "USAGE_UNAVAILABLE" && t.complete && t.totalPromptTokens > 0;
+  const hitRate =
+    t.kind !== "FIRST_TURN" && t.kind !== "USAGE_UNAVAILABLE" && t.complete && t.totalPromptTokens > 0 && t.cacheHitRate !== null;
   const breakTurn = t.complete && !["NONE", "FIRST_TURN", "USAGE_UNAVAILABLE", "COMPACTED"].includes(t.kind);
   const costKnown = t.costStatus === "priced" || t.costStatus === "local";
   const wasteKnown = t.complete && t.wastedUsd !== null && (costKnown || (t.wastedTokens === 0 && t.wastedUsd === 0));
@@ -354,7 +359,7 @@ function foldTurn(agg: LiveAggregate, t: FoldedTurn): void {
   r.turn_count = Number(r.turn_count ?? 0) + 1;
   if (hitRate) {
     r.hit_rate_turn_count = Number(r.hit_rate_turn_count ?? 0) + 1;
-    agg.hitRateSum += t.cacheHitRate;
+    agg.hitRateSum += t.cacheHitRate!;
     r.avg_cache_hit_rate = agg.hitRateSum / r.hit_rate_turn_count;
     r.weighted_cache_read_tokens = Number(r.weighted_cache_read_tokens ?? 0) + t.cacheReadTokens;
     r.weighted_total_prompt_tokens = Number(r.weighted_total_prompt_tokens ?? 0) + t.totalPromptTokens;
@@ -1413,7 +1418,7 @@ export class KvStore {
     const id = Number(res.lastInsertRowid);
     this.foldIntoLiveAggregate(id, turn.sessionId, {
       kind: diagnosis.kind,
-      cacheHitRate: diagnosis.cacheHitRate ?? 0,
+      cacheHitRate: diagnosis.cacheHitRate ?? null,
       cacheReadTokens: storedUsage.cacheReadTokens ?? 0,
       totalPromptTokens: effectivePromptTokens(storedUsage),
       costStatus,
