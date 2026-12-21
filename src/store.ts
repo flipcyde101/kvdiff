@@ -1333,7 +1333,10 @@ export class KvStore {
             summary: selection.searchTruncated
               ? `No reliable comparison: more than ${unreliableCandidates} earlier requests in this session start the same ` +
                 "conversation, the search stopped at its bound, and none of those read is a proven parent of this request."
-              : unreliableCandidates === 0
+              : selection.openerSeenBefore === true
+                ? "No reliable comparison: an earlier request in this session opened with this request's first message, so " +
+                  "this is no first turn, and no earlier request is a proven parent of it, so its loss is unmeasured."
+                : unreliableCandidates === 0
                 ? "No reliable comparison: this request carries earlier history, but no earlier request in this session is " +
                   "a proven parent of it, so its cache use is not compared with another conversation's."
                 : `No reliable comparison: ${unreliableCandidates} earlier requests in this session start the same ` +
@@ -1561,7 +1564,9 @@ export class KvStore {
           .get(sessionId, fp.firstUserHash, fp.explicitKey, provider, ...startParams);
         if (seen) {
           return {
-            turn: null, unreliableCandidates: fp.messageCount > 1 ? 0 : null, compactionCandidate, possiblePredecessor,
+            // An earlier request already opened with this message, so this is no first turn, even as a
+            // single message: with no comparison its loss is unknown, never a measured $0 (Astra B9-02).
+            turn: null, unreliableCandidates: 0, compactionCandidate, possiblePredecessor,
             ...(possibleUnproven ? { possibleUnproven } : {}), searchTruncated: false, openerSeenBefore: true,
           };
         }

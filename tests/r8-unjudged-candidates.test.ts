@@ -175,3 +175,28 @@ describe("B8-05: a predecessor that shares the conversation identity but not one
     expect(t2.diagnosis.summary).toMatch(/no conversation identity/);
   });
 });
+
+describe("Astra B9-02, Neon S12: a single message an earlier turn opened with is no measured first turn", () => {
+  it("the opener was sent before: no reliable comparison, an unknown loss", () => {
+    const store = newStore();
+    const summary = { role: "user", content: CC_SUMMARY };
+    // Turn 1 opened with the summary; a different, longer history is the newest chain.
+    record(store, claudeBody([summary, ...history(4).slice(1)]), longUsage);
+    record(store, claudeBody(history(20, "Another task.")), longUsage);
+    const t3 = record(store, claudeBody([summary]), afterUsage);
+    expect(t3.diagnosis.compactionCandidateRejected?.reason).toBe("opener_sent_before");
+    expect(t3.diagnosis.kind).toBe("FIRST_TURN");
+    expect(t3.diagnosis.baselineUnreliable).toBe(true);
+    expect(t3.diagnosis.wastedUsd).toBeNull();
+    expect(t3.diagnosis.summary).toMatch(/opened with this request's first message/);
+    expect(t3.diagnosis.summary).not.toMatch(/Initial turn/);
+  });
+
+  it("a genuinely unseen single-message opener keeps its measured zero", () => {
+    const store = newStore();
+    const t1 = record(store, claudeBody([{ role: "user", content: "Hello there." }]), longUsage);
+    expect(t1.diagnosis.kind).toBe("FIRST_TURN");
+    expect(t1.diagnosis.baselineUnreliable).toBeUndefined();
+    expect(t1.diagnosis.wastedUsd).toBe(0);
+  });
+});
