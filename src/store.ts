@@ -1464,9 +1464,8 @@ export class KvStore {
     /** The opener search stopped at its bound with candidates left unread (R10). */
     searchTruncated: boolean;
     /**
-     * An earlier turn, however long, already opened with this request's first message (R13). Set
-     * only when there is a compaction candidate or possible predecessor and the opener search,
-     * which reads shorter turns only, found nothing.
+     * An earlier turn, however long, already opened with this request's first message (R13, Neon
+     * T04). Set when the opener search, which reads shorter turns only, found nothing.
      */
     openerSeenBefore?: boolean;
   } {
@@ -1569,20 +1568,18 @@ export class KvStore {
         }
         return found(byId(chosen.id), chosen.relation);
       }
-      // The opener search reads only turns no longer than this request. A compaction's summary is
-      // new, so an earlier turn of any length that opened with it rules the candidate out (R13).
-      if (compactionCandidate || possiblePredecessor) {
-        const seen = this.db
-          .prepare(`SELECT 1 AS seen FROM turns WHERE session_id = ? AND first_user_hash = ? AND explicit_key IS ? ${filters} LIMIT 1`)
-          .get(sessionId, fp.firstUserHash, fp.explicitKey, provider, ...startParams);
-        if (seen) {
-          return {
-            // An earlier request already opened with this message, so this is no first turn, even as a
-            // single message: with no comparison its loss is unknown, never a measured $0 (Astra B9-02).
-            turn: null, unreliableCandidates: 0, compactionCandidate, possiblePredecessor,
-            ...(possibleUnproven ? { possibleUnproven } : {}), searchTruncated: false, openerSeenBefore: true,
-          };
-        }
+      // The opener search reads only turns no longer than this request. An earlier turn of any length
+      // that opened with this message rules out a fresh compaction (its summary is new, R13), and it
+      // makes this request no first turn, even as a single message and with nothing shaped like a
+      // compaction: with no comparison its loss is unknown, never a measured $0 (Astra B9-02, Neon T04).
+      const seen = this.db
+        .prepare(`SELECT 1 AS seen FROM turns WHERE session_id = ? AND first_user_hash = ? AND explicit_key IS ? ${filters} LIMIT 1`)
+        .get(sessionId, fp.firstUserHash, fp.explicitKey, provider, ...startParams);
+      if (seen) {
+        return {
+          turn: null, unreliableCandidates: 0, compactionCandidate, possiblePredecessor,
+          ...(possibleUnproven ? { possibleUnproven } : {}), searchTruncated: false, openerSeenBefore: true,
+        };
       }
     }
 
