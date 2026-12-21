@@ -512,6 +512,8 @@ export class KvStore {
   private dataVersion = -1;
 
   constructor(dbPath: string, options: KvStoreOptions = {}) {
+    // Neon V09: SQLite opens "" as a private temporary database, deleted on close.
+    if (dbPath.trim() === "") throw new Error("The database path is empty: pass a file path or \":memory:\".");
     this.migrationHook = options.migrationHook;
     if (dbPath !== ":memory:") {
       mkdirSync(dirname(dbPath), { recursive: true });

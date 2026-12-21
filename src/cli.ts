@@ -293,7 +293,8 @@ Options:
                                   (a missing or unreadable explicit path exits 1 with error code
                                   AUDIT_PATH_NOT_FOUND or AUDIT_PATH_UNREADABLE; JSON under --json)
   --min-prompt <n>                For audit-logs: minimum prompt size for loss detection (default: 10000)
-  --db <path>                     SQLite DB path (default: ~/.kvdiff/kvdiff.db)
+  --db <path>                     SQLite DB path (default: ~/.kvdiff/kvdiff.db); a blank path is an
+                                  error, never SQLite's temporary database
   --upstream-anthropic <url>      Override Anthropic API base URL
   --upstream-openai <url>         Override OpenAI API base URL
   --upstream-gemini <url>         Override Google Gemini / Antigravity API base URL
@@ -477,6 +478,8 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env):
       parsed.host = parseHostOption(requireValue("--host", ++i));
     } else if (arg === "--db") {
       parsed.dbPath = requireValue("--db", ++i);
+      // Neon V09: "" (an unset `--db "$KVDIFF_DB"`) is SQLite's temporary database, deleted on close.
+      if (parsed.dbPath.trim() === "") throw new Error(`Invalid --db "${parsed.dbPath}": expected a file path`);
     } else if (arg === "--upstream-anthropic") {
       parsed.upstreamAnthropic = validateUpstreamUrl("--upstream-anthropic", requireValue("--upstream-anthropic", ++i));
     } else if (arg === "--upstream-openai") {

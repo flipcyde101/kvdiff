@@ -78,7 +78,7 @@ The demo makes no provider calls and needs no API keys. Stop it with Ctrl+C.
 | Install globally | `npm install -g @drod915/kvdiff` (then run `kvdiff`) |
 | From source | `git clone https://github.com/flipcyde101/kvdiff && cd kvdiff && npm ci && npm run build && node dist/cli.js --help` |
 
-Needs Node 24 or newer (kvdiff uses the built-in `node:sqlite`, so there are no native addons to compile). Traffic is stored locally in `~/.kvdiff/kvdiff.db`; pass `--db <path>` to put it somewhere else.
+Needs Node 24 or newer (kvdiff uses the built-in `node:sqlite`, so there are no native addons to compile). Traffic is stored locally in `~/.kvdiff/kvdiff.db`; pass `--db <path>` to put it somewhere else (a blank path, such as an unset `--db "$KVDIFF_DB"`, is an error rather than a temporary database that would be lost on exit).
 
 ---
 
