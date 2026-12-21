@@ -70,7 +70,13 @@ async function setup(routePrefix?: string) {
     await proxy.drainRecordings(3000);
     return res.status;
   };
-  return { seen, recorded, post };
+  const request = async (method: string, path: string, headers: Record<string, string>) => {
+    const res = await fetch(`${proxy.url}${path}`, { method, headers });
+    await res.text();
+    await proxy.drainRecordings(3000);
+    return res.status;
+  };
+  return { seen, recorded, post, request };
 }
 
 const GEMINI_BODY = { contents: [{ role: "user", parts: [{ text: "hi" }] }] };
@@ -127,8 +133,8 @@ describe("N14: a Google request that is not a generation route keeps its token w
 
   it("the shapes are Google's alone: everything else is decided as before", () => {
     const bearer = { authorization: "Bearer t" };
-    const provider = (path: string, headers: Record<string, string> = bearer, opts: { routePrefix?: string; upstreamLocal?: string } = {}) =>
-      requestProvider(path, headers, opts);
+    const provider = (path: string, headers: Record<string, string> = bearer, opts: { routePrefix?: string; upstreamLocal?: string } = {}, method = "POST") =>
+      requestProvider(method, path, headers, opts);
     for (const path of [
       "/v1/models", // both OpenAI and Gemini list models here: the header decides
       "/v1/models/gpt-5",
@@ -145,10 +151,40 @@ describe("N14: a Google request that is not a generation route keeps its token w
     expect(provider("/v1/messages/count_tokens", { "x-api-key": "k" })).toBe("anthropic");
     expect(provider("/v1/chat/completions", bearer, { upstreamLocal: "http://127.0.0.1:8080" })).toBe("local-openai");
     expect(provider("/v1beta/models/gemini-2.5-pro:generateContent", bearer, { upstreamLocal: "http://127.0.0.1:8080" })).toBe("gemini");
+    // `/v1/` is shared with the OpenAI-compatible APIs, where GET and DELETE /v1/models/<id> name a
+    // model, and a model id can look like a method call (`llama3:latest`). Google's are POST.
+    const local = { upstreamLocal: "http://127.0.0.1:11434" };
+    expect(provider("/v1/models/llama3:latest", bearer, local, "GET")).toBe("local-openai");
+    expect(provider("/v1/models/mistral:instruct", bearer, {}, "GET")).toBe("openai");
+    expect(provider("/v1/models/custom:tuned", bearer, {}, "DELETE")).toBe("openai");
+    expect(provider("/gw/v1/models/llama3:latest", bearer, { routePrefix: "/gw" }, "GET")).toBe("openai");
+    expect(provider("/v1/models/gemini-2.5-pro:countTokens", bearer, local, "POST")).toBe("gemini");
+    expect(provider("/v1/models/gemini-2.5-pro:countTokens", { "x-goog-api-key": "k" }, {}, "GET")).toBe("gemini");
+    // The other versions are Google's alone, whatever the method.
+    expect(provider("/v1beta/models/gemini-2.5-pro:countTokens", bearer, local, "GET")).toBe("gemini");
+    expect(provider("/v1alpha/models/gemini-2.5-pro:embedContent", bearer, {}, "GET")).toBe("gemini");
     // The Vertex AI beta version is a generation route as well.
     expect(isGenerationEndpoint("gemini", "/v1beta1/projects/p/locations/l/publishers/google/models/m:generateContent")).toBe(true);
     expect(isGenerationEndpoint("gemini", "/v1beta1/projects/p/locations/l/publishers/anthropic/models/m:rawPredict")).toBe(false);
   });
+});
+
+describe("N14: a model id that looks like a Google method call is not one", () => {
+  for (const [method, path] of [
+    ["GET", "/v1/models/llama3:latest"],
+    ["GET", "/v1/models/mistral:instruct"],
+    ["DELETE", "/v1/models/custom:tuned"],
+  ]) {
+    it(`${method} ${path} stays with the OpenAI-compatible upstream, key included`, async () => {
+      const { seen, recorded, request } = await setup();
+      expect(await request(method, path, { authorization: "Bearer sk-openai-compatible" })).toBe(200);
+      // The key of an OpenAI-compatible server never goes to Google.
+      expect(seen.gemini).toEqual([]);
+      expect(seen.anthropic).toEqual([]);
+      expect(seen.openai).toEqual([{ path, authorization: "Bearer sk-openai-compatible" }]);
+      expect(recorded).toEqual([]);
+    });
+  }
 });
 
 describe("N14: the other providers' routes behind a route prefix", () => {

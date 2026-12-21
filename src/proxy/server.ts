@@ -129,13 +129,21 @@ const GENERATION_ROUTES: Record<ProviderKind, RegExp> = {
 };
 
 /**
- * Paths only Google's APIs have: a model method call (`/v1beta/models/<model>:<method>`, the
- * generation routes and `:countTokens` alike), and a Vertex AI resource
- * (`/v1/projects/<p>/locations/<l>/...`, whoever the publisher). OpenAI, Anthropic and the local
- * servers have neither shape.
+ * Paths only Google's APIs have, whatever the method: a model method call on a version of
+ * Google's own (`/v1beta/models/<model>:<method>`, the generation routes and `:countTokens`
+ * alike), and a Vertex AI resource (`/v1/projects/<p>/locations/<l>/...`, whoever the publisher).
+ * OpenAI, Anthropic and the local servers have neither shape.
  */
 const GOOGLE_ONLY_ROUTE =
-  /^\/v1(?:beta1?|alpha)?\/models\/[^/:]+:[A-Za-z]+$|^\/v1(?:beta1)?\/projects\/[^/]+\/locations\/[^/]+\//;
+  /^\/v1(?:beta1?|alpha)\/models\/[^/:]+:[A-Za-z]+$|^\/v1(?:beta1)?\/projects\/[^/]+\/locations\/[^/]+\//;
+
+/**
+ * A model method call on `/v1/`, the version Google shares with the OpenAI-compatible APIs. There
+ * `GET` and `DELETE /v1/models/<id>` name a model, and an id can have this very shape (a local
+ * server's `llama3:latest`), so the path alone does not say whose it is. Google's method calls are
+ * POST requests, and no OpenAI-compatible API has a POST below `/v1/models/`.
+ */
+const GOOGLE_V1_METHOD_ROUTE = /^\/v1\/models\/[^/:]+:[A-Za-z]+$/;
 
 function normalizeRoutePrefix(prefix: string | undefined): string {
   const trimmed = (prefix ?? "").trim().replace(/\/+$/, "");
@@ -165,15 +173,18 @@ function generationPath(pathname: string, routePrefix?: string): string {
  * is Gemini whatever the headers say. Vertex AI and OAuth clients authenticate with
  * `Authorization: Bearer`, not `x-goog-api-key`; behind a route prefix, on `/v1alpha/` or on a
  * Vertex AI path such a request was taken for OpenAI and sent, token included, to the OpenAI
- * upstream. Every other path is left to `detectProvider` (path and credential headers).
+ * upstream. Every other path is left to `detectProvider` (path and credential headers), so that
+ * a request for an OpenAI-compatible model whose id looks like a method call keeps its key there.
  */
 export function requestProvider(
+  method: string | undefined,
   pathname: string,
   headers: http.IncomingHttpHeaders,
   opts: Pick<ProxyServerOptions, "routePrefix" | "upstreamLocal">
 ): ProviderKind {
   const route = generationPath(pathname, opts.routePrefix);
   if (GOOGLE_ONLY_ROUTE.test(route)) return "gemini";
+  if (method === "POST" && GOOGLE_V1_METHOD_ROUTE.test(route)) return "gemini";
   return detectProvider(route, headers, Boolean(opts.upstreamLocal));
 }
 
@@ -1729,7 +1740,7 @@ export async function createProxyServer(opts: ProxyServerOptions): Promise<{
       // Reverse proxy LLM API traffic
       const arrival = nextStartedAt();
       const startedAt = arrival.startedAtMs;
-      const provider = requestProvider(pathname, req.headers, opts);
+      const provider = requestProvider(req.method, pathname, req.headers, opts);
       const upstreamBase = resolveUpstreamBase(provider, opts);
       // Everything except a provider's generation routes streams through unbuffered and unrecorded.
       const isGeneration = req.method === "POST" && isGenerationEndpoint(provider, pathname, opts.routePrefix);
