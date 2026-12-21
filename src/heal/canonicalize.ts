@@ -1134,12 +1134,19 @@ function clockValueSpans(text: string): Array<[number, number]> {
   const lineAt = (i: number) => text.slice(lines[i][0], lines[i][1]);
   // Bottom up, so each line knows whether what follows it ends the block: nothing follows the
   // last line; above that, a boundary line, or a clock line that is itself followed that way.
+  // R15: top down first, the same way: a clock line under a clock line starts a block only when
+  // the one above does, so a rule's second line cannot pass because its first line is clock-shaped.
+  const isClock = lines.map((_, i) => CLOCK_LINE_RE.test(lineAt(i)));
+  const blockStartsAbove: boolean[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    blockStartsAbove.push(i === 0 ? true : isClock[i - 1] ? blockStartsAbove[i - 1] && startsBlock(lineAt(i - 1)) : startsBlock(lineAt(i - 1)));
+  }
   let blockEndsBelow = true;
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lineAt(i);
     const m = CLOCK_LINE_RE.exec(line);
     const value = m?.indices?.[1];
-    if (value !== undefined && blockEndsBelow && startsBlock(i > 0 ? lineAt(i - 1) : undefined)) {
+    if (value !== undefined && blockEndsBelow && blockStartsAbove[i]) {
       spans.push([lines[i][0] + value[0], lines[i][0] + value[1]]);
     }
     blockEndsBelow = isBlockBoundary(line) || (m !== null && blockEndsBelow);
@@ -1172,9 +1179,37 @@ function clockPins(prevText: string | undefined, currText: string | undefined): 
 
 /** One block of system text: its place (and, in a Chat message, its role), and its string. */
 interface SystemBlock {
+  /** Its place, role and other members (R15 / 8A01): a block whose key differs is another block. */
   key: string;
   /** null when the block is not a string of text: it cannot be compared with a baseline. */
   text: JsonSpan | null;
+  /**
+   * R15: a message with empty or no content. It holds no text, but it is part of the prompt: the
+   * same marker at the same place lets the walk go on, any other block ends it.
+   */
+  marker?: true;
+}
+
+/** Members that do not change what the model reads: where a cache breakpoint is set. */
+const NOT_PROMPT_MEMBERS = new Set(["cache_control"]);
+
+/**
+ * R15 / 8A01: every member of an object besides `omit` and the cache markers, as one stable
+ * string (keys sorted at every level), so the walk sees a changed `name`, `role`, `thought`,
+ * `citations` or part `type` next to an unchanged text.
+ */
+function metaKey(buf: Buffer, obj: JsonObjectSpans, omit: readonly string[]): string {
+  const sorted = (v: unknown): unknown =>
+    Array.isArray(v)
+      ? v.map(sorted)
+      : v !== null && typeof v === "object"
+        ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted((v as Record<string, unknown>)[k])]))
+        : v;
+  const kept = obj.members
+    .filter((m) => !omit.includes(m.key) && !NOT_PROMPT_MEMBERS.has(m.key))
+    .map((m) => [m.key, sorted(JSON.parse(buf.toString("utf8", m.value.start, m.value.end)))] as const)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return kept.length === 0 ? "" : JSON.stringify(Object.fromEntries(kept));
 }
 
 /**
@@ -1191,12 +1226,26 @@ function systemBlocks(provider: ProviderKind, operation: HealOperation, buf: Buf
   const out: SystemBlock[] = [];
   const member = (obj: JsonObjectSpans, key: string) => findMember(obj, key)?.value;
   const block = (key: string, span: JsonSpan | undefined) => out.push({ key, text: span && isStringAt(buf, span) ? span : null });
-  /** Each element's `text`, as blocks `<key>.<index>`. */
-  const parts = (key: string, list: JsonSpan) =>
-    readArray(buf, list.start).elements.forEach((el, i) => block(`${key}.${i}`, isObjectAt(buf, el) ? member(readObject(buf, el.start), "text") : undefined));
+  /** R15: an empty list or absent content, as one marker block `<key>.empty`. */
+  const marker = (key: string) => out.push({ key: `${key}.empty`, text: null, marker: true });
+  /**
+   * Each element's `text`, as blocks `<key>.<index>` keyed also by the element's other members.
+   * 8A01: an element whose `type` is not "text" offers no text to pin.
+   */
+  const parts = (key: string, list: JsonSpan) => {
+    const elements = readArray(buf, list.start).elements;
+    if (elements.length === 0) marker(key);
+    elements.forEach((el, i) => {
+      if (!isObjectAt(buf, el)) return block(`${key}.${i}`, undefined);
+      const part = readObject(buf, el.start);
+      const typeSpan = member(part, "type");
+      const textType = typeSpan === undefined || readString(buf, typeSpan) === "text";
+      block(`${key}.${i}${metaKey(buf, part, ["text"])}`, textType ? member(part, "text") : undefined);
+    });
+  };
   /** A string (block `<key>`) or a list of text parts (blocks `<key>.<index>`). */
   const content = (key: string, span: JsonSpan | undefined) => {
-    if (span === undefined) return;
+    if (span === undefined || buf.toString("utf8", span.start, span.end) === "null") return marker(key);
     if (isArrayAt(buf, span)) parts(key, span);
     else block(key, span);
   };
@@ -1211,8 +1260,11 @@ function systemBlocks(provider: ProviderKind, operation: HealOperation, buf: Buf
     // request like that was refused by its table; a baseline like that offers no blocks to pin to.
     if (camel && snake) return out;
     const si = camel ?? snake;
-    const list = si && isObjectAt(buf, si) ? member(readObject(buf, si.start), "parts") : undefined;
-    if (list && isArrayAt(buf, list)) parts("parts", list);
+    if (!si || !isObjectAt(buf, si)) return out;
+    const instruction = readObject(buf, si.start);
+    const list = member(instruction, "parts");
+    // R15: the instruction's own members (its `role`) belong to every block's key.
+    if (list && isArrayAt(buf, list)) parts(`parts${metaKey(buf, instruction, ["parts"])}`, list);
     return out;
   }
   // OpenAI / local-openai: Responses `instructions`, or Chat Completions leading system/developer messages
@@ -1230,7 +1282,8 @@ function systemBlocks(provider: ProviderKind, operation: HealOperation, buf: Buf
     const roleSpan = member(msg, "role");
     const role = roleSpan ? readString(buf, roleSpan) : undefined;
     if (role !== "system" && role !== "developer") break;
-    content(`messages.${i}.${role}`, member(msg, "content"));
+    // 8A01: the message's other members (its `name`) belong to its blocks' keys.
+    content(`messages.${i}.${role}${metaKey(buf, msg, ["role", "content"])}`, member(msg, "content"));
   }
   return out;
 }
@@ -1293,7 +1346,9 @@ function timestampEdits(
   for (let k = 0; k < currBlocks.length; k++) {
     const b = baseBlocks[k];
     const c = currBlocks[k];
-    if (b === undefined || b.key !== c.key || b.text === null || c.text === null) break;
+    if (b === undefined || b.key !== c.key) break;
+    if (b.marker === true && c.marker === true) continue;
+    if (b.text === null || c.text === null) break;
     const baseText = readString(base, b.text);
     const currText = readString(curr, c.text);
     if (baseText === undefined || currText === undefined) break;
