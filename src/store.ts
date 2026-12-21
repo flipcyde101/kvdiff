@@ -714,9 +714,9 @@ export class KvStore {
     `);
     if (version < SCHEMA_VERSION) {
       // Older builds stored the key --heal-cache-key injected (kvdiff-<session>) as the conversation's
-      // explicit key, which made every turn of the session one "conversation". Only client-supplied
-      // keys identify a conversation.
-      this.db.exec("UPDATE turns SET explicit_key = NULL WHERE healed = 1 AND explicit_key = 'kvdiff-' || session_id;");
+      // explicit key. The fingerprint pass below drops it by the row's own heal record (keyProvenance),
+      // a bodyless row included: a blanket reset here also erased a client's own key spelled that way
+      // on a row healed for another reason (Neon S12, Astra B8-03).
       // Collapsed chain (see SCHEMA_VERSION): every row a development build settled is re-evaluated
       // from its stored data by the passes below, like a 0.1.x row.
       this.db.exec("UPDATE turns SET fp_version = NULL, cost_version = NULL WHERE fp_version IS NOT NULL OR cost_version IS NOT NULL;");
@@ -753,7 +753,7 @@ export class KvStore {
    */
   private recomputeFingerprints(): void {
     const select = this.db.prepare(`
-      SELECT id, session_id, provider, healed, heal_changes_json, explicit_key, raw_request_body, raw_request_body_gz FROM turns
+      SELECT id, session_id, turn_index, provider, healed, heal_changes_json, explicit_key, raw_request_body, raw_request_body_gz FROM turns
       WHERE fp_version IS NULL AND id > ? ORDER BY id LIMIT ${MIGRATION_BATCH}
     `);
     // Only rows still pending: another process may have settled one since this batch was read (R21).
@@ -771,6 +771,7 @@ export class KvStore {
       let rows: Array<{
         id: number;
         session_id: string;
+        turn_index: number;
         provider: string;
         healed: number;
         heal_changes_json: string;
@@ -782,16 +783,18 @@ export class KvStore {
       this.inTransaction(() => {
         rows = select.all(after) as unknown as typeof rows;
         for (const r of rows) {
-          const injected = keyInjected(r.healed === 1, parseHealChanges(r.heal_changes_json));
+          const provenance = keyProvenance(r.healed === 1, parseHealChanges(r.heal_changes_json));
+          const turnIndex = Number(r.turn_index);
           const body = decodeStoredBody(r.raw_request_body, r.raw_request_body_gz);
           if (body === null || body.length === 0) {
-            bodiless.run(storedKeyId(r.explicit_key, r.session_id, injected), r.id);
+            bodiless.run(storedKeyId(r.explicit_key, r.session_id, provenance, turnIndex), r.id);
             continue;
           }
           const fp = withoutInjectedKey(
             r.session_id,
             extractConversationFingerprint(r.provider as ProviderKind, Buffer.from(body, "utf8")),
-            injected
+            provenance,
+            turnIndex
           );
           recomputed.run(
             fp.explicitKey,
@@ -1128,7 +1131,8 @@ export class KvStore {
     const fp = withoutInjectedKey(
       turn.sessionId,
       fingerprint ?? extractConversationFingerprint(turn.provider, Buffer.from(turn.rawRequestBody, "utf8")),
-      keyInjected(turn.healed, turn.healChanges)
+      keyProvenance(turn.healed, turn.healChanges),
+      turn.turnIndex
     );
     // Derived counts are recomputed once from the counters, never trusted from the caller (D05); the
     // same object is priced, persisted, folded into the live aggregate and returned.
@@ -2233,31 +2237,56 @@ function compactionLink(kind: string, compactionJson: string | null): boolean {
 /**
  * The key --heal-cache-key injects (`kvdiff-<session id>`) routes the cache of a whole session: it is
  * never a conversation key. Whether it was injected is the turn's own record, never the key's
- * spelling (eighth review, B8-03): a client may send that value itself.
+ * spelling (eighth review, B8-03): a client may send that value itself. With no usable record the
+ * key belongs to neither partition (see UNPROVEN_KEY_PREFIX).
  */
-function withoutInjectedKey(sessionId: string, fp: ConversationFingerprint, injected: boolean): ConversationFingerprint {
-  return injected && fp.explicitKey !== null && fp.explicitKey === injectedKeyId(sessionId) ? { ...fp, explicitKey: null } : fp;
+function withoutInjectedKey(
+  sessionId: string,
+  fp: ConversationFingerprint,
+  provenance: KeyProvenance,
+  turnIndex: number
+): ConversationFingerprint {
+  if (fp.explicitKey === null || fp.explicitKey !== injectedKeyId(sessionId) || provenance === "client") return fp;
+  return { ...fp, explicitKey: provenance === "injected" ? null : unprovenKeyId(turnIndex) };
 }
 
 /** The heal note the proxy records when it injected the key (src/heal/canonicalize.ts). */
 const INJECTED_KEY_NOTE = "injected stable prompt_cache_key";
 
 /**
- * Whether kvdiff injected the request's cache key: only a healed turn can carry one, and a healed
- * turn says so in its heal changes. A healed row with no recorded changes (an older build's) is
- * taken as injected, as the previous builds did.
+ * Whether kvdiff injected the request's cache key, from the turn's heal record: only a healed turn
+ * can carry one, and every build that injected one recorded INJECTED_KEY_NOTE among its heal
+ * changes. A healed turn whose record is missing, unreadable or empty (no build heals without a
+ * change) cannot show either way: "unknown", never taken as injected (Astra B8-03).
  */
-function keyInjected(healed: boolean, healChanges: readonly string[]): boolean {
-  return healed && (healChanges.length === 0 || healChanges.some((c) => c.startsWith(INJECTED_KEY_NOTE)));
+type KeyProvenance = "injected" | "client" | "unknown";
+
+function keyProvenance(healed: boolean, healChanges: readonly string[] | null): KeyProvenance {
+  if (!healed) return "client";
+  if (healChanges === null || healChanges.length === 0) return "unknown";
+  return healChanges.some((c) => c.startsWith(INJECTED_KEY_NOTE)) ? "injected" : "client";
 }
 
-function parseHealChanges(json: string | null): string[] {
+/** A stored heal record's changes, or null when it is missing or unreadable. */
+function parseHealChanges(json: string | null): string[] | null {
+  if (json === null) return null;
   try {
-    const v = JSON.parse(json ?? "[]") as unknown;
-    return Array.isArray(v) ? v.filter((c): c is string => typeof c === "string") : [];
+    const v = JSON.parse(json) as unknown;
+    return Array.isArray(v) ? v.filter((c): c is string => typeof c === "string") : null;
   } catch {
-    return [];
+    return null;
   }
+}
+
+/**
+ * The key of a row whose kvdiff-spelled key may or may not have been injected (unknown provenance):
+ * one of its own, so the row is compared with neither the unkeyed partition nor the client's key
+ * (Astra B8-03). Session-scoped like every key; never a hash, so a later pass keeps it as it is.
+ */
+const UNPROVEN_KEY_PREFIX = "unproven-key:";
+
+function unprovenKeyId(turnIndex: number): string {
+  return `${UNPROVEN_KEY_PREFIX}${turnIndex}`;
 }
 
 function injectedKeyId(sessionId: string): string {
@@ -2265,15 +2294,19 @@ function injectedKeyId(sessionId: string): string {
 }
 
 /**
- * The key of a row without a body, in this build's form (N15): an injected key is dropped, and a
- * client key an earlier build stored raw is replaced by its hash. A key spelled like a hash cannot
- * show whether an earlier build hashed it or a client sent that value raw, and without the body
- * nothing can tell, so it is dropped (eighth review, B8-03, R21): never promoted into a namespace,
- * a conversation identity included, it may not belong to.
+ * The key of a row without a body, in this build's form (N15): an injected key is dropped, one of
+ * unknown provenance gets a partition of its own, and a client key an earlier build stored raw is
+ * replaced by its hash. A key spelled like a hash cannot show whether an earlier build hashed it or
+ * a client sent that value raw, and without the body nothing can tell, so it is dropped (eighth
+ * review, B8-03, R21): never promoted into a namespace, a conversation identity included, it may not
+ * belong to. A blank key is no key (Neon S12).
  */
-function storedKeyId(key: string | null, sessionId: string, injected: boolean): string | null {
-  if (key === null) return null;
-  if (injected && (key === `kvdiff-${sessionId}` || key === injectedKeyId(sessionId))) return null;
+function storedKeyId(key: string | null, sessionId: string, provenance: KeyProvenance, turnIndex: number): string | null {
+  if (key === null || key.trim().length === 0) return null;
+  if (key.startsWith(UNPROVEN_KEY_PREFIX)) return key;
+  if (provenance !== "client" && (key === `kvdiff-${sessionId}` || key === injectedKeyId(sessionId))) {
+    return provenance === "injected" ? null : unprovenKeyId(turnIndex);
+  }
   if (/^(?:anthropic-session|prompt-cache-key):[0-9a-f]{32}$/.test(key)) return null;
   return promptCacheKeyId(key);
 }

@@ -110,3 +110,77 @@ describe("B8-03 B, R21: a development build's bodyless keys", () => {
     expect(rows.map((r) => r.fp_version)).toEqual([0, 0, 0, 0]);
   });
 });
+
+describe("Astra B8-03 (ninth round), Neon S12: missing heal provenance is unknown, never injected", () => {
+  function devDb(rows: Array<{ healed: number; changes: string; key: string | null; body: string }>): string {
+    const dir = mkdtempSync(join(tmpdir(), "kvdiff-b803-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const path = join(dir, "dev.db");
+    new KvStore(path).close();
+    const db = new DatabaseSync(path);
+    db.prepare("INSERT INTO sessions VALUES ('p', 'dev', NULL, 0, 1)").run();
+    const insert = db.prepare(`
+      INSERT INTO turns (session_id, turn_index, timestamp_ms, provider, endpoint, model, status_code, latency_ms,
+        healed, heal_changes_json, usage_json, cost_usd, cache_hit_rate, wasted_usd, break_kind, diagnosis_json, raw_request_body,
+        explicit_key, cost_status, generation_status, body_status, fp_version, cost_version)
+      VALUES ('p', ?, ?, 'openai', '/v1/chat/completions', 'gpt-5.4', 200, 10, ?, ?, ?, 0.01, 0.5, 0, 'NONE', ?, ?, ?, 'priced', 'complete', ?, 3, 1)`);
+    const u = JSON.stringify(usage);
+    const diag = JSON.stringify({ kind: "NONE", byteOffset: null, jsonPath: null, prevSnippet: "", currSnippet: "", summary: "s", wastedUsd: 0, wastedTokens: 0, cacheHitRate: 0.9 });
+    rows.forEach((r, i) => insert.run(i + 1, (i + 1) * 1_000, r.healed, r.changes, u, diag, r.body, r.key, r.body ? "stored" : "not_stored"));
+    db.exec("PRAGMA user_version = 8;");
+    db.close();
+    return path;
+  }
+  const rowKeys = (path: string) => {
+    const store = new KvStore(path);
+    cleanups.push(() => { try { store.close(); } catch { /* closed */ } });
+    return (store as unknown as { db: DatabaseSync }).db.prepare("SELECT explicit_key FROM turns ORDER BY turn_index").all().map((r) => (r as { explicit_key: string | null }).explicit_key);
+  };
+  const withKey = JSON.stringify(chat([{ role: "user", content: "one" }], "kvdiff-p"));
+
+  it("a healed row without a usable heal record keeps kvdiff's spelling out of every partition", () => {
+    const keys = rowKeys(devDb([
+      { healed: 1, changes: "[]", key: promptCacheKeyId("kvdiff-p"), body: withKey },
+      { healed: 1, changes: "not json", key: "kvdiff-p", body: "" },
+    ]));
+    // Neither unkeyed (null) nor the client's key: each row is its own partition.
+    expect(keys[0]).not.toBeNull();
+    expect(keys[1]).not.toBeNull();
+    expect(keys[0]).not.toBe(promptCacheKeyId("kvdiff-p"));
+    expect(keys[1]).not.toBe(promptCacheKeyId("kvdiff-p"));
+    expect(keys[0]).not.toBe(keys[1]);
+  });
+
+  it("a healed bodyless row with a recorded change keeps the client's key (the schema step no longer wipes it)", () => {
+    const keys = rowKeys(devDb([{ healed: 1, changes: JSON.stringify(["reordered 2 tool definitions by name"]), key: "kvdiff-p", body: "" }]));
+    expect(keys).toEqual([promptCacheKeyId("kvdiff-p")]);
+  });
+
+  it("a recorded injection is still dropped, with and without a body", () => {
+    const note = JSON.stringify(["injected stable prompt_cache_key (kvdiff-p)"]);
+    const keys = rowKeys(devDb([
+      { healed: 1, changes: note, key: promptCacheKeyId("kvdiff-p"), body: withKey },
+      { healed: 1, changes: note, key: "kvdiff-p", body: "" },
+    ]));
+    expect(keys).toEqual([null, null]);
+  });
+
+  it("an unknown provenance keeps any other key, which only injection could not have set", () => {
+    const keys = rowKeys(devDb([{ healed: 1, changes: "[]", key: "client-raw", body: "" }]));
+    expect(keys).toEqual([promptCacheKeyId("client-raw")]);
+  });
+
+  it("a blank stored key is no key", () => {
+    const keys = rowKeys(devDb([{ healed: 0, changes: "[]", key: "   ", body: "" }, { healed: 0, changes: "[]", key: "", body: "" }]));
+    expect(keys).toEqual([null, null]);
+  });
+
+  it("a second open changes nothing", () => {
+    const path = devDb([{ healed: 1, changes: "[]", key: "kvdiff-p", body: "" }]);
+    const first = rowKeys(path);
+    const db = new DatabaseSync(path);
+    db.exec("UPDATE turns SET fp_version = NULL; PRAGMA user_version = 8;");
+    db.close();
+    expect(rowKeys(path)).toEqual(first);
+  });
+});

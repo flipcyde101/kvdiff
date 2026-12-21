@@ -71,7 +71,9 @@ function record(
     (prev, turnIndex): NewTurn => ({
       sessionId: "s", turnIndex, timestampMs: at + 200, requestStartedMs: at, provider,
       endpoint: provider === "anthropic" ? "/v1/messages" : "/v1/chat/completions",
-      model, statusCode: 200, latencyMs: 200, healed: opts.healed === true, healChanges: [], usage,
+      // A healed turn records its changes; the proxy's injection note is what marks the key as kvdiff's.
+      model, statusCode: 200, latencyMs: 200, healed: opts.healed === true,
+      healChanges: opts.healed === true ? ["injected stable prompt_cache_key (kvdiff-s)"] : [], usage,
       diagnosis: diagnose(prev), rawRequestBody: raw.toString("utf8"),
     }),
     { requestStartedMs: at, diagnose, ...(opts.storeBody === false ? { storeBody: false } : {}) }
@@ -340,6 +342,8 @@ describe("upgrade: keys an earlier 0.2 development build stored raw are rehashed
     insert.run(2, 2_000, 0, usage, diag, "", SECRET_KEY, "not_stored", 3);
     insert.run(3, 3_000, 0, usage, diag, "", sessionKey, "not_stored", 3);
     insert.run(4, 4_000, 1, usage, diag, "", "kvdiff-p", "not_stored", 3);
+    // Every build that injected the key recorded it among the turn's heal changes.
+    db.prepare("UPDATE turns SET heal_changes_json = ? WHERE turn_index = 4").run(JSON.stringify(["injected stable prompt_cache_key (kvdiff-p)"]));
     db.exec("PRAGMA user_version = 6;");
     db.close();
 

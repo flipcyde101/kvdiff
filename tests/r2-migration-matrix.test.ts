@@ -91,8 +91,13 @@ function insertOldWriter(
     `INSERT INTO turns (session_id, turn_index, timestamp_ms, provider, endpoint, model, status_code, latency_ms, healed,
        heal_changes_json, usage_json, cost_usd, cache_hit_rate, wasted_usd, break_kind, diagnosis_json, raw_request_body,
        raw_request_body_gz, explicit_key, first_user_hash, system_hash, message_count, cost_status)
-     VALUES (?, ?, ?, 'openai', '/v1/responses', 'gpt-5.4', 200, 10, ?, '[]', ?, 0.01, 0, 0, ?, ?, ?, ?, ?, ?, NULL, 1, 'priced')`
-  ).run(session, i, 1_766_000_000_000 + i * 1_000, opts.healedKey ? 1 : 0, usage(1_000, 0), "FIRST_TURN", diag("FIRST_TURN"), plain, gz, key, fhash);
+     VALUES (?, ?, ?, 'openai', '/v1/responses', 'gpt-5.4', 200, 10, ?, ?, ?, 0.01, 0, 0, ?, ?, ?, ?, ?, ?, NULL, 1, 'priced')`
+  ).run(
+    session, i, 1_766_000_000_000 + i * 1_000, opts.healedKey ? 1 : 0,
+    // Every build that injected the key recorded it among the turn's heal changes.
+    JSON.stringify(opts.healedKey ? [`injected stable prompt_cache_key (${key})`] : []),
+    usage(1_000, 0), "FIRST_TURN", diag("FIRST_TURN"), plain, gz, key, fhash
+  );
 }
 
 const shorthand = (text: string) => JSON.stringify({ model: "gpt-5.4", input: text });
