@@ -120,15 +120,11 @@ describe("schema 10: no compaction loss in stored rows", () => {
     }
   });
 
-  it("a confirmed compaction with a kept part keeps its one-time re-cache", () => {
+  it("a confirmed compaction whose requests are gone is no longer confirmed (Astra R04; a proven one is kept, see r10-r04)", () => {
     const compaction = { ...base, confidence: "confirmed", expected: true, evidenceGaps: [], prefixService: "served", recacheUsd: 0.0034, attribution: "estimated" };
-    const path = devDb("COMPACTED", diag("COMPACTED", { compaction, wastedUsd: 0.0034, wastedTokens: 200 }));
-    const store = open(path);
-    const t = store.getSessionTurns("p")[1];
-    expect(t.diagnosis.kind).toBe("COMPACTED");
-    expect(t.diagnosis.compaction?.confidence).toBe("confirmed");
-    expect(t.diagnosis.wastedUsd).toBeGreaterThan(0);
-    expect(store.getSessionSummary("p")!.compactionCount).toBe(1);
+    const t = expectUnmeasured(devDb("COMPACTED", diag("COMPACTED", { compaction, wastedUsd: 0.0034, wastedTokens: 200 })));
+    expect(t.diagnosis.compaction).not.toHaveProperty("attribution");
+    expect(t.diagnosis.summary).toMatch(/as a confirmed compaction/);
   });
 
   it("a history only shaped like a compaction keeps its counted loss", () => {

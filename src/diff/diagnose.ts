@@ -358,6 +358,30 @@ function keptPrefixService(
   return cacheReadTokens >= kept ? "served" : "unknown";
 }
 
+/**
+ * Whether this build's rule still confirms a compaction an earlier build recorded as confirmed, from
+ * the two stored requests and the counts (Astra R04, historical part): the request is structured
+ * like a compaction of the earlier one with no structural gap, and the kept part's service is shown
+ * (see keptPrefixService). The continuity link is not rechecked: the earlier build's store chose the
+ * baseline. False when a body is missing, so a confirmation nothing backs is withdrawn.
+ */
+export function compactionStillConfirmed(
+  provider: ProviderKind,
+  prevBody: string | null,
+  currBody: string | null,
+  baselineUsage: TokenUsage,
+  currUsage: TokenUsage
+): boolean {
+  if (!prevBody || !currBody) return false;
+  const prevObj = safeJsonParse(prevBody);
+  const currObj = safeJsonParse(currBody);
+  if (!prevObj || !currObj) return false;
+  const shape = detectCompaction(provider, prevObj, currObj);
+  if (!shape || shape.gaps.length > 0) return false;
+  const totalPrompt = effectivePromptTokens(currUsage);
+  return keptPrefixService(shape, effectivePromptTokens(baselineUsage), currUsage.cacheReadTokens, totalPrompt) === "served";
+}
+
 /** Provider-specific advice for keeping the prefix in front of the history cached across compaction. */
 function compactionAdvice(provider: ProviderKind): string {
   if (provider === "anthropic") {

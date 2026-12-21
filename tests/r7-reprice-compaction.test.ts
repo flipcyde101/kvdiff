@@ -7,6 +7,7 @@ import { KvStore } from "../src/store.js";
 import { detectCompaction } from "../src/diff/compaction.js";
 import { estimateCost } from "../src/pricing.js";
 import type { CacheDiagnosis, TokenUsage, TurnRecord } from "../src/types.js";
+import { DEMO_SUMMARY_DETAIL, DEMO_SYSTEM, DEMO_TOOLS } from "./helpers/compaction-sizes.js";
 
 /**
  * Seventh review, N35.
@@ -49,7 +50,17 @@ describe("N35: a repriced compaction keeps one re-cache figure", () => {
     const store = new KvStore(path);
     store.createSession({ id: "s", label: "s", healed: false });
     store.recordTurn(turn(1, { ...compacted, kind: "FIRST_TURN", wastedUsd: 0, wastedTokens: 0, compaction: undefined, prevTurnIndex: null }));
-    const saved = store.recordTurn(turn(2, compacted));
+    // Requests sized like the demo, so this build's proof still confirms the compaction when the pass
+    // re-evaluates it (Astra R04, historical part).
+    const CC = "This session is being continued from a previous conversation that ran out of context. The conversation is summarized below: ";
+    const demo = (messages: unknown[]) => JSON.stringify({ model: "claude-sonnet-4-5", system: DEMO_SYSTEM, tools: DEMO_TOOLS, messages });
+    const history = Array.from({ length: 16 }, (_, i) => ({ role: i % 2 === 0 ? "user" : "assistant", content: i === 0 ? "Fix the duplicate charge race." : `Step ${i}: ran the tests again.` }));
+    const db0 = (store as unknown as { db: DatabaseSync }).db;
+    db0.prepare("UPDATE turns SET raw_request_body = ?, usage_json = ? WHERE turn_index = 1").run(
+      demo(history),
+      JSON.stringify({ ...usage, cacheReadTokens: 112_000, cacheWriteTokens: 4_640, inputTokens: 160, totalPromptTokens: 116_800 })
+    );
+    const saved = store.recordTurn({ ...turn(2, compacted), rawRequestBody: demo([{ role: "user", content: `${CC}a per-event lock now serializes the webhook deliveries. ${DEMO_SUMMARY_DETAIL}` }]) });
     expect(saved.diagnosis.compaction?.recacheUsd).toBe(stale);
     store.close();
 

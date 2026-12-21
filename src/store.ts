@@ -31,7 +31,7 @@ import {
 } from "./diff/thread.js";
 import { costStatusFor, estimateCost, isCostAvailable } from "./pricing.js";
 import { cacheMeasured, effectivePromptTokens } from "./usage.js";
-import { cacheTtlMs, cacheTtlPolicy, diagnoseCacheBreak } from "./diff/diagnose.js";
+import { cacheTtlMs, cacheTtlPolicy, compactionStillConfirmed, diagnoseCacheBreak } from "./diff/diagnose.js";
 
 const GZIP_MIN_BYTES = 256;
 /** A diagnosis that still carries a prompt excerpt. */
@@ -465,7 +465,8 @@ function withoutRetiredFacts(c: Record<string, unknown>): Record<string, unknown
   return {
     ...rest,
     ...(gaps ? { evidenceGaps: gaps.filter((g) => g !== RETIRED_GAP) } : {}),
-    ...(c.prefixService === "short" ? { prefixService: "unknown" } : {}),
+    // An empty kept part was never served (Neon S04), so a former "served" goes with the marker.
+    ...(c.prefixService === "short" || (c.keptPrefixEmpty === true && c.prefixService === "served") ? { prefixService: "unknown" } : {}),
   };
 }
 
@@ -474,7 +475,9 @@ function retiredCompactionSummary(c: Record<string, unknown>, formerKind: string
   const before = c.messagesBefore;
   const after = c.messagesAfter;
   const counts = Number.isFinite(before) && Number.isFinite(after) ? ` (${String(before)} → ${String(after)} messages)` : "";
-  const recorded = formerKind === "NONE" ? "as a cache hit with a measured $0" : "with a counted loss";
+  // What the earlier build recorded, so the explanation does not claim a loss it never counted (B10-07).
+  const recorded =
+    formerKind === "NONE" ? "as a cache hit with a measured $0" : formerKind === "COMPACTED" ? "as a confirmed compaction" : "with a counted loss";
   return (
     `Possible context compaction${counts}, recorded by an earlier kvdiff build ${recorded}. ` +
     "kvdiff counts no miss on a compaction and confirms one only when the cache reads cover a known, nonempty kept part, " +
@@ -931,7 +934,14 @@ export class KvStore {
         diagnosis.summary.startsWith(LEGACY_COMPACTION_SUMMARY));
     // No compaction loss (schema 10): a development build's counted loss on an agent's compaction is
     // unmeasured now, never $0. A 0.1.x downgrade above stays an ordinary miss (D02).
-    const unmeasuredCompaction = !downgrade && retiredCompactionLoss(diagnosis);
+    // A compaction an earlier development build confirmed is checked against this build's proof from
+    // the stored requests and counts; one the proof no longer backs, or whose evidence is gone, is
+    // withdrawn to a possible compaction (Astra R04, historical part). This build's own rows are
+    // priced when recorded and only come back here after a schema reset, which re-confirms them while
+    // their bodies are stored; one recorded without bodies would be withdrawn, so a later reset must
+    // leave settled rows out, as the reset to schema 11 leaves out settled bodyless keys.
+    const unmeasuredCompaction =
+      !downgrade && (retiredCompactionLoss(diagnosis) || this.confirmationWithdrawn(r, diagnosis));
     const kind = downgrade ? "HISTORY_MUTATED" : unmeasuredCompaction ? "NONE" : (diagnosis.kind ?? "UNKNOWN");
     // Only a measurement backs a loss figure, a zero included (N02): an unmeasured turn's $0 is unknown.
     const measuredUsage = measurementEligible(usage, complete, kind);
@@ -1037,11 +1047,14 @@ export class KvStore {
       const cleaned = withoutRetiredFacts(stored);
       if (unmeasuredCompaction) {
         // The loss is not measured: no tokens, dollars or time, and no confirmation.
-        const c = cleaned ?? stored;
+        // No attribution (there is no re-cache to attribute), and the evidence gaps a possible compaction
+        // always carries: an explicit empty list when nothing structural is missing (Neon T05).
+        const { attribution: _attribution, ...c } = cleaned ?? stored;
+        const gaps = Array.isArray(c.evidenceGaps) ? c.evidenceGaps : [];
         sets.push("'$.kind', 'NONE'", "'$.wastedTokens', 0", "'$.summary', ?", "'$.compaction', json(?)");
         params.push(
           retiredCompactionSummary(c, diagnosis.kind),
-          JSON.stringify({ ...c, confidence: "possible", expected: false, prefixService: "unknown", recacheUsd: null })
+          JSON.stringify({ ...c, confidence: "possible", expected: false, evidenceGaps: gaps, prefixService: "unknown", recacheUsd: null })
         );
         diagnosisExpr = "json_remove(diagnosis_json, '$.wastedMs')";
       } else if (cleaned) {
@@ -1087,6 +1100,31 @@ export class KvStore {
    * after this one's when both starts are known (equal starts allowed). Null otherwise, also for a
    * reference to the row itself or to another provider's turn (F04).
    */
+  /**
+   * Whether a stored confirmed compaction is withdrawn by this build's proof (see
+   * compactionStillConfirmed): its baseline turn, the two request bodies and both measurements are
+   * read back, and a missing one withdraws it.
+   */
+  private confirmationWithdrawn(r: RepriceRow, d: Partial<CacheDiagnosis>): boolean {
+    if (d.kind !== "COMPACTED" || d.compaction?.confidence !== "confirmed") return false;
+    const curr = parseLegacyUsage(r.usage_json);
+    const prevIndex = d.prevTurnIndex;
+    if (!curr || !cacheMeasured(curr) || typeof prevIndex !== "number" || !Number.isInteger(prevIndex)) return true;
+    const body = (id: number) => {
+      const b = this.db.prepare("SELECT raw_request_body, raw_request_body_gz FROM turns WHERE id = ?").get(id) as
+        | { raw_request_body: string; raw_request_body_gz: Uint8Array | null }
+        | undefined;
+      return b ? decodeStoredBody(b.raw_request_body, b.raw_request_body_gz) : null;
+    };
+    const prev = this.db
+      .prepare("SELECT id, usage_json FROM turns WHERE session_id = ? AND turn_index = ? AND id != ? AND provider = ? ORDER BY id LIMIT 1")
+      .get(r.session_id, prevIndex, r.id, r.provider) as { id: number; usage_json: string } | undefined;
+    const prevUsage = prev ? parseLegacyUsage(prev.usage_json) : null;
+    if (!prev || !prevUsage || !cacheMeasured(prevUsage)) return true;
+    const strip = (u: TokenUsage): TokenUsage => ({ ...u, effectivePromptTokens: undefined });
+    return !compactionStillConfirmed(r.provider as ProviderKind, body(Number(prev.id)), body(Number(r.id)), strip(prevUsage), strip(curr));
+  }
+
   private legacyBaselinePrompt(current: RepriceRow, prevTurnIndex: unknown): { promptTokens: number } | null {
     if (typeof prevTurnIndex !== "number" || !Number.isInteger(prevTurnIndex)) return null;
     if (prevTurnIndex >= Number(current.turn_index)) return null;
