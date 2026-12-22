@@ -902,6 +902,7 @@ export function diagnoseCacheBreak(params: {
     summary = `Prompt (${totalPrompt} tokens) is below ${provider} minimum cacheable prefix threshold.`;
   } else if (
     prevCachedNothing &&
+    cacheMeasured(prevUsage) &&
     located.appendOnly &&
     expectedCacheable > 0 &&
     expectedCacheable < anthropicMinCacheTokens(currModel) &&

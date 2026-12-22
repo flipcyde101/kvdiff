@@ -97,6 +97,11 @@ describe("Claude minimum cacheable prompt lengths", () => {
     expect(write).toMatchObject({ kind: "LOOKBACK_MISS", wastedTokens: 750 });
   });
 
+  it("does not call the earlier prompt too short when its size was not fully reported", () => {
+    const d = missOf("claude-opus-5-6", 512, 0, {}, { reported: { ...REPORTED, prompt: false } });
+    expect(d.kind).toBe("LOOKBACK_MISS");
+  });
+
   it("does not say cached tokens were re-read when none were cached", () => {
     expect(missOf("claude-opus-5-6", 511, 0).summary).not.toContain("previously cached");
     expect(missOf("claude-opus-5-6", 512, 0).summary).not.toContain("previously cached");
