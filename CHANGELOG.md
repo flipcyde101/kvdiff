@@ -6,7 +6,7 @@ All notable changes to kvdiff are recorded here. The format follows [Keep a Chan
 
 ### Added
 
-- Prices for Claude Opus 5.6, Claude Sonnet 5.6 and GPT-6.2 Astra. Before, their turns and cache losses read `price unknown`. The rate table was checked again on 2026-12-22.
+- Prices for Claude Opus 5.6, Claude Sonnet 5.6 and GPT-6.2 Astra. Before, their turns and cache losses read `price unknown`. The rate table was checked again on 2026-12-22. Turns recorded by 0.1.x are repriced when the database is opened; turns recorded by a 0.2.0 build stay `price unknown`.
 
 ## [0.2.0] - 2026-12-21
 
