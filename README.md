@@ -210,6 +210,30 @@ A compaction is recognised from the request: the history got shorter, most of th
 
 ## Honest Comparison
 
+**You may not need kvdiff.** Providers and editors now explain many cache misses themselves. Try what you already have first (checked 2026-12-22):
+
+| Built in | What it tells you | What it leaves out |
+|---|---|---|
+| [Anthropic cache diagnostics](https://platform.claude.com/docs/en/build-with-claude/cache-diagnostics) | Whether the model, system prompt, tools or messages changed first, and about how many tokens missed | Which tool, message or text changed; dollars |
+| [OpenAI prompt cache diagnostics](https://developers.openai.com/api/docs/guides/prompt-caching/diagnostics) (Responses API, GPT-5.6 and later) | One of nine reasons, and about how many tokens missed | Which tool, message or text changed; dollars |
+| [Claude Code `/usage`](https://code.claude.com/docs/en/prompt-caching) | Hit ratio, miss count and, when known, the likely cause of the last miss | The text that changed; dollars per miss |
+| [VS Code Cache Explorer](https://code.visualstudio.com/docs/agents/agent-troubleshooting/cache-explorer) | A side-by-side text diff of consecutive requests in a VS Code chat session | Dollars; requests made outside VS Code chat |
+
+Other open-source tools work on the same problem:
+
+| Feature | `kvdiff` | [`cachetap`](https://github.com/lu666by/cachetap) | [`cachebreak`](https://github.com/Prime-agentai/cachebreak) | [`claude-code-cache-fix`](https://github.com/cnighswonger/claude-code-cache-fix) |
+|---|---|---|---|---|
+| **How it works** | Local proxy, plus an offline log audit | Local proxy | Reads Claude Code transcripts, no proxy | Local proxy |
+| **Covers** | Anthropic, OpenAI, Gemini, `llama.cpp`/vLLM | Anthropic, OpenAI, OpenAI-compatible local servers | Claude Code | Claude Code |
+| **Shows what changed** | Byte offset, JSON path and excerpt | Text diff | Changed system block (first differing characters) or tool names | Prefix diff on older Claude Code versions only |
+| **Prices each miss** | Yes | Yes | Yes | Not documented |
+| **CI gate** | Yes | Yes | Yes | Not documented |
+| **Fixes requests** | Opt-in tool order, cache key and clock lines; **not for Claude Code yet** | No | No | **Yes, for Claude Code** |
+
+**Use kvdiff when** you build an agent or MCP server and need the exact change, when you work across providers or on Gemini, or when you run local models. **Use something else when** `/usage` already answers your question, or when you want Claude Code's requests repaired today: `claude-code-cache-fix` does that and kvdiff doesn't.
+
+Usage trackers and observability platforms answer different questions:
+
 | Feature | `kvdiff` | `ccusage` / `codexbar` | `ContextSpy` | Langfuse / Phoenix |
 |---|---|---|---|---|
 | **Install & Infra** | 1 cmd (`npx`), built-in `node:sqlite` | 1 cmd (`npx`/binary) | 1 cmd (`npx`) | Docker + Postgres/ClickHouse |
