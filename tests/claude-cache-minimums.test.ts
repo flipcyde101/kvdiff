@@ -72,7 +72,12 @@ describe("Claude minimum cacheable prompt lengths", () => {
     it.each(models)(`%s needs ${minimum} tokens`, (model) => {
       expect(anthropicMinCacheTokens(model)).toBe(minimum);
       expect(missOf(model, minimum - 1, 0)).toMatchObject({ kind: "PREFIX_TOO_SHORT", wastedTokens: 0, wastedUsd: 0 });
-      expect(missOf(model, minimum, 0).kind).not.toBe("PREFIX_TOO_SHORT");
+      // At the minimum the earlier request, 50 tokens shorter, still cached nothing: nothing to lose.
+      const crossing = missOf(model, minimum, 0);
+      expect(crossing).toMatchObject({ kind: "PREFIX_TOO_SHORT", wastedTokens: 0, wastedUsd: 0 });
+      expect(crossing.summary).toContain(`previous prompt (${(minimum - 50).toLocaleString("en-US")} tokens)`);
+      // Once the earlier request reached the minimum and was cached, the miss is a loss.
+      expect(missOf(model, minimum + 50, minimum)).toMatchObject({ kind: "TTL_EXPIRED", wastedTokens: minimum });
     });
   }
 

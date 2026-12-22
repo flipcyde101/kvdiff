@@ -900,6 +900,18 @@ export function diagnoseCacheBreak(params: {
   ) {
     kind = "PREFIX_TOO_SHORT";
     summary = `Prompt (${totalPrompt} tokens) is below ${provider} minimum cacheable prefix threshold.`;
+  } else if (
+    prevCachedNothing &&
+    located.appendOnly &&
+    expectedCacheable > 0 &&
+    expectedCacheable < anthropicMinCacheTokens(currModel)
+  ) {
+    // The conversation grew past the minimum: the previous prompt was too short to leave a cached
+    // prefix, so this request had none to read and lost nothing.
+    kind = "PREFIX_TOO_SHORT";
+    summary =
+      `The previous prompt (${fmtInt(expectedCacheable)} tokens) was below the model's minimum cacheable length ` +
+      `(${fmtInt(anthropicMinCacheTokens(currModel))} tokens), so it left no cached prefix to read.`;
   } else if (locationReason && verdict && prevPolicy) {
     kind = "TTL_EXPIRED";
     ttlUncertain = true;
