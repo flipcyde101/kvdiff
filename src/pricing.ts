@@ -6,7 +6,7 @@ import { costMeasured, effectivePromptTokens } from "./usage.js";
  * Every price is USD per 1M tokens at the provider's standard (non-batch, non-priority,
  * global-routing) tier. Rates change: re-verify every family and bump this date together.
  */
-export const PRICING_AS_OF = "2026-12-20";
+export const PRICING_AS_OF = "2026-12-22";
 
 /** Official rate cards the table was read from on PRICING_AS_OF. */
 export const PRICING_SOURCES = {
@@ -63,7 +63,7 @@ function tokenRates(input: number, cachedInput: number, output: number, cacheWri
 
 // Anthropic: https://platform.claude.com/docs/en/about-claude/pricing (Claude API, global routing).
 // Cache writes: 5m = 1.25x and 1h = 2x base input; hits 0.1x except Fable/Mythos 5.1+ (0.025x) and
-// Opus/Sonnet 5.5 (0.05x). Every value below is copied from the page, not derived.
+// Opus/Sonnet 5.5 and 5.6 (0.05x). Every value below is copied from the page, not derived.
 // Model IDs: https://platform.claude.com/docs/en/about-claude/models/model-ids-and-versions
 // (dateless IDs from the 4.6 generation on; `claude-{name}-{major}-{minor}-{YYYYMMDD}` before it).
 // Bedrock (`anthropic.` / `global.anthropic.`) and Vertex (`@YYYYMMDD`) IDs are priced by AWS and
@@ -73,7 +73,7 @@ const ANTHROPIC_FAMILIES: PricingFamily[] = [
   { id: "anthropic/claude-fable-5-2", provider: "anthropic", ids: ["claude-fable-5-2", "claude-mythos-5-2"], rates: claude(8, 10, 16, 0.2, 40) },
   { id: "anthropic/claude-fable-5-1", provider: "anthropic", ids: ["claude-fable-5-1", "claude-mythos-5-1"], rates: claude(10, 12.5, 20, 0.25, 50) },
   { id: "anthropic/claude-fable-5", provider: "anthropic", ids: ["claude-fable-5", "claude-mythos-5"], rates: claude(10, 12.5, 20, 1, 50) },
-  { id: "anthropic/claude-opus-5-5", provider: "anthropic", ids: ["claude-opus-5-5"], rates: claude(4, 5, 8, 0.2, 20) },
+  { id: "anthropic/claude-opus-5-5", provider: "anthropic", ids: ["claude-opus-5-6", "claude-opus-5-5"], rates: claude(4, 5, 8, 0.2, 20) },
   {
     id: "anthropic/claude-opus-4-6-to-5",
     provider: "anthropic",
@@ -89,7 +89,7 @@ const ANTHROPIC_FAMILIES: PricingFamily[] = [
     datedOnly: true,
     rates: claude(15, 18.75, 30, 1.5, 75),
   },
-  { id: "anthropic/claude-sonnet-5-5", provider: "anthropic", ids: ["claude-sonnet-5-5"], rates: claude(2, 2.5, 4, 0.1, 10) },
+  { id: "anthropic/claude-sonnet-5-5", provider: "anthropic", ids: ["claude-sonnet-5-6", "claude-sonnet-5-5"], rates: claude(2, 2.5, 4, 0.1, 10) },
   // Sonnet 5's $2 / $10 introductory price became the standard price (page footnote 3).
   { id: "anthropic/claude-sonnet-5", provider: "anthropic", ids: ["claude-sonnet-5"], rates: claude(2, 2.5, 4, 0.2, 10) },
   { id: "anthropic/claude-sonnet-4-6", provider: "anthropic", ids: ["claude-sonnet-4-6"], rates: claude(3, 3.75, 6, 0.3, 15) },
@@ -118,8 +118,7 @@ const OPENAI_FAMILIES: PricingFamily[] = [
   {
     id: "openai/gpt-6.3-astra",
     provider: "openai",
-    // gpt-6.2-astra is not on the page; it stays unknown rather than borrowing 6.3's rates.
-    ids: ["gpt-6.3-astra"],
+    ids: ["gpt-6.3-astra", "gpt-6.2-astra"],
     rates: tokenRates(8, 0.4, 40, 10),
     longContext: { aboveTokens: OPENAI_LONG_ABOVE, rates: tokenRates(16, 0.8, 60, 20) },
   },

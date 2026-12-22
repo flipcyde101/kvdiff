@@ -10,7 +10,7 @@ import {
   OPENAI_FIXTURE,
   type FixtureModel,
   type FixtureRates,
-} from "./fixtures/official-rates-2026-12-20.js";
+} from "./fixtures/official-rates-2026-12-22.js";
 
 const OFFICIAL_SOURCES = [
   "https://platform.claude.com/docs/en/about-claude/pricing",
