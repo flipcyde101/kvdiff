@@ -12,6 +12,7 @@ All notable changes to kvdiff are recorded here. The format follows [Keep a Chan
 
 - Claude's minimum cacheable prompt length now follows Anthropic's table (checked 2026-12-22): 512 tokens for Fable and Mythos 5, 5.1 and 5.2, Opus 5, 5.5 and 5.6, Sonnet 5.5 and 5.6, and Haiku 5.5 (kvdiff used 1,024, and 2,048 for Haiku 5.5), and 2,048 for Opus 4.7 and Mythos Preview (kvdiff used 1,024). Opus 4.7 on Amazon Bedrock uses Bedrock's own 4,096. Later 5.x models are assumed to keep 512. Before, a prompt between the two values that only added to the earlier one and read and wrote no cache was reported as `PREFIX_TOO_SHORT` with no loss, or, for Opus 4.7 and Mythos Preview, as a miss with another cause. Diagnoses already stored are not recomputed.
 - The first Claude request to reach the minimum cacheable length no longer counts a loss. The request before it was too short to cache, but kvdiff read the miss as `LOOKBACK_MISS` and priced the whole previous prompt as lost; it now reads as `PREFIX_TOO_SHORT` with no loss.
+- A `PREFIX_TOO_SHORT` summary no longer says that previously cached tokens were re-read.
 
 ## [0.2.0] - 2026-12-21
 

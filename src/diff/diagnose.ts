@@ -1008,7 +1008,7 @@ export function diagnoseCacheBreak(params: {
       " this is how hybrid or recurrent-attention models (Qwen 3.5, Qwen 4 and similar) behave in llama.cpp, so any change re-reads the whole prompt. Keep the prefix byte-stable.";
   }
 
-  summary += reread + notes;
+  summary += (kind === "PREFIX_TOO_SHORT" ? "" : reread) + notes;
 
   return {
     ...base,

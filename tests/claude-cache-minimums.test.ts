@@ -81,6 +81,12 @@ describe("Claude minimum cacheable prompt lengths", () => {
     });
   }
 
+  it("does not say cached tokens were re-read when none were cached", () => {
+    expect(missOf("claude-opus-5-6", 511, 0).summary).not.toContain("previously cached");
+    expect(missOf("claude-opus-5-6", 512, 0).summary).not.toContain("previously cached");
+    expect(missOf("claude-opus-5-6", 562, 512).summary).toContain("Re-read 512 of 512 previously cached tokens");
+  });
+
   it("keeps the earlier value for models the table no longer lists", () => {
     expect(anthropicMinCacheTokens("claude-sonnet-4-5-20250929")).toBe(1_024);
     expect(anthropicMinCacheTokens("claude-sonnet-4-20250514")).toBe(1_024);
