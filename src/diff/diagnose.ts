@@ -261,7 +261,7 @@ function locateRawBreak(prevBuf: Buffer, currBuf: Buffer): LocatedBreak {
 export function anthropicMinCacheTokens(model: string): number {
   // Some gateways write the version with a dot (`claude-sonnet-5.6`).
   const id = model.replace(/(\d)\.(\d)/g, "$1-$2");
-  if (/(?:fable|mythos|opus|haiku)-5(?!\d)|sonnet-5-[5-9](?!\d)/i.test(id)) return 512;
+  if (/(?:fable|mythos|opus|haiku)-5(?!\d)|sonnet-5-(?:[5-9]|[1-9]\d)(?!\d)/i.test(id)) return 512;
   if (/anthropic\.claude-opus-4-7(?!\d)|opus-4-[56](?!\d)|4-[56]-opus|haiku-4-5(?!\d)|4-5-haiku/i.test(id)) return 4_096;
   if (/opus-4-7(?!\d)|mythos-preview|haiku/i.test(id)) return 2_048;
   return 1_024;
