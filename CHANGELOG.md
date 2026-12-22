@@ -4,6 +4,8 @@ All notable changes to kvdiff are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-22
+
 ### Added
 
 - Prices for Claude Opus 5.6, Claude Sonnet 5.6 and GPT-6.2 Astra. The 0.2.0 price table had no rate for them, so their turns and cache losses read `price unknown`. The rate table was checked again on 2026-12-22. Turns from 0.1.x that 0.2.0 has not opened yet are repriced when the database is opened; turns 0.2.0 recorded or already processed stay as they are.
@@ -224,7 +226,8 @@ First public release.
 - Local storage in `node:sqlite` with no native addons.
 - `kvdiff --demo`: seeded sessions that need no API keys.
 
-[Unreleased]: https://github.com/flipcyde101/kvdiff/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/flipcyde101/kvdiff/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/flipcyde101/kvdiff/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/flipcyde101/kvdiff/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/flipcyde101/kvdiff/releases/tag/v0.1.2
 [0.1.1]: https://github.com/flipcyde101/kvdiff/releases/tag/v0.1.1
