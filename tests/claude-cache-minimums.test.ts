@@ -83,6 +83,17 @@ describe("Claude minimum cacheable prompt lengths", () => {
     expect(anthropicMinCacheTokens("claude-3-5-haiku-20241022")).toBe(2_048);
   });
 
+  // Bedrock's table, https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html, read
+  // 2026-12-22: the same minimums as Anthropic's except for Opus 4.7.
+  it("uses Bedrock's own minimum for Opus 4.7", () => {
+    for (const id of ["anthropic.claude-opus-4-7", "global.anthropic.claude-opus-4-7", "us.anthropic.claude-opus-4-7"]) {
+      expect(anthropicMinCacheTokens(id)).toBe(4_096);
+    }
+    expect(anthropicMinCacheTokens("anthropic/claude-opus-4-7")).toBe(2_048);
+    expect(anthropicMinCacheTokens("anthropic.claude-opus-5-6")).toBe(512);
+    expect(anthropicMinCacheTokens("anthropic.claude-haiku-4-5-20251001-v1:0")).toBe(4_096);
+  });
+
   it("does not take a date or a longer version number for a listed version", () => {
     expect(anthropicMinCacheTokens("claude-sonnet-5-20261001")).toBe(1_024);
     expect(anthropicMinCacheTokens("claude-sonnet-5-55")).toBe(1_024);
