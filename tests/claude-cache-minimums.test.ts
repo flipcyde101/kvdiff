@@ -101,6 +101,13 @@ describe("Claude minimum cacheable prompt lengths", () => {
     expect(anthropicMinCacheTokens("anthropic/claude-opus-4.6")).toBe(4_096);
   });
 
+  // A minimum that is too high hides a real loss, so a later 5.x keeps its family's newest value.
+  it("expects 512 tokens of later 5.x models", () => {
+    for (const id of ["claude-fable-5-3", "claude-mythos-5-3", "claude-opus-5-7", "claude-sonnet-5-7", "claude-haiku-5-6"]) {
+      expect(anthropicMinCacheTokens(id)).toBe(512);
+    }
+  });
+
   it("does not take a date or a longer version number for a listed version", () => {
     expect(anthropicMinCacheTokens("claude-sonnet-5-20261001")).toBe(1_024);
     expect(anthropicMinCacheTokens("claude-sonnet-5-55")).toBe(1_024);

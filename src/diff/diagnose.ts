@@ -252,15 +252,16 @@ function locateRawBreak(prevBuf: Buffer, currBuf: Buffer): LocatedBreak {
 /**
  * Claude's minimum cacheable prompt length ("Cache limitations",
  * https://platform.claude.com/docs/en/build-with-claude/prompt-caching, read 2026-12-22). A later
- * 5.x Fable, Mythos or Opus is taken to keep its family's 512; any other model the table does not
- * list gets 1,024, or 2,048 for a Haiku. Amazon Bedrock's table
+ * 5.x model is taken to keep its family's newest value, 512, because a minimum that is too high
+ * records a real loss as none; any other model the table does not list gets 1,024, or 2,048 for a
+ * Haiku. Amazon Bedrock's table
  * (https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html, read 2026-12-22) has
  * the same minimums except for Opus 4.7, which needs 4,096 there.
  */
 export function anthropicMinCacheTokens(model: string): number {
   // Some gateways write the version with a dot (`claude-sonnet-5.6`).
   const id = model.replace(/(\d)\.(\d)/g, "$1-$2");
-  if (/(?:fable|mythos|opus)-5(?!\d)|sonnet-5-[56](?!\d)|haiku-5-5(?!\d)/i.test(id)) return 512;
+  if (/(?:fable|mythos|opus|haiku)-5(?!\d)|sonnet-5-[5-9](?!\d)/i.test(id)) return 512;
   if (/anthropic\.claude-opus-4-7(?!\d)|opus-4-[56](?!\d)|4-[56]-opus|haiku-4-5(?!\d)|4-5-haiku/i.test(id)) return 4_096;
   if (/opus-4-7(?!\d)|mythos-preview|haiku/i.test(id)) return 2_048;
   return 1_024;
