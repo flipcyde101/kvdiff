@@ -29,11 +29,14 @@ const OFFICIAL: Array<[number, string[]]> = [
 
 const REPORTED = { prompt: true, cacheRead: true, cacheWrite: true, output: true };
 
-/** An append-only follow-up, 10 minutes later, that read and wrote no cache. */
-function missOf(model: string, totalPrompt: number) {
+/**
+ * An append-only follow-up, 10 minutes later, that read and wrote no cache. `cached` is what the
+ * earlier request wrote: 0 when it was itself below the minimum.
+ */
+function missOf(model: string, totalPrompt: number, cached: number) {
   const opener = { role: "user", content: [{ type: "text", text: "first question", cache_control: { type: "ephemeral" } }] };
   const body = (messages: unknown[]) => ({ model, system: "You are a coding agent.", messages });
-  const cached = totalPrompt - 50;
+  const earlier = totalPrompt - 50;
   const prevTurn: TurnRecord = {
     id: 1,
     sessionId: "s",
@@ -47,7 +50,7 @@ function missOf(model: string, totalPrompt: number) {
     latencyMs: 1,
     healed: false,
     healChanges: [],
-    usage: { inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: cached, outputTokens: 10, totalPromptTokens: cached, usageAvailable: true, reported: REPORTED },
+    usage: { inputTokens: earlier - cached, cacheReadTokens: 0, cacheWriteTokens: cached, outputTokens: 10, totalPromptTokens: earlier, usageAvailable: true, reported: REPORTED },
     costUsd: 0,
     diagnosis: { kind: "FIRST_TURN", byteOffset: null, jsonPath: null, prevSnippet: "", currSnippet: "", summary: "", wastedUsd: 0, cacheHitRate: 0 },
     rawRequestBody: JSON.stringify(body([opener])),
@@ -68,8 +71,8 @@ describe("Claude minimum cacheable prompt lengths", () => {
   for (const [minimum, models] of OFFICIAL) {
     it.each(models)(`%s needs ${minimum} tokens`, (model) => {
       expect(anthropicMinCacheTokens(model)).toBe(minimum);
-      expect(missOf(model, minimum - 1).kind).toBe("PREFIX_TOO_SHORT");
-      expect(missOf(model, minimum).kind).toBe("TTL_EXPIRED");
+      expect(missOf(model, minimum - 1, 0)).toMatchObject({ kind: "PREFIX_TOO_SHORT", wastedTokens: 0, wastedUsd: 0 });
+      expect(missOf(model, minimum, 0).kind).not.toBe("PREFIX_TOO_SHORT");
     });
   }
 
@@ -87,9 +90,10 @@ describe("Claude minimum cacheable prompt lengths", () => {
   });
 
   it("prices the loss of an 800-token miss instead of recording it as free", () => {
-    const d = missOf("claude-opus-5-6", 800);
+    const d = missOf("claude-opus-5-6", 800, 750);
     expect(d.kind).toBe("TTL_EXPIRED");
-    expect(d.wastedTokens).toBeGreaterThan(0);
-    expect(d.wastedUsd).toBeGreaterThan(0);
+    expect(d.wastedTokens).toBe(750);
+    // Input 4 minus cache read 0.20, USD per million tokens.
+    expect(d.wastedUsd).toBeCloseTo((750 * (4 - 0.2)) / 1e6, 10);
   });
 });
