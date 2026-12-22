@@ -12,9 +12,10 @@ const usage = (u: Partial<TokenUsage>): TokenUsage => ({
 });
 
 describe("H9: pricing lookup refuses impossible snapshots and provider mismatches", () => {
-  it("prices gpt-6.2-astra as unknown: it has no verified rate of its own", () => {
-    expect(lookupModelPricingInfo("gpt-6.2-astra", "openai").known).toBe(false);
+  it("prices listed Astra models only: an unlisted variant never borrows a rate", () => {
+    expect(lookupModelPricingInfo("gpt-6.2-astra", "openai").known).toBe(true);
     expect(lookupModelPricingInfo("gpt-6.3-astra", "openai").known).toBe(true);
+    expect(lookupModelPricingInfo("gpt-6.1-astra", "openai").known).toBe(false);
   });
 
   it("rejects snapshot suffixes that are not calendar dates", () => {

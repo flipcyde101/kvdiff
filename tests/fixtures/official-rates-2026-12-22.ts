@@ -1,7 +1,7 @@
 /**
  * Independently transcribed list prices (USD per 1M tokens) used to check src/pricing.ts.
  *
- * Read on 2026-12-20 from the providers' official pricing pages:
+ * Read on 2026-12-22 from the providers' official pricing pages:
  *   Anthropic: https://platform.claude.com/docs/en/about-claude/pricing
  *   OpenAI:    https://developers.openai.com/api/docs/pricing  (Standard tier)
  *   Google:    https://ai.google.dev/gemini-api/docs/pricing  (redirects to https://aistudio.google.com/docs/pricing; Standard paid tier, text input)
@@ -10,7 +10,7 @@
  * from the code under test proves nothing.
  */
 
-export const FIXTURE_AS_OF = "2026-12-20";
+export const FIXTURE_AS_OF = "2026-12-22";
 
 export interface FixtureRates {
   input: number;
@@ -50,6 +50,7 @@ export const ANTHROPIC_FIXTURE: FixtureModel[] = [
   { model: "claude-mythos-5-2", standard: a(8, 10, 16, 0.2, 40) },
   { model: "claude-fable-5-1", standard: a(10, 12.5, 20, 0.25, 50) },
   { model: "claude-fable-5", standard: a(10, 12.5, 20, 1, 50) },
+  { model: "claude-opus-5-6", standard: a(4, 5, 8, 0.2, 20) },
   { model: "claude-opus-5-5", standard: a(4, 5, 8, 0.2, 20) },
   { model: "claude-opus-5", standard: a(5, 6.25, 10, 0.5, 25) },
   { model: "claude-opus-4-8", standard: a(5, 6.25, 10, 0.5, 25) },
@@ -59,6 +60,7 @@ export const ANTHROPIC_FIXTURE: FixtureModel[] = [
   { model: "claude-opus-4-5-20251101", standard: a(5, 6.25, 10, 0.5, 25) },
   { model: "claude-opus-4-1-20250805", standard: a(15, 18.75, 30, 1.5, 75) },
   { model: "claude-opus-4-20250514", standard: a(15, 18.75, 30, 1.5, 75) },
+  { model: "claude-sonnet-5-6", standard: a(2, 2.5, 4, 0.1, 10) },
   { model: "claude-sonnet-5-5", standard: a(2, 2.5, 4, 0.1, 10) },
   { model: "claude-sonnet-5", standard: a(2, 2.5, 4, 0.2, 10) },
   { model: "claude-sonnet-4-6", standard: a(3, 3.75, 6, 0.3, 15) },
@@ -77,6 +79,7 @@ export const ANTHROPIC_FIXTURE: FixtureModel[] = [
 
 export const OPENAI_FIXTURE: FixtureModel[] = [
   { model: "gpt-6.3-astra", standard: o(8, 0.4, 40, 10), long: o(16, 0.8, 60, 20), longAbove: 272_000 },
+  { model: "gpt-6.2-astra", standard: o(8, 0.4, 40, 10), long: o(16, 0.8, 60, 20), longAbove: 272_000 },
   { model: "gpt-6-astra", standard: o(10, 1, 50, 12.5), long: o(20, 2, 75, 25), longAbove: 272_000 },
   { model: "gpt-6.2-sol", standard: o(2, 0.1, 10, 2.5), long: o(4, 0.2, 15, 5), longAbove: 272_000 },
   { model: "gpt-6.1-sol", standard: o(2, 0.1, 10, 2.5), long: o(4, 0.2, 15, 5), longAbove: 272_000 },
@@ -125,7 +128,7 @@ export const GEMINI_SCHEDULED_FIXTURE = {
 };
 
 /**
- * Names that must NOT get a price: not on any official page on 2026-12-20, retired, priced by a
+ * Names that must NOT get a price: not on any official page on 2026-12-22, retired, priced by a
  * third party (Bedrock, Vertex), or an unrecognized variant of a known family.
  */
 export const MUST_BE_UNKNOWN: Array<{ model: string; provider?: "anthropic" | "openai" | "gemini" }> = [
@@ -139,8 +142,6 @@ export const MUST_BE_UNKNOWN: Array<{ model: string; provider?: "anthropic" | "o
   { model: "o3" },
   { model: "o4-mini" },
   { model: "gpt-6.2-sol-turbo" },
-  // Not on the OpenAI page; earlier builds aliased it to gpt-6.3-astra without verification.
-  { model: "gpt-6.2-astra" },
   { model: "gpt-4o-9999-99-99" },
   { model: "claude-sonnet-4-5-20251399" },
   { model: "claude-sonnet-4-5", provider: "openai" },
@@ -158,6 +159,7 @@ export const MUST_BE_UNKNOWN: Array<{ model: string; provider?: "anthropic" | "o
   { model: "claude-opus-4-6-20260101" },
   { model: "claude-opus-4-1" },
   { model: "anthropic.claude-opus-5-5" },
+  { model: "anthropic.claude-opus-5-6" },
   { model: "global.anthropic.claude-fable-5-2" },
   { model: "claude-haiku-4-5@20251001" },
   { model: "deepseek-chat", provider: "openai" },

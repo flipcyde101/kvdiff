@@ -73,8 +73,8 @@ describe("previous-build rows already marked priced are re-evaluated once", () =
   const rows = [
     // 1. A failed stream the previous build priced from preliminary counters (N04).
     { generation: "provider_error", cost: 0.08, kind: "HISTORY_MUTATED", diagnosis: diag("HISTORY_MUTATED", { wastedUsd: 0.02, wastedTokens: 5_000 }) },
-    // 2. The unsupported alias the previous build priced.
-    { provider: "openai", model: "gpt-6.2-astra", cost: 0.5 },
+    // 2. A made-up unlisted model stored with a price, as the previous build did for an alias.
+    { provider: "openai", model: "gpt-6.1-astra", cost: 0.5 },
     // 3. A no-loss kind with a positive dollar loss and no token count (N02): unknown, not kept.
     { kind: "PREFIX_TOO_SHORT", wasted: 0.2, diagnosis: diag("PREFIX_TOO_SHORT", { wastedUsd: 0.2 }) },
     // 4. A hit with an explicit $0 and no token count: an explicit zero.

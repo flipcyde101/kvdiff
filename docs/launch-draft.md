@@ -8,7 +8,7 @@ Status: DRAFT. Nothing here has been posted. Posting needs the owner's approval.
 
 **Body:**
 
-Prompt caching only works while the start of each request is byte-identical to the last one. When it breaks, the provider tells you the cache missed and nothing else. In agent sessions with a lot of MCP tools, I kept paying full price for turns that should have been cached and could not see why.
+Prompt caching only works while the start of each request is byte-identical to the last one. When it breaks, by default the provider only reports token counts. In agent sessions with a lot of MCP tools, I kept paying full price for turns that should have been cached and could not see why.
 
 kvdiff is a local proxy you put in front of Claude Code, Codex, Gemini CLI or a local llama.cpp server (`npx @drod915/kvdiff -- claude`). It diffs each request against the previous one at the byte level, maps the first differing byte to a JSON path, and classifies the break: tools reordered, a tool description changed, a timestamp in the system prompt, TTL expired, model switched.
 
