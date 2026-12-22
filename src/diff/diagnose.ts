@@ -249,9 +249,21 @@ function locateRawBreak(prevBuf: Buffer, currBuf: Buffer): LocatedBreak {
   };
 }
 
+/**
+ * Claude's minimum cacheable prompt length ("Cache limitations",
+ * https://platform.claude.com/docs/en/build-with-claude/prompt-caching, read 2026-12-22). A later
+ * 5.x model is taken to keep its family's newest value, 512, because a minimum that is too high
+ * records a real loss as none; any other model the table does not list gets 1,024, or 2,048 for a
+ * Haiku. Amazon Bedrock's table
+ * (https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html, read 2026-12-22) has
+ * the same minimums except for Opus 4.7, which needs 4,096 there.
+ */
 export function anthropicMinCacheTokens(model: string): number {
-  if (/opus-4-[56]|4-[56]-opus|haiku-4-5|4-5-haiku/i.test(model)) return 4_096;
-  if (/haiku/i.test(model)) return 2_048;
+  // Some gateways write the version with a dot (`claude-sonnet-5.6`).
+  const id = model.replace(/(\d)\.(\d)/g, "$1-$2");
+  if (/(?:fable|mythos|opus|haiku)-5(?!\d)|sonnet-5-(?:[5-9]|[1-9]\d)(?!\d)/i.test(id)) return 512;
+  if (/anthropic\.claude-opus-4-7(?!\d)|opus-4-[56](?!\d)|4-[56]-opus|haiku-4-5(?!\d)|4-5-haiku/i.test(id)) return 4_096;
+  if (/opus-4-7(?!\d)|mythos-preview|haiku/i.test(id)) return 2_048;
   return 1_024;
 }
 
@@ -888,6 +900,23 @@ export function diagnoseCacheBreak(params: {
   ) {
     kind = "PREFIX_TOO_SHORT";
     summary = `Prompt (${totalPrompt} tokens) is below ${provider} minimum cacheable prefix threshold.`;
+  } else if (
+    prevCachedNothing &&
+    cacheMeasured(prevUsage) &&
+    located.appendOnly &&
+    expectedCacheable > 0 &&
+    expectedCacheable < anthropicMinCacheTokens(currModel) &&
+    // The minimum is a guess for a model kvdiff does not know (a gateway alias). A read here is shorter
+    // than the previous prompt, and so than the minimum; it, or a write under the minimum, disproves it.
+    currUsage.cacheReadTokens === 0 &&
+    (currUsage.cacheWriteTokens === 0 || currUsage.cacheWriteTokens >= anthropicMinCacheTokens(currModel))
+  ) {
+    // The conversation grew past the minimum: the previous prompt was too short to leave a cached
+    // prefix, so this request had none to read and lost nothing.
+    kind = "PREFIX_TOO_SHORT";
+    summary =
+      `The previous prompt (${fmtInt(expectedCacheable)} tokens) was below the model's minimum cacheable length ` +
+      `(${fmtInt(anthropicMinCacheTokens(currModel))} tokens), so it left no cached prefix to read.`;
   } else if (locationReason && verdict && prevPolicy) {
     kind = "TTL_EXPIRED";
     ttlUncertain = true;
@@ -984,7 +1013,7 @@ export function diagnoseCacheBreak(params: {
       " this is how hybrid or recurrent-attention models (Qwen 3.5, Qwen 4 and similar) behave in llama.cpp, so any change re-reads the whole prompt. Keep the prefix byte-stable.";
   }
 
-  summary += reread + notes;
+  summary += (kind === "PREFIX_TOO_SHORT" ? "" : reread) + notes;
 
   return {
     ...base,
