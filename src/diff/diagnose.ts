@@ -904,7 +904,11 @@ export function diagnoseCacheBreak(params: {
     prevCachedNothing &&
     located.appendOnly &&
     expectedCacheable > 0 &&
-    expectedCacheable < anthropicMinCacheTokens(currModel)
+    expectedCacheable < anthropicMinCacheTokens(currModel) &&
+    // The minimum is a guess for a model kvdiff does not know (a gateway alias). A read here is shorter
+    // than the previous prompt, and so than the minimum; it, or a write under the minimum, disproves it.
+    currUsage.cacheReadTokens === 0 &&
+    (currUsage.cacheWriteTokens === 0 || currUsage.cacheWriteTokens >= anthropicMinCacheTokens(currModel))
   ) {
     // The conversation grew past the minimum: the previous prompt was too short to leave a cached
     // prefix, so this request had none to read and lost nothing.

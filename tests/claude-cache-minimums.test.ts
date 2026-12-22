@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { anthropicMinCacheTokens, diagnoseCacheBreak } from "../src/diff/diagnose.js";
-import type { TurnRecord } from "../src/types.js";
+import type { TokenUsage, TurnRecord } from "../src/types.js";
 
 // "Cache limitations" table, https://platform.claude.com/docs/en/build-with-claude/prompt-caching,
 // read 2026-12-22.
@@ -31,9 +31,10 @@ const REPORTED = { prompt: true, cacheRead: true, cacheWrite: true, output: true
 
 /**
  * An append-only follow-up, 10 minutes later, that read and wrote no cache. `cached` is what the
- * earlier request wrote: 0 when it was itself below the minimum.
+ * earlier request wrote: 0 when it was itself below the minimum. `now` and `before` replace usage
+ * fields of the follow-up and of the earlier request.
  */
-function missOf(model: string, totalPrompt: number, cached: number) {
+function missOf(model: string, totalPrompt: number, cached: number, now: Partial<TokenUsage> = {}, before: Partial<TokenUsage> = {}) {
   const opener = { role: "user", content: [{ type: "text", text: "first question", cache_control: { type: "ephemeral" } }] };
   const body = (messages: unknown[]) => ({ model, system: "You are a coding agent.", messages });
   const earlier = totalPrompt - 50;
@@ -50,7 +51,7 @@ function missOf(model: string, totalPrompt: number, cached: number) {
     latencyMs: 1,
     healed: false,
     healChanges: [],
-    usage: { inputTokens: earlier - cached, cacheReadTokens: 0, cacheWriteTokens: cached, outputTokens: 10, totalPromptTokens: earlier, usageAvailable: true, reported: REPORTED },
+    usage: { inputTokens: earlier - cached, cacheReadTokens: 0, cacheWriteTokens: cached, outputTokens: 10, totalPromptTokens: earlier, usageAvailable: true, reported: REPORTED, ...before },
     costUsd: 0,
     diagnosis: { kind: "FIRST_TURN", byteOffset: null, jsonPath: null, prevSnippet: "", currSnippet: "", summary: "", wastedUsd: 0, cacheHitRate: 0 },
     rawRequestBody: JSON.stringify(body([opener])),
@@ -63,7 +64,7 @@ function missOf(model: string, totalPrompt: number, cached: number) {
     currModel: model,
     currTimestampMs: 600_000,
     currRequestStartMs: 600_000,
-    currUsage: { inputTokens: totalPrompt, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 10, totalPromptTokens: totalPrompt, usageAvailable: true, reported: REPORTED },
+    currUsage: { inputTokens: totalPrompt, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 10, totalPromptTokens: totalPrompt, usageAvailable: true, reported: REPORTED, ...now },
   });
 }
 
@@ -80,6 +81,21 @@ describe("Claude minimum cacheable prompt lengths", () => {
       expect(missOf(model, minimum + 50, minimum)).toMatchObject({ kind: "TTL_EXPIRED", wastedTokens: minimum });
     });
   }
+
+  it("counts no loss when the first request to reach the minimum writes the cache", () => {
+    const d = missOf("claude-opus-5-6", 512, 0, { inputTokens: 0, cacheWriteTokens: 512 });
+    expect(d).toMatchObject({ kind: "PREFIX_TOO_SHORT", wastedTokens: 0, wastedUsd: 0 });
+  });
+
+  // An alias hides the model, so 1,024 is a guess; caching less than that proves it wrong.
+  it("does not call the earlier prompt too short when the counters contradict the minimum", () => {
+    const read = missOf("team-chat", 800, 0, { inputTokens: 0, cacheReadTokens: 512, cacheWriteTokens: 288 });
+    expect(read).toMatchObject({ kind: "LOOKBACK_MISS", wastedTokens: 238 });
+    const readPastMinimum = missOf("team-chat", 1_050, 0, { inputTokens: 0, cacheReadTokens: 512, cacheWriteTokens: 538 });
+    expect(readPastMinimum).toMatchObject({ kind: "LOOKBACK_MISS", wastedTokens: 488 });
+    const write = missOf("team-chat", 800, 0, { inputTokens: 0, cacheWriteTokens: 800 });
+    expect(write).toMatchObject({ kind: "LOOKBACK_MISS", wastedTokens: 750 });
+  });
 
   it("does not say cached tokens were re-read when none were cached", () => {
     expect(missOf("claude-opus-5-6", 511, 0).summary).not.toContain("previously cached");
