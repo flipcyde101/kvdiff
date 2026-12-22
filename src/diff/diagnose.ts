@@ -270,13 +270,13 @@ export function anthropicMinCacheTokens(model: string): number {
 
 /**
  * The minimum to hold the previous prompt against, for a turn that read no cache. For a model kvdiff
- * does not know (a gateway alias) anthropicMinCacheTokens is a guess, and a cached prefix shorter than
- * it proves it too high; 512, the lowest minimum either table lists, is then used. A request's 1h
- * breakpoints come before its 5m ones, so its 1h write count is the length of a cached prefix.
+ * does not know (a gateway alias) anthropicMinCacheTokens is a guess, and a write shorter than it
+ * proves it too high; 512, the lowest minimum either table lists, is then used. Without a read, the
+ * total write count is the longest cached prefix. Its 1h part alone may be under the minimum.
  */
 function minCacheTokensGivenWrite(model: string, usage: TokenUsage): number {
   const minimum = anthropicMinCacheTokens(model);
-  const written = usage.cacheWrite1hTokens || usage.cacheWriteTokens;
+  const written = usage.cacheWriteTokens;
   return written > 0 && written < minimum ? LOWEST_ANTHROPIC_MIN_CACHE_TOKENS : minimum;
 }
 
