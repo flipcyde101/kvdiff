@@ -21,9 +21,9 @@
 
 ## The problem
 
-Prompt caching can cut the input cost of a long agent session sharply (cached input is billed at a fraction of the normal rate), but only while the start of every request stays byte-for-byte identical. One reordered tool definition or one timestamp in the system prompt silently drops you back to full price, and by default the provider only reports token counts. Its opt-in diagnostics name the part that changed, not the exact text.
+Prompt caching can cut the input cost of a long agent session sharply (cached input is billed at a fraction of the normal rate), but only while the start of every request stays byte-for-byte identical. One reordered tool definition or one timestamp in the system prompt can silently put part or all of that prompt back at full price, and by default the provider only reports token counts. Its opt-in diagnostics name the part that changed, not the exact text.
 
-kvdiff sits between your agent and the provider as a local proxy, compares each request with the previous one byte by byte, and tells you the exact byte offset and JSON path where the cached prefix broke, what kind of break it was, and what it cost.
+kvdiff sits between your agent and the provider as a local proxy, compares each request with the previous one byte by byte, and tells you what kind of break it was, the exact byte offset and JSON path of the first change when there is one, and an estimated cost when the usage and price are known.
 
 ---
 
@@ -224,13 +224,13 @@ Other open-source tools work on the same problem:
 | Feature | `kvdiff` | [`cachetap`](https://github.com/lu666by/cachetap) | [`cachebreak`](https://github.com/Prime-agentai/cachebreak) | [`claude-code-cache-fix`](https://github.com/cnighswonger/claude-code-cache-fix) |
 |---|---|---|---|---|
 | **How it works** | Local proxy, plus an offline log audit | Local proxy | Reads Claude Code transcripts, no proxy | Local proxy |
-| **Covers** | Anthropic, OpenAI, Gemini, `llama.cpp`/vLLM | Anthropic, OpenAI, OpenAI-compatible local servers | Claude Code | Claude Code |
+| **Covers** | Anthropic, OpenAI, Gemini (native API), `llama.cpp`/vLLM | Anthropic, OpenAI, OpenAI-compatible local servers | Claude Code | Claude Code |
 | **Shows what changed** | Byte offset, JSON path and excerpt | Block path, character offset and text diff | System block (first differing characters), tool names, message number, parameter or model | Opt-in prefix diff (`CACHE_FIX_PREFIXDIFF=1`) |
-| **Prices each miss** | Yes | Yes | Yes | Not documented |
+| **Estimates the cost of each miss** | Yes, when usage and price are known | Yes | Yes | Not documented |
 | **CI gate** | Yes | Yes | Yes | Not documented |
-| **Fixes requests** | Opt-in tool order, cache key and clock lines; **not for Claude Code yet** | No | No | **Yes, for Claude Code** |
+| **Fixes requests** | Opt-in tool order, OpenAI cache key and clock lines; **not for Claude Code yet** | No | No | **Yes, for Claude Code** |
 
-**Use kvdiff when** you build an agent or MCP server and want the exact byte and JSON path, when you use Gemini, or when you want opt-in tool-order fixes for an agent other than Claude Code. **Use something else when** `/usage` already answers your question, when `cachetap` covers your providers and a text diff is enough, or when you want Claude Code's requests repaired: `claude-code-cache-fix` is built to do that and kvdiff doesn't yet.
+**Use kvdiff when** you build an agent or MCP server and want the exact byte and JSON path, when you use Gemini's native API, or when you want opt-in tool-order fixes for an agent other than Claude Code. **Use something else when** `/usage` already answers your question, when `cachetap` covers your providers and its block path, character offset and text diff are enough, or when you want Claude Code's requests repaired: `claude-code-cache-fix` is built to do that and kvdiff doesn't yet.
 
 Usage trackers and observability platforms answer different questions:
 
