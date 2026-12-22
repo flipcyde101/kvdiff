@@ -8,6 +8,10 @@ All notable changes to kvdiff are recorded here. The format follows [Keep a Chan
 
 - Prices for Claude Opus 5.6, Claude Sonnet 5.6 and GPT-6.2 Astra. The 0.2.0 price table had no rate for them, so their turns and cache losses read `price unknown`. The rate table was checked again on 2026-12-22. Turns from 0.1.x that 0.2.0 has not opened yet are repriced when the database is opened; turns 0.2.0 recorded or already processed stay as they are.
 
+### Fixed
+
+- Claude's minimum cacheable prompt length now follows Anthropic's table (checked 2026-12-22): 512 tokens for Fable 5 to 5.2, Mythos 5 to 5.2, Opus 5 to 5.6, Sonnet 5.5 and 5.6, and Haiku 5.5 (kvdiff used 1,024, and 2,048 for Haiku 5.5), and 2,048 for Opus 4.7 and Mythos Preview (kvdiff used 1,024). Before, a cache miss on a prompt between the two values read as `PREFIX_TOO_SHORT` with no loss, or, for Opus 4.7 and Mythos Preview, as a miss with another cause. Diagnoses already stored are not recomputed.
+
 ## [0.2.0] - 2026-12-21
 
 ### Added
