@@ -258,9 +258,11 @@ function locateRawBreak(prevBuf: Buffer, currBuf: Buffer): LocatedBreak {
  * the same minimums except for Opus 4.7, which needs 4,096 there.
  */
 export function anthropicMinCacheTokens(model: string): number {
-  if (/(?:fable|mythos|opus)-5(?!\d)|sonnet-5-[56](?!\d)|haiku-5-5(?!\d)/i.test(model)) return 512;
-  if (/anthropic\.claude-opus-4-7(?!\d)|opus-4-[56](?!\d)|4-[56]-opus|haiku-4-5(?!\d)|4-5-haiku/i.test(model)) return 4_096;
-  if (/opus-4-7(?!\d)|mythos-preview|haiku/i.test(model)) return 2_048;
+  // Some gateways write the version with a dot (`claude-sonnet-5.6`).
+  const id = model.replace(/(\d)\.(\d)/g, "$1-$2");
+  if (/(?:fable|mythos|opus)-5(?!\d)|sonnet-5-[56](?!\d)|haiku-5-5(?!\d)/i.test(id)) return 512;
+  if (/anthropic\.claude-opus-4-7(?!\d)|opus-4-[56](?!\d)|4-[56]-opus|haiku-4-5(?!\d)|4-5-haiku/i.test(id)) return 4_096;
+  if (/opus-4-7(?!\d)|mythos-preview|haiku/i.test(id)) return 2_048;
   return 1_024;
 }
 

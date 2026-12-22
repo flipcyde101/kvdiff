@@ -94,6 +94,13 @@ describe("Claude minimum cacheable prompt lengths", () => {
     expect(anthropicMinCacheTokens("anthropic.claude-haiku-4-5-20251001-v1:0")).toBe(4_096);
   });
 
+  it("reads the dotted version numbers some gateways use", () => {
+    expect(anthropicMinCacheTokens("anthropic/claude-sonnet-5.6")).toBe(512);
+    expect(anthropicMinCacheTokens("anthropic/claude-haiku-5.5")).toBe(512);
+    expect(anthropicMinCacheTokens("anthropic/claude-opus-4.7")).toBe(2_048);
+    expect(anthropicMinCacheTokens("anthropic/claude-opus-4.6")).toBe(4_096);
+  });
+
   it("does not take a date or a longer version number for a listed version", () => {
     expect(anthropicMinCacheTokens("claude-sonnet-5-20261001")).toBe(1_024);
     expect(anthropicMinCacheTokens("claude-sonnet-5-55")).toBe(1_024);
