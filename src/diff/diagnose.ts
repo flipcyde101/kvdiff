@@ -21,6 +21,7 @@ type PrefixService = NonNullable<CompactionFacts["prefixService"]>;
 
 const MINUTE_MS = 60_000;
 const OPENAI_MIN_CACHE_TOKENS = 1_024;
+const LOWEST_ANTHROPIC_MIN_CACHE_TOKENS = 512;
 const GEMINI_FLASH_MIN_CACHE_TOKENS = 1_024;
 const GEMINI_PRO_MIN_CACHE_TOKENS = 2_048;
 
@@ -265,6 +266,18 @@ export function anthropicMinCacheTokens(model: string): number {
   if (/anthropic\.claude-opus-4-7(?!\d)|opus-4-[56](?!\d)|4-[56]-opus|haiku-4-5(?!\d)|4-5-haiku/i.test(id)) return 4_096;
   if (/opus-4-7(?!\d)|mythos-preview|haiku/i.test(id)) return 2_048;
   return 1_024;
+}
+
+/**
+ * The minimum to hold the previous prompt against, for a turn that read no cache. For a model kvdiff
+ * does not know (a gateway alias) anthropicMinCacheTokens is a guess, and a cached prefix shorter than
+ * it proves it too high; 512, the lowest minimum either table lists, is then used. A request's 1h
+ * breakpoints come before its 5m ones, so its 1h write count is the length of a cached prefix.
+ */
+function minCacheTokensGivenWrite(model: string, usage: TokenUsage): number {
+  const minimum = anthropicMinCacheTokens(model);
+  const written = usage.cacheWrite1hTokens || usage.cacheWriteTokens;
+  return written > 0 && written < minimum ? LOWEST_ANTHROPIC_MIN_CACHE_TOKENS : minimum;
 }
 
 const UNAVAILABLE_TEXT: Record<LocationUnavailableReason, string> = {
@@ -905,18 +918,16 @@ export function diagnoseCacheBreak(params: {
     cacheMeasured(prevUsage) &&
     located.appendOnly &&
     expectedCacheable > 0 &&
-    expectedCacheable < anthropicMinCacheTokens(currModel) &&
-    // The minimum is a guess for a model kvdiff does not know (a gateway alias). A read here is shorter
-    // than the previous prompt, and so than the minimum; it, or a write under the minimum, disproves it.
+    // A read that is not a healthy hit is shorter than the previous prompt, so that prompt was long enough.
     currUsage.cacheReadTokens === 0 &&
-    (currUsage.cacheWriteTokens === 0 || currUsage.cacheWriteTokens >= anthropicMinCacheTokens(currModel))
+    expectedCacheable < minCacheTokensGivenWrite(currModel, currUsage)
   ) {
     // The conversation grew past the minimum: the previous prompt was too short to leave a cached
     // prefix, so this request had none to read and lost nothing.
     kind = "PREFIX_TOO_SHORT";
     summary =
       `The previous prompt (${fmtInt(expectedCacheable)} tokens) was below the model's minimum cacheable length ` +
-      `(${fmtInt(anthropicMinCacheTokens(currModel))} tokens), so it left no cached prefix to read.`;
+      `(${fmtInt(minCacheTokensGivenWrite(currModel, currUsage))} tokens), so it left no cached prefix to read.`;
   } else if (locationReason && verdict && prevPolicy) {
     kind = "TTL_EXPIRED";
     ttlUncertain = true;

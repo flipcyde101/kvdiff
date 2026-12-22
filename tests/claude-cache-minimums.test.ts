@@ -102,6 +102,22 @@ describe("Claude minimum cacheable prompt lengths", () => {
     expect(write).toMatchObject({ kind: "LOOKBACK_MISS", wastedTokens: 750 });
   });
 
+  it("still counts no loss when a disproved minimum leaves the earlier prompt under 512 tokens", () => {
+    const d = missOf("team-chat", 522, 0, { inputTokens: 10, cacheWriteTokens: 512 }, { inputTokens: 462, totalPromptTokens: 462 });
+    expect(d).toMatchObject({ kind: "PREFIX_TOO_SHORT", wastedTokens: 0, wastedUsd: 0 });
+    expect(d.summary).toContain("(462 tokens) was below the model's minimum cacheable length (512 tokens)");
+  });
+
+  // 1h breakpoints come before 5m ones, so the 1h count is the length of a cached prefix by itself.
+  it("checks the minimum against the 1h part of a mixed write", () => {
+    const d = missOf(
+      "team-chat", 1_410, 0,
+      { inputTokens: 10, cacheWriteTokens: 1_400, cacheWrite1hTokens: 800, cacheWrite5mTokens: 600 },
+      { inputTokens: 750, totalPromptTokens: 750 }
+    );
+    expect(d).toMatchObject({ kind: "LOOKBACK_MISS", wastedTokens: 750 });
+  });
+
   it("does not call the earlier prompt too short when its size was not fully reported", () => {
     const d = missOf("claude-opus-5-6", 512, 0, {}, { reported: { ...REPORTED, prompt: false } });
     expect(d.kind).toBe("LOOKBACK_MISS");
