@@ -15,10 +15,11 @@ import { caught, errno, opts, report } from "./helpers/export-fixtures.js";
  * Now it refuses (`publish_unsupported`) before the destination is created.
  */
 
-const cleanups = useCleanups();
+// Registered first, so it runs last: mocks stay in place while the cleanups run.
 afterEach(() => {
   vi.restoreAllMocks();
 });
+const cleanups = useCleanups();
 const tempDir = () => newDir(cleanups, "a10");
 
 /** An io without hard links that records which paths were created or written directly. */
