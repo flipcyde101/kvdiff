@@ -108,7 +108,8 @@ function formatHeal(turns: TurnSummary[]): string {
   let text = `${changed} of ${turns.length} ${turns.length === 1 ? "request" : "requests"} changed`;
   if (left > 0) {
     // The most common reason, the first seen among equals; a Map keeps insertion order.
-    const [reason, count] = [...reasons.entries()].reduce((best, entry) => (entry[1] > best[1] ? entry : best));
+    const counted = [...reasons.entries()];
+    const [reason, count] = counted.reduce((best, entry) => (entry[1] > best[1] ? entry : best), counted[0]);
     const why = count === left ? reason : `${count}: ${reason}; ${left - count}: other reasons`;
     text += `; ${left} forwarded as sent, not healed (${why})`;
   }

@@ -332,7 +332,7 @@ export function App() {
 
         {sessions.length > 1 && (
           <div class="session-row">
-            <label class="field-label" for="sess">
+            <label class="field-label" htmlFor="sess">
               Session
             </label>
             <select

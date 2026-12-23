@@ -16,6 +16,7 @@ import {
   type JsonObjectSpans,
   type JsonSpan,
 } from "./json-spans.js";
+import { compareCodeUnits } from "../strings.js";
 
 /*
  * Request healing is LOSSLESS by construction: it never re-serializes a request.
@@ -26,10 +27,6 @@ import {
  * is copied verbatim. Recursive schema-key sorting was removed on purpose: it could
  * change valid JSON values (see review finding H2) and is not offered.
  */
-
-function compareCodeUnit(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
 
 function sortKeyOf(buf: Buffer, span: JsonSpan): string {
   if (!isObjectAt(buf, span)) return "";
@@ -52,7 +49,7 @@ function sortKeyOf(buf: Buffer, span: JsonSpan): string {
 
 /** Stable sort of element indexes by tool name. */
 function sortedOrder(keys: string[], indexes: number[]): number[] {
-  return [...indexes].sort((a, b) => compareCodeUnit(keys[a], keys[b]) || a - b);
+  return [...indexes].sort((a, b) => compareCodeUnits(keys[a], keys[b]) || a - b);
 }
 
 /**
@@ -1236,7 +1233,7 @@ function stableJson(buf: Buffer, span: JsonSpan, gemini: boolean, depth: number)
   }
   const obj = readObject(buf, span.start);
   if (hasDuplicateKeys(obj) || (gemini && namedTwice(obj, () => false) !== null)) return null;
-  for (const m of [...obj.members].sort((a, b) => compareCodeUnit(a.key, b.key))) {
+  for (const m of [...obj.members].sort((a, b) => compareCodeUnits(a.key, b.key))) {
     const v = stableJson(buf, m.value, gemini, depth + 1);
     if (v === null) return null;
     out.push(`${JSON.stringify(m.key)}:${v}`);
@@ -1254,7 +1251,7 @@ function metaKey(provider: ProviderKind, buf: Buffer, obj: JsonObjectSpans, omit
   const gemini = provider === "gemini";
   if (hasDuplicateKeys(obj) || (gemini && namedTwice(obj, () => false) !== null)) return null;
   const kept: string[] = [];
-  for (const m of [...obj.members].sort((a, b) => compareCodeUnit(a.key, b.key))) {
+  for (const m of [...obj.members].sort((a, b) => compareCodeUnits(a.key, b.key))) {
     if (omit.includes(m.key) || (provider === "anthropic" && m.key === "cache_control")) continue;
     const v = stableJson(buf, m.value, gemini, 1);
     if (v === null) return null;

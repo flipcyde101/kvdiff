@@ -2916,7 +2916,7 @@ function chooseAncestor(candidates: AncestryCandidate[], fp: ConversationFingerp
   const ancestors = known.filter((c) => c.cmp!.ancestor);
   if (ancestors.length === 0) return null;
   // Longest proven ancestor; among equal lengths the newest (list order).
-  const bestAncestor = ancestors.reduce((best, c) => (c.cmp!.length > best.cmp!.length ? c : best));
+  const bestAncestor = ancestors.reduce((best, c) => (c.cmp!.length > best.cmp!.length ? c : best), ancestors[0]);
   const others = known.filter((c) => !c.cmp!.ancestor);
   const bestShared = others.reduce((max, c) => Math.max(max, c.cmp!.shared), 0);
   if (bestShared <= bestAncestor.cmp!.length) return { id: bestAncestor.id, relation: "ancestor" };

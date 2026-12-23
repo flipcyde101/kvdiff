@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { estimateCost, PRICING_AS_OF } from "../pricing.js";
 import { COST_UNCERTAIN_LABEL } from "../report/measure-labels.js";
+import { compareCodeUnits } from "../strings.js";
 import type { CostUncertaintyReason, TokenUsage } from "../types.js";
 import { effectivePromptTokens } from "../usage.js";
 
@@ -965,7 +966,7 @@ function summarizeSource(
     pricedRequests,
     unpricedRequests,
     priceCoverage: rows.length > 0 ? pricedRequests / rows.length : null,
-    unpricedModels: [...unpricedModels].sort(),
+    unpricedModels: [...unpricedModels].sort(compareCodeUnits),
     followupsChecked,
     lostEvents,
     lostTokens,
