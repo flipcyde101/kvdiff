@@ -12,6 +12,7 @@ export function startMockUpstream(handler: http.RequestListener, host = "127.0.0
     const server = http.createServer(handler);
     server.once("error", reject);
     server.listen(0, host, () => {
+      server.off("error", reject); // a later error must fail the test, not settle this promise again
       const addr = server.address();
       if (!addr || typeof addr === "string") {
         reject(new Error("mock upstream has no address"));
