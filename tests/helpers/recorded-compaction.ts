@@ -130,7 +130,7 @@ export function expectOrdinary(cleanups: Cleanups, path: string, gaps: string[] 
   expect(storedRow(path)).toEqual(first);
 }
 
-/** Token counts of the two turns predecessorNoteDb() records, and the note fields its tests share. */
+/** The compaction note fields and the stored diagnosis the tests of bodylessDb() share. */
 export const noteBase = { messagesBefore: 20, messagesAfter: 1, keptMessages: 0, replacedMessages: 20, keptPrefixTokens: 1_000, rewrittenTokens: 200 };
 export const noteDiagnosis = (kind: string, extra: Record<string, unknown>) =>
   JSON.stringify({ kind, byteOffset: 10, jsonPath: "$.messages[0]", prevSnippet: "", currSnippet: "", summary: "old", wastedUsd: 0.027, wastedTokens: 9_000, wastedMs: 1_200, cacheHitRate: 0.1, prevTurnIndex: 1, ...extra });

@@ -1,6 +1,6 @@
 import type { CacheDiagnosis, SessionSummary, TurnSummary } from "../../src/types.js";
 
-/** A three-turn session without breaks or compactions, for the report tests; `over` states what a test is about. */
+/** A three-turn session with one break and no compaction, for the report tests; `over` states what a test is about. */
 export function shareSession(over: Partial<SessionSummary> = {}): SessionSummary {
   return {
     id: "s",

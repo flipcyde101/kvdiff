@@ -16,7 +16,7 @@ describe("stripTrailingSlashes", () => {
     }
   });
 
-  it("reads a long run of slashes that is not at the end once", () => {
+  it("stays fast on a long run of slashes that is not at the end", () => {
     const text = `${"/".repeat(200_000)}x`;
     const started = performance.now();
     expect(stripTrailingSlashes(text)).toBe(text);
