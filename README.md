@@ -279,7 +279,7 @@ The UI and its data API (`/__kvdiff/api/sessions`, `/__kvdiff/api/sessions/<id>/
 
 ## Roadmap
 
-What 0.2.0 doesn't do yet, and what comes next. The order can change: [open an issue](https://github.com/flipcyde101/kvdiff/issues) to argue for something.
+What 0.2.1 doesn't do yet, and what comes next. The order can change: [open an issue](https://github.com/flipcyde101/kvdiff/issues) to argue for something.
 
 **Next**
 

@@ -30,7 +30,7 @@ const OFFICIAL: Array<[number, string[]]> = [
 const REPORTED = { prompt: true, cacheRead: true, cacheWrite: true, output: true };
 
 /**
- * An append-only follow-up, 10 minutes later, that read and wrote no cache. `cached` is what the
+ * An append-only follow-up, 10 minutes later, that read and wrote no cache; its last message has a breakpoint. `cached` is what the
  * earlier request wrote: 0 when it was itself below the minimum. `now` and `before` replace usage
  * fields of the follow-up and of the earlier request.
  */
@@ -60,7 +60,7 @@ function missOf(model: string, totalPrompt: number, cached: number, now: Partial
   return diagnoseCacheBreak({
     provider: "anthropic",
     prevTurn,
-    currBody: Buffer.from(JSON.stringify(body([opener, { role: "assistant", content: "answer" }, { role: "user", content: "follow-up" }]))),
+    currBody: Buffer.from(JSON.stringify(body([opener, { role: "assistant", content: "answer" }, { role: "user", content: [{ type: "text", text: "follow-up", cache_control: { type: "ephemeral" } }] }]))),
     currModel: model,
     currTimestampMs: 600_000,
     currRequestStartMs: 600_000,
@@ -91,10 +91,32 @@ describe("Claude minimum cacheable prompt lengths", () => {
   it("does not call the earlier prompt too short when the counters contradict the minimum", () => {
     const read = missOf("team-chat", 800, 0, { inputTokens: 0, cacheReadTokens: 512, cacheWriteTokens: 288 });
     expect(read).toMatchObject({ kind: "LOOKBACK_MISS", wastedTokens: 238 });
-    const readPastMinimum = missOf("team-chat", 1_050, 0, { inputTokens: 0, cacheReadTokens: 512, cacheWriteTokens: 538 });
-    expect(readPastMinimum).toMatchObject({ kind: "LOOKBACK_MISS", wastedTokens: 488 });
+    // Writes over the minimum too: only the read, shorter than the earlier prompt, disproves it.
+    const readOnly = missOf(
+      "team-chat", 1_550, 0,
+      { inputTokens: 14, cacheReadTokens: 512, cacheWriteTokens: 1_024 },
+      { inputTokens: 1_000, totalPromptTokens: 1_000 }
+    );
+    expect(readOnly).toMatchObject({ kind: "LOOKBACK_MISS", wastedTokens: 488 });
     const write = missOf("team-chat", 800, 0, { inputTokens: 0, cacheWriteTokens: 800 });
     expect(write).toMatchObject({ kind: "LOOKBACK_MISS", wastedTokens: 750 });
+  });
+
+  it("still counts no loss when a disproved minimum leaves the earlier prompt under 512 tokens", () => {
+    const d = missOf("team-chat", 522, 0, { inputTokens: 10, cacheWriteTokens: 512 }, { inputTokens: 462, totalPromptTokens: 462 });
+    expect(d).toMatchObject({ kind: "PREFIX_TOO_SHORT", wastedTokens: 0, wastedUsd: 0 });
+    expect(d.summary).toContain("(462 tokens) was below the model's minimum cacheable length (512 tokens)");
+  });
+
+  // The 1h count ends at the last 1h breakpoint, which can lie under the minimum when a later one does not.
+  it("does not take a short 1h part of a longer write for a lower minimum", () => {
+    const d = missOf(
+      "claude-opus-4-6", 4_200, 0,
+      { inputTokens: 0, cacheWriteTokens: 4_200, cacheWrite1hTokens: 3_000, cacheWrite5mTokens: 1_200 },
+      { inputTokens: 3_900, totalPromptTokens: 3_900 }
+    );
+    expect(d).toMatchObject({ kind: "PREFIX_TOO_SHORT", wastedTokens: 0, wastedUsd: 0 });
+    expect(d.summary).toContain("(4,096 tokens)");
   });
 
   it("does not call the earlier prompt too short when its size was not fully reported", () => {

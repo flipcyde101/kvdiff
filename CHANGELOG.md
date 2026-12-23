@@ -4,6 +4,8 @@ All notable changes to kvdiff are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-22
+
 ### Added
 
 - Prices for Claude Opus 5.6, Claude Sonnet 5.6 and GPT-6.2 Astra. The 0.2.0 price table had no rate for them, so their turns and cache losses read `price unknown`. The rate table was checked again on 2026-12-22. Turns from 0.1.x that 0.2.0 has not opened yet are repriced when the database is opened; turns 0.2.0 recorded or already processed stay as they are.
@@ -11,7 +13,7 @@ All notable changes to kvdiff are recorded here. The format follows [Keep a Chan
 ### Fixed
 
 - Claude's minimum cacheable prompt length now follows Anthropic's table (checked 2026-12-22): 512 tokens for Fable and Mythos 5, 5.1 and 5.2, Opus 5, 5.5 and 5.6, Sonnet 5.5 and 5.6, and Haiku 5.5 (kvdiff used 1,024, and 2,048 for Haiku 5.5), and 2,048 for Opus 4.7 and Mythos Preview (kvdiff used 1,024). Opus 4.7 on Amazon Bedrock uses Bedrock's own 4,096. Later 5.x models are assumed to keep 512. Before, a prompt between the two values that only added to the earlier one and read and wrote no cache was reported as `PREFIX_TOO_SHORT` with no loss, or, for Opus 4.7 and Mythos Preview, as a miss with another cause. Diagnoses already stored are not recomputed.
-- The first Claude request to reach the minimum cacheable length no longer counts a loss when it only adds to the request before it, on the same model, and that request reported no cache reads or writes. The earlier request was too short to cache, but kvdiff read the miss as `LOOKBACK_MISS` and priced the whole previous prompt as lost; it now reads as `PREFIX_TOO_SHORT` with no loss, unless the request's own cache counts show that the minimum kvdiff assumes for the model is too high.
+- A Claude cache miss no longer counts the previous prompt as lost when that prompt was too short to cache. Before, the first request to grow past the minimum read as `LOOKBACK_MISS` with the whole previous prompt priced as lost; it now reads as `PREFIX_TOO_SHORT` with no loss. This applies when the request only adds to the previous one on the same model, and the previous one reported its size and zero cache reads and writes. For a model name kvdiff does not know, the minimum is a guess: if everything the request wrote to the cache adds up to less than the guess, kvdiff uses 512 instead.
 - A `PREFIX_TOO_SHORT` summary no longer says that previously cached tokens were re-read.
 
 ## [0.2.0] - 2026-12-21
@@ -224,7 +226,8 @@ First public release.
 - Local storage in `node:sqlite` with no native addons.
 - `kvdiff --demo`: seeded sessions that need no API keys.
 
-[Unreleased]: https://github.com/flipcyde101/kvdiff/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/flipcyde101/kvdiff/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/flipcyde101/kvdiff/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/flipcyde101/kvdiff/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/flipcyde101/kvdiff/releases/tag/v0.1.2
 [0.1.1]: https://github.com/flipcyde101/kvdiff/releases/tag/v0.1.1
