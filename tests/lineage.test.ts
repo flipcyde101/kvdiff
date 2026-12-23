@@ -303,13 +303,13 @@ describe("M6: Responses API lineage and request-start ordering", () => {
   async function startProxy(opts: {
     session: string;
     healCacheKey?: boolean;
-    delayFor?: (body: Record<string, unknown>) => number;
+    /** The mock upstream waits for this before it answers, so a test can hold one reply back. */
+    beforeReply?: (body: Record<string, unknown>) => Promise<void> | void;
     stream?: boolean;
   }) {
     const upstream = await startMockUpstream(async (req, res) => {
       const body = await readJson(req);
-      const delay = opts.delayFor?.(body) ?? 0;
-      if (delay > 0) await new Promise((r) => setTimeout(r, delay));
+      await opts.beforeReply?.(body);
       const id = `resp_${inputMarker(body)}`;
       if (opts.stream) {
         res.writeHead(200, { "content-type": "text/event-stream" });
@@ -373,18 +373,30 @@ describe("M6: Responses API lineage and request-start ordering", () => {
 
   it("isolates concurrent subagents: interleaved, reverse completion, generated keys, distinct parent chains", async () => {
     const session = "s-concurrent";
-    // A's follow-up is slow and B's is fast, so B completes first although A was sent first.
+    // A's follow-up is held until B's is recorded, so B completes first although A was sent first.
+    // The order comes from these two signals, not from timing, so a busy machine cannot swap it.
+    let a2Arrived!: () => void;
+    const a2AtUpstream = new Promise<void>((r) => (a2Arrived = r));
+    let releaseA2!: () => void;
+    const a2Released = new Promise<void>((r) => (releaseA2 = r));
     const { store, post } = await startProxy({
       session,
       healCacheKey: true,
-      delayFor: (b) => (inputMarker(b) === "A2" ? 150 : 0),
+      beforeReply: (b) => {
+        if (inputMarker(b) !== "A2") return;
+        a2Arrived();
+        return a2Released;
+      },
     });
+    cleanups.push(() => releaseA2()); // runs first, so a failed assertion does not leave A2 hanging
     await Promise.all([post({ input: "A1" }), post({ input: "B1" })]);
     await waitForTurns(store, session, 2);
     const a2 = post({ previous_response_id: "resp_A1", input: "A2" });
-    await new Promise((r) => setTimeout(r, 20));
-    const b2 = post({ previous_response_id: "resp_B1", input: "B2" });
-    await Promise.all([a2, b2]);
+    await a2AtUpstream;
+    await post({ previous_response_id: "resp_B1", input: "B2" });
+    await waitForTurns(store, session, 3);
+    releaseA2();
+    await a2;
     await waitForTurns(store, session, 4);
     // Full-history follow-ups of both chains, sent together.
     await Promise.all([
