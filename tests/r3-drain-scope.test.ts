@@ -5,16 +5,8 @@ import { join } from "node:path";
 import { createServer, type AddressInfo } from "node:net";
 import { createProxyServer } from "../src/proxy/server.js";
 import { KvStore } from "../src/store.js";
-import { main } from "../src/cli.js";
 import { closeServer, deferred, readBody, startMockUpstream, withTimeout } from "./helpers/http.js";
-
-const frame = (obj: unknown) => `event: ${(obj as { type: string }).type}\ndata: ${JSON.stringify(obj)}\n\n`;
-const sse = (cacheRead: number, input: number) =>
-  [
-    frame({ type: "message_start", message: { usage: { input_tokens: input, cache_read_input_tokens: cacheRead, cache_creation_input_tokens: 0, output_tokens: 1 } } }),
-    frame({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 3 } }),
-    frame({ type: "message_stop" }),
-  ].join("");
+import { anthropicStream as sse, clientProgram, wrappedRun } from "./helpers/wrapped-run.js";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
@@ -105,47 +97,15 @@ describe("A07: recording outcomes are scoped to the session being judged", () =>
     cleanups.push(() => closeServer(upstream.server));
     const dir = mkdtempSync(join(tmpdir(), "kvdiff-a07-"));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
-    const child = `
-      const http = require("node:http");
-      const base = new URL(process.env.ANTHROPIC_BASE_URL);
-      const send = (messages, extra) => new Promise((resolve, reject) => {
-        const req = http.request({ host: base.hostname, port: base.port, method: "POST", path: "/v1/messages",
-          headers: Object.assign({ "content-type": "application/json", "anthropic-version": "2023-06-01" }, extra) }, (res) => {
-          res.on("data", () => {});
-          res.on("end", resolve);
-        });
-        req.on("error", reject);
-        req.end(JSON.stringify({ model: "claude-sonnet-4-5", stream: true, system: "sys", messages }));
-      });
-      (async () => {
-        const u = { role: "user", content: "hello" };
-        await send([u], {});
-        await send([u, { role: "assistant", content: "ok" }, { role: "user", content: "more" }], {});
-        await send([{ role: "user", content: "other-session" }], { "x-kvdiff-session": "someone-else" });
-        process.exit(0);
-      })().catch(() => process.exit(1));
-    `;
-    const stderr: string[] = [];
-    vi.spyOn(process.stderr, "write").mockImplementation(((chunk: string | Uint8Array) => {
-      stderr.push(String(chunk));
-      return true;
-    }) as typeof process.stderr.write);
-    const prevExit = process.exitCode;
-    cleanups.push(() => {
-      process.exitCode = prevExit;
-    });
-    await withTimeout(
-      main(
-        ["--db", join(dir, "kv.db"), "--upstream-anthropic", upstream.url, "--fail-on-break", "--min-hit-rate", "80", "--", process.execPath, "-e", child],
-        { ...process.env, KVDIFF_HOME: dir, ANTHROPIC_BASE_URL: "" }
-      ),
-      30_000,
-      "the wrapped run"
-    );
-    const code = process.exitCode;
-    process.exitCode = prevExit;
+    const program = clientProgram(`
+      const u = { role: "user", content: "hello" };
+      await send([u]);
+      await send([u, { role: "assistant", content: "ok" }, { role: "user", content: "more" }]);
+      await send([{ role: "user", content: "other-session" }], { "x-kvdiff-session": "someone-else" });
+    `);
+    const { code, stderr } = await wrappedRun(cleanups, dir, upstream.url, ["--fail-on-break", "--min-hit-rate", "80"], program);
     expect(call).toBe(3);
-    expect(code, stderr.join("")).toBe(0);
-    expect(stderr.join("")).not.toMatch(/could not be read/);
+    expect(code, stderr).toBe(0);
+    expect(stderr).not.toMatch(/could not be read/);
   }, 40_000);
 });
