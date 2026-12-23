@@ -1,25 +1,10 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { auditLocalLogs } from "../src/audit/logs.js";
+import { describe, expect, it } from "vitest";
+import { auditSource, claudeRaw, useLogDir } from "./helpers/audit-logs.js";
 
 /** Sixth review, S01 and F03: duplicate copies of one request, reconciled offline. */
 
-const dirs: string[] = [];
-afterEach(() => {
-  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
-});
-
-function logDir(lines: string[]): string {
-  const dir = mkdtempSync(join(tmpdir(), "kvdiff-audit-r6-"));
-  dirs.push(dir);
-  writeFileSync(join(dir, "s.jsonl"), lines.join("\n"), "utf8");
-  return dir;
-}
-const claudeRaw = (ts: string, id: string, usage: Record<string, unknown>) =>
-  JSON.stringify({ type: "assistant", timestamp: ts, requestId: id, message: { id, model: "claude-sonnet-4-5", usage } });
-const claudeOf = (dir: string) => auditLocalLogs({ path: dir, minPromptTokens: 1_000 }).sources.find((x) => x.source === "claude")!;
+const logDir = useLogDir();
+const claudeOf = (dir: string) => auditSource(dir, "claude");
 const at = (i: number) => `2026-12-17T10:00:0${i}Z`;
 
 describe("S01: complementary TTL buckets that together exceed the aggregate", () => {

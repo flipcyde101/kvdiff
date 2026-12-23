@@ -1,25 +1,10 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { auditLocalLogs } from "../src/audit/logs.js";
+import { describe, expect, it } from "vitest";
+import { auditSource, claudeRaw, useLogDir } from "./helpers/audit-logs.js";
 
 /** Fifth review, F02, F03 and M4: offline duplicate reconciliation and zero-prompt records. */
 
-const dirs: string[] = [];
-afterEach(() => {
-  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
-});
-
-function logDir(lines: string[]): string {
-  const dir = mkdtempSync(join(tmpdir(), "kvdiff-audit-r5-"));
-  dirs.push(dir);
-  writeFileSync(join(dir, "s.jsonl"), lines.join("\n"), "utf8");
-  return dir;
-}
-const claudeRaw = (ts: string, id: string, usage: Record<string, unknown>, model = "claude-sonnet-4-5") =>
-  JSON.stringify({ type: "assistant", timestamp: ts, requestId: id, message: { id, model, usage } });
-const claudeOf = (dir: string) => auditLocalLogs({ path: dir, minPromptTokens: 1_000 }).sources.find((x) => x.source === "claude")!;
+const logDir = useLogDir();
+const claudeOf = (dir: string) => auditSource(dir, "claude");
 const full = { input_tokens: 1_000, cache_read_input_tokens: 9_000, cache_creation_input_tokens: 0, output_tokens: 5 };
 
 describe("F02: once copies of a request name different models, it stays unpriced", () => {

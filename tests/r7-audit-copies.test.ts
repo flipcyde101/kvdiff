@@ -1,33 +1,14 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { describe, expect, it } from "vitest";
 import { auditLocalLogs } from "../src/audit/logs.js";
+import { auditSource, claudeRaw, permutations, useLogDir } from "./helpers/audit-logs.js";
 
 /** Seventh review, T02 and T03: copies of one request are reconciled the same way in every order. */
 
-const dirs: string[] = [];
-afterEach(() => {
-  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
-});
-
-function logDir(lines: string[]): string {
-  const dir = mkdtempSync(join(tmpdir(), "kvdiff-audit-r7-"));
-  dirs.push(dir);
-  writeFileSync(join(dir, "s.jsonl"), lines.join("\n"), "utf8");
-  return dir;
-}
+const logDir = useLogDir();
 const at = (i: number) => `2026-12-17T10:00:0${i}Z`;
-const claudeRaw = (ts: string, id: string, usage: Record<string, unknown>) =>
-  JSON.stringify({ type: "assistant", timestamp: ts, requestId: id, message: { id, model: "claude-sonnet-4-5", usage } });
 /** The Claude source report of these copies of request r1, written in this order (the file path is not part of it). */
 const claudeOf = (copies: Array<Record<string, unknown>>) =>
-  auditLocalLogs({ path: logDir(copies.map((u, i) => claudeRaw(at(i), "r1", u))), minPromptTokens: 1_000 }).sources.find((x) => x.source === "claude")!;
-
-function permutations<T>(items: T[]): T[][] {
-  if (items.length <= 1) return [items];
-  return items.flatMap((item, i) => permutations([...items.slice(0, i), ...items.slice(i + 1)]).map((rest) => [item, ...rest]));
-}
+  auditSource(logDir(copies.map((u, i) => claudeRaw(at(i), "r1", u))), "claude");
 
 describe("T02: TTL buckets from several copies reconcile the same way in every order", () => {
   const base = { input_tokens: 1_000, cache_read_input_tokens: 9_000, cache_creation_input_tokens: 4_000, output_tokens: 5 };

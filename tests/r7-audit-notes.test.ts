@@ -1,8 +1,6 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { describe, expect, it } from "vitest";
 import { auditLocalLogs, formatLogAuditReport } from "../src/audit/logs.js";
+import { claudeRaw, useLogDir } from "./helpers/audit-logs.js";
 
 /**
  * Seventh review, N36: the text report said every request whose price rests on an assumption was
@@ -11,17 +9,8 @@ import { auditLocalLogs, formatLogAuditReport } from "../src/audit/logs.js";
  * names them.
  */
 
-const dirs: string[] = [];
-afterEach(() => {
-  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
-});
-
-function logDir(lines: string[]): string {
-  const dir = mkdtempSync(join(tmpdir(), "kvdiff-audit-r7n-"));
-  dirs.push(dir);
-  writeFileSync(join(dir, "log.jsonl"), lines.join("\n"), "utf8");
-  return dir;
-}
+const writeLog = useLogDir();
+const logDir = (lines: string[]) => writeLog(lines, "log.jsonl");
 const at = (i: number) => `2026-12-17T10:00:0${i}Z`;
 const turnContext = (ts: string, model: string) => JSON.stringify({ timestamp: ts, type: "turn_context", payload: { model } });
 const tokenCount = (ts: string, last: Record<string, number>, totalInput: number) =>
@@ -29,8 +18,6 @@ const tokenCount = (ts: string, last: Record<string, number>, totalInput: number
     timestamp: ts, type: "event_msg",
     payload: { type: "token_count", info: { last_token_usage: { output_tokens: 500, ...last }, total_token_usage: { input_tokens: totalInput, cached_input_tokens: 0, output_tokens: 500, total_tokens: totalInput } } },
   });
-const claudeRaw = (ts: string, id: string, usage: Record<string, unknown>) =>
-  JSON.stringify({ type: "assistant", timestamp: ts, requestId: id, message: { id, model: "claude-sonnet-4-5", usage } });
 
 describe("N36: the audit report names the assumption a price rests on", () => {
   it("Codex without a write count on a model with a write premium: not a TTL split", () => {

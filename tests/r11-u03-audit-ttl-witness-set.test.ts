@@ -1,8 +1,5 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { auditLocalLogs } from "../src/audit/logs.js";
+import { describe, expect, it } from "vitest";
+import { permutations, useCopies } from "./helpers/audit-logs.js";
 
 /**
  * Neon U03 (residual of T03): whether TTL buckets that no single copy reported together account for
@@ -12,25 +9,7 @@ import { auditLocalLogs } from "../src/audit/logs.js";
  * it arrives. Without such a witness the request is unmeasured, in every order too.
  */
 
-const dirs: string[] = [];
-afterEach(() => {
-  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
-});
-function logDir(lines: string[]): string {
-  const dir = mkdtempSync(join(tmpdir(), "kvdiff-audit-u03-"));
-  dirs.push(dir);
-  writeFileSync(join(dir, "s.jsonl"), lines.join("\n"), "utf8");
-  return dir;
-}
-const at = (i: number) => `2026-12-18T10:00:0${i}Z`;
-const claudeRaw = (ts: string, id: string, usage: Record<string, unknown>) =>
-  JSON.stringify({ type: "assistant", timestamp: ts, requestId: id, message: { id, model: "claude-sonnet-4-5", usage } });
-const claudeOf = (copies: Array<Record<string, unknown>>) =>
-  auditLocalLogs({ path: logDir(copies.map((u, i) => claudeRaw(at(i), "r1", u))), minPromptTokens: 1_000 }).sources.find((x) => x.source === "claude")!;
-function permutations<T>(xs: T[]): T[][] {
-  if (xs.length <= 1) return [xs];
-  return xs.flatMap((x, i) => permutations([...xs.slice(0, i), ...xs.slice(i + 1)]).map((p) => [x, ...p]));
-}
+const { claudeOf } = useCopies();
 const outcome = (s: { requests: number; unmeasuredRequests: number; totalPromptTokens: number; outputTokens: number }) => ({
   requests: s.requests,
   unmeasuredRequests: s.unmeasuredRequests,

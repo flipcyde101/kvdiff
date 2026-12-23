@@ -1,8 +1,5 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { auditLocalLogs } from "../src/audit/logs.js";
+import { describe, expect, it } from "vitest";
+import { permutations, useCopies } from "./helpers/audit-logs.js";
 
 /**
  * Neon T03 (and Astra's three-copy verification gap): the copies of one request are reconciled as a
@@ -12,33 +9,7 @@ import { auditLocalLogs } from "../src/audit/logs.js";
  * that whole split itself. The outcome is the same in every arrival order.
  */
 
-const dirs: string[] = [];
-afterEach(() => {
-  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
-});
-function logDir(lines: string[]): string {
-  const dir = mkdtempSync(join(tmpdir(), "kvdiff-audit-t03-"));
-  dirs.push(dir);
-  writeFileSync(join(dir, "s.jsonl"), lines.join("\n"), "utf8");
-  return dir;
-}
-const at = (i: number) => `2026-12-18T10:00:0${i}Z`;
-const claudeRaw = (ts: string, id: string, usage: Record<string, unknown>) =>
-  JSON.stringify({ type: "assistant", timestamp: ts, requestId: id, message: { id, model: "claude-sonnet-4-5", usage } });
-const claudeOf = (copies: Array<Record<string, unknown>>) =>
-  auditLocalLogs({ path: logDir(copies.map((u, i) => claudeRaw(at(i), "r1", u))), minPromptTokens: 1_000 }).sources.find((x) => x.source === "claude")!;
-const ctx = JSON.stringify({ type: "turn_context", timestamp: at(0), payload: { model: "gpt-5.4" } });
-const count = (i: number, last: Record<string, unknown>) =>
-  JSON.stringify({
-    type: "event_msg", timestamp: at(i),
-    payload: { type: "token_count", info: { last_token_usage: last, total_token_usage: { input_tokens: 500_000, cached_input_tokens: 40_000, output_tokens: 900, total_tokens: 500_900 } } },
-  });
-const codexOf = (copies: Array<Record<string, unknown>>) =>
-  auditLocalLogs({ path: logDir([ctx, ...copies.map((u, i) => count(i + 1, u))]), minPromptTokens: 1_000 }).sources.find((x) => x.source === "codex")!;
-function permutations<T>(xs: T[]): T[][] {
-  if (xs.length <= 1) return [xs];
-  return xs.flatMap((x, i) => permutations([...xs.slice(0, i), ...xs.slice(i + 1)]).map((p) => [x, ...p]));
-}
+const { claudeOf, codexOf } = useCopies();
 const outcome = (s: { requests: number; unmeasuredRequests: number }) => ({ requests: s.requests, unmeasuredRequests: s.unmeasuredRequests });
 
 describe("T03: three copies reconcile the same in every order", () => {
