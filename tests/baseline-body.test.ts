@@ -1,22 +1,11 @@
 import { describe, it, expect, afterEach } from "vitest";
-import http from "node:http";
 import type { DatabaseSync } from "node:sqlite";
 import { KvStore } from "../src/store.js";
 import { createProxyServer } from "../src/proxy/server.js";
 import { diagnoseCacheBreak } from "../src/diff/diagnose.js";
 import { formatExitSummary } from "../src/launcher/hud.js";
 import type { TurnRecord } from "../src/types.js";
-
-function startMockUpstream(handler: http.RequestListener): Promise<{ server: http.Server; url: string }> {
-  return new Promise((resolve) => {
-    const server = http.createServer(handler);
-    server.listen(0, "127.0.0.1", () => {
-      const addr = server.address();
-      if (!addr || typeof addr === "string") throw new Error("bad addr");
-      resolve({ server, url: `http://127.0.0.1:${addr.port}` });
-    });
-  });
-}
+import { startMockUpstream } from "./helpers/http.js";
 
 async function waitForTurns(store: KvStore, sessionId: string, n: number): Promise<TurnRecord[]> {
   const deadline = Date.now() + 5000;

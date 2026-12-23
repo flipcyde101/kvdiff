@@ -1,9 +1,9 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { describe, expect, it } from "vitest";
+import { readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { defaultShareExportIo, exportShareReport, type ShareExportIo } from "../src/report/export.js";
-import type { SessionSummary, TurnSummary } from "../src/types.js";
+import { tempDir as newDir, useCleanups } from "./helpers/cleanup.js";
+import { caught, errno, opts, report } from "./helpers/export-fixtures.js";
 
 /*
  * A10 / C03 / C08 (round 5): one publication algorithm. A uniquely named, synced temp file in the
@@ -13,28 +13,8 @@ import type { SessionSummary, TurnSummary } from "../src/types.js";
  * removed, and ordinary filesystem errors keep their own code.
  */
 
-const session = { id: "s", label: "s", command: null, healed: false, createdAtMs: Date.UTC(2026, 11, 18), turnCount: 0 } as unknown as SessionSummary;
-const report = { session, turns: [] as TurnSummary[] };
-const opts = (outPath: string, force: boolean, io?: ShareExportIo) => ({ format: "md" as const, outPath, force, includeExcerpts: false, version: "9.9.9", io });
-
-const cleanups: Array<() => void> = [];
-afterEach(() => {
-  while (cleanups.length > 0) cleanups.pop()!();
-});
-function tempDir(): string {
-  const dir = mkdtempSync(join(tmpdir(), "kvdiff-r5-export-"));
-  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
-  return dir;
-}
-const errno = (code: string, what = "op") => Object.assign(new Error(`${code}: ${what}`), { code });
-function caught(f: () => unknown): { code?: string; message: string; details?: Record<string, unknown> } {
-  try {
-    f();
-  } catch (e) {
-    return e as { code?: string; message: string; details?: Record<string, unknown> };
-  }
-  throw new Error("expected a failure");
-}
+const cleanups = useCleanups();
+const tempDir = () => newDir(cleanups, "r5-export");
 
 describe("C03 (round 5): cleanup never removes another export's published report", () => {
   // Round 7 (A10): without hard links A no longer writes the destination at all, so there is no

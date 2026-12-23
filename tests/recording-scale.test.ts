@@ -1,5 +1,4 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
-import http from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,17 +7,7 @@ import { KvStore } from "../src/store.js";
 import { createProxyServer } from "../src/proxy/server.js";
 import { main } from "../src/cli.js";
 import type { CacheBreakKind, ProviderKind, SessionSummary, TurnRecord } from "../src/types.js";
-
-function startMockUpstream(handler: http.RequestListener): Promise<{ server: http.Server; url: string }> {
-  return new Promise((resolve) => {
-    const server = http.createServer(handler);
-    server.listen(0, "127.0.0.1", () => {
-      const addr = server.address();
-      if (!addr || typeof addr === "string") throw new Error("bad addr");
-      resolve({ server, url: `http://127.0.0.1:${addr.port}` });
-    });
-  });
-}
+import { startMockUpstream } from "./helpers/http.js";
 
 async function waitFor<T>(fn: () => T | undefined, timeoutMs = 3000): Promise<T> {
   const deadline = Date.now() + timeoutMs;

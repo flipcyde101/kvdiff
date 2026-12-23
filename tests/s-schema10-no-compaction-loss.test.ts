@@ -1,9 +1,7 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { DatabaseSync } from "node:sqlite";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { KvStore } from "../src/store.js";
+import { openStore, useCleanups } from "./helpers/cleanup.js";
+import { bodylessDb, noteBase as base, noteDiagnosis as diag } from "./helpers/recorded-compaction.js";
 
 /**
  * Owner decision, 2026-12-20 (schema 10): a database an earlier 0.2 development build settled has
@@ -14,43 +12,9 @@ import { KvStore } from "../src/store.js";
  * miss (D02) is unchanged.
  */
 
-const cleanups: Array<() => void> = [];
-afterEach(() => {
-  while (cleanups.length > 0) cleanups.pop()!();
-});
-
-const T0 = 1_766_000_000_000;
-const base = { messagesBefore: 20, messagesAfter: 1, keptMessages: 0, replacedMessages: 20, keptPrefixTokens: 1_000, rewrittenTokens: 200 };
-const prevUsage = { inputTokens: 100, cacheReadTokens: 100_000, cacheWriteTokens: 0, outputTokens: 50, totalPromptTokens: 100_100 };
-const currUsage = { inputTokens: 9_000, cacheReadTokens: 1_000, cacheWriteTokens: 0, outputTokens: 50, totalPromptTokens: 10_000 };
-const diag = (kind: string, extra: Record<string, unknown>) =>
-  JSON.stringify({ kind, byteOffset: 10, jsonPath: "$.messages[0]", prevSnippet: "", currSnippet: "", summary: "old", wastedUsd: 0.027, wastedTokens: 9_000, wastedMs: 1_200, cacheHitRate: 0.1, prevTurnIndex: 1, ...extra });
-
-/** A database as the previous 0.2 development build (schema 9) left it, turn 2 holding `d`. */
-function devDb(kind: string, d: string): string {
-  const dir = mkdtempSync(join(tmpdir(), "kvdiff-s10-"));
-  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
-  const path = join(dir, "dev.db");
-  new KvStore(path).close();
-  const db = new DatabaseSync(path);
-  db.exec("PRAGMA user_version = 9;");
-  db.prepare("INSERT INTO sessions VALUES ('p', 'dev', NULL, 0, 1)").run();
-  const insert = db.prepare(`
-    INSERT INTO turns (session_id, turn_index, timestamp_ms, request_started_ms, provider, endpoint, model, status_code, latency_ms,
-      healed, heal_changes_json, usage_json, cost_usd, cache_hit_rate, wasted_usd, break_kind, diagnosis_json, raw_request_body,
-      cost_status, generation_status, body_status, fp_version, cost_version)
-    VALUES ('p', ?, ?, NULL, 'anthropic', '/v1/messages', 'claude-sonnet-4-5', 200, 10, 0, '[]', ?, 0.01, ?, ?, ?, ?, '', 'priced', 'complete', 'stored', 1, 1)`);
-  insert.run(1, T0, JSON.stringify(prevUsage), 0.99, 0, "FIRST_TURN", JSON.stringify({ kind: "FIRST_TURN", byteOffset: null, jsonPath: null, prevSnippet: "", currSnippet: "", summary: "first", wastedUsd: null, cacheHitRate: 0.99 }));
-  insert.run(2, T0 + 1_000, JSON.stringify(currUsage), 0.1, 0.027, kind, d);
-  db.close();
-  return path;
-}
-
-function open(path: string): KvStore {
-  const store = new KvStore(path);
-  cleanups.push(() => { try { store.close(); } catch { /* closed */ } });
-  return store;
-}
+const cleanups = useCleanups();
+const devDb = (kind: string, d: string) => bodylessDb(cleanups, kind, d);
+const open = (path: string) => openStore(cleanups, path);
 
 function expectUnmeasured(path: string) {
   const store = open(path);

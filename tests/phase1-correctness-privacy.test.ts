@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect } from "vitest";
 import http from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -10,30 +10,11 @@ import { healRequestPayload } from "../src/heal/canonicalize.js";
 import { cacheTtlMs, diagnoseCacheBreak } from "../src/diff/diagnose.js";
 import { findSectionBreak } from "../src/diff/sections.js";
 import { highlightSnippetAt } from "../src/diff/highlight.js";
-
-function startMockUpstream(handler: http.RequestListener): Promise<{ server: http.Server; url: string; port: number }> {
-  return new Promise((resolve) => {
-    const server = http.createServer(handler);
-    server.listen(0, "127.0.0.1", () => {
-      const addr = server.address();
-      if (!addr || typeof addr === "string") throw new Error("bad addr");
-      resolve({ server, url: `http://127.0.0.1:${addr.port}`, port: addr.port });
-    });
-  });
-}
-
-function closeServer(server: http.Server): Promise<void> {
-  return new Promise((resolve) => server.close(() => resolve()));
-}
+import { useCleanups } from "./helpers/cleanup.js";
+import { closeServer, startMockUpstream } from "./helpers/http.js";
 
 describe("Phase 1: Correctness, Privacy, Routing, and --heal", () => {
-  const cleanups: Array<() => Promise<void>> = [];
-
-  afterEach(async () => {
-    while (cleanups.length > 0) {
-      await cleanups.pop()!();
-    }
-  });
+  const cleanups = useCleanups();
 
   it("omits rawRequestBody from /__kvdiff/api/sessions/:id/turns and SSE turn events while pushing incremental summaries", async () => {
     const upstream = await startMockUpstream((_req, res) => {

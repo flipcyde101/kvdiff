@@ -1,9 +1,7 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { describe, expect, it } from "vitest";
 import { auditLocalLogs, LogAuditError } from "../src/audit/logs.js";
 import { estimateCost } from "../src/pricing.js";
+import { auditSource, codexContext as ctx, codexCount as count, useCopies } from "./helpers/audit-logs.js";
 
 /**
  * Eighth review: Astra T03 (a sparse copy's TTL buckets and Codex writes are evidence too, and an
@@ -11,28 +9,8 @@ import { estimateCost } from "../src/pricing.js";
  * no default location; negative counters are no measurement).
  */
 
-const dirs: string[] = [];
-afterEach(() => {
-  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
-});
-function logDir(lines: string[]): string {
-  const dir = mkdtempSync(join(tmpdir(), "kvdiff-audit-r8-"));
-  dirs.push(dir);
-  writeFileSync(join(dir, "s.jsonl"), lines.join("\n"), "utf8");
-  return dir;
-}
-const at = (i: number) => `2026-12-18T10:00:0${i}Z`;
-const claudeRaw = (ts: string, id: string, usage: Record<string, unknown>) =>
-  JSON.stringify({ type: "assistant", timestamp: ts, requestId: id, message: { id, model: "claude-sonnet-4-5", usage } });
-const claudeOf = (copies: Array<Record<string, unknown>>) =>
-  auditLocalLogs({ path: logDir(copies.map((u, i) => claudeRaw(at(i), "r1", u))), minPromptTokens: 1_000 }).sources.find((x) => x.source === "claude")!;
-const ctx = JSON.stringify({ type: "turn_context", timestamp: at(0), payload: { model: "gpt-5.4" } });
-const count = (i: number, last: Record<string, unknown>) =>
-  JSON.stringify({
-    type: "event_msg", timestamp: at(i),
-    payload: { type: "token_count", info: { last_token_usage: last, total_token_usage: { input_tokens: 500_000, cached_input_tokens: 40_000, output_tokens: 900, total_tokens: 500_900 } } },
-  });
-const codexOf = (lines: string[]) => auditLocalLogs({ path: logDir(lines), minPromptTokens: 1_000 }).sources.find((x) => x.source === "codex")!;
+const { claudeOf, logDir } = useCopies();
+const codexOf = (lines: string[]) => auditSource(logDir(lines), "codex");
 const both = <T,>(a: T, b: T): T[][] => [[a, b], [b, a]];
 
 describe("T03 A: conflicting Claude TTL buckets on a sparse copy", () => {

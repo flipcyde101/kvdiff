@@ -17,6 +17,7 @@ import { hostname as osHostname, networkInterfaces } from "node:os";
 import { lookup as dnsLookup } from "node:dns/promises";
 import { isIP, type LookupFunction } from "node:net";
 import type { KvStore } from "../store.js";
+import { stripTrailingSlashes } from "../strings.js";
 import type { CacheDiagnosis, GenerationStatus, LocationUnavailableReason, ProviderKind, TokenUsage, TurnRecord } from "../types.js";
 import { detectProvider } from "../providers/detect.js";
 import type { StreamOutcome } from "../providers/anthropic.js";
@@ -149,7 +150,7 @@ const GOOGLE_ONLY_ROUTE = /^\/v1(?:beta1?|alpha)(?:\/|$)|^\/v1\/projects\/[^/]+\
 const GOOGLE_V1_METHOD_ROUTE = /^\/v1\/models\/[^/:]+:[A-Za-z]+$/;
 
 function normalizeRoutePrefix(prefix: string | undefined): string {
-  const trimmed = (prefix ?? "").trim().replace(/\/+$/, "");
+  const trimmed = stripTrailingSlashes((prefix ?? "").trim());
   if (!trimmed) return "";
   return trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
 }
@@ -164,7 +165,7 @@ export function isGenerationEndpoint(provider: ProviderKind, pathname: string, r
 
 /** The request path with trailing slashes and the configured route prefix removed. */
 function generationPath(pathname: string, routePrefix?: string): string {
-  let clean = pathname.replace(/\/+$/, "") || "/";
+  let clean = stripTrailingSlashes(pathname) || "/";
   const prefix = normalizeRoutePrefix(routePrefix);
   if (prefix && clean.startsWith(`${prefix}/`)) clean = clean.slice(prefix.length);
   return clean;
@@ -248,7 +249,7 @@ function mergeUpstreamSearch(baseSearch: string, requestSearch: string): string 
 function buildUpstreamUrl(upstreamBase: string, pathname: string, search: string, isClientBase = false): URL {
   const base = new URL(upstreamBase);
   const baseSearch = base.search;
-  const basePath = base.pathname.replace(/\/+$/, "");
+  const basePath = stripTrailingSlashes(base.pathname);
   let reqPath = pathname;
 
   // A captured client base already contains its complete API prefix; `/v1`

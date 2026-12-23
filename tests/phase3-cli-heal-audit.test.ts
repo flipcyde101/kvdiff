@@ -1,5 +1,4 @@
-import { describe, it, expect, afterEach } from "vitest";
-import http from "node:http";
+import { describe, it, expect } from "vitest";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -9,30 +8,11 @@ import { healRequestPayload } from "../src/heal/canonicalize.js";
 import { auditLocalLogs, formatLogAuditReport } from "../src/audit/logs.js";
 import { KvStore } from "../src/store.js";
 import { createProxyServer } from "../src/proxy/server.js";
-
-function startMockUpstream(handler: http.RequestListener): Promise<{ server: http.Server; url: string }> {
-  return new Promise((resolve) => {
-    const server = http.createServer(handler);
-    server.listen(0, "127.0.0.1", () => {
-      const addr = server.address();
-      if (!addr || typeof addr === "string") throw new Error("bad addr");
-      resolve({ server, url: `http://127.0.0.1:${addr.port}` });
-    });
-  });
-}
-
-function closeServer(server: http.Server): Promise<void> {
-  return new Promise((resolve) => server.close(() => resolve()));
-}
+import { useCleanups } from "./helpers/cleanup.js";
+import { closeServer, startMockUpstream } from "./helpers/http.js";
 
 describe("Phase 3: Agentic CLI, CI Gates, Expanded --heal, and Offline Log Auditor", () => {
-  const cleanups: Array<() => Promise<void>> = [];
-
-  afterEach(async () => {
-    while (cleanups.length > 0) {
-      await cleanups.pop()!();
-    }
-  });
+  const cleanups = useCleanups();
 
   it("parses new Phase 3 CLI flags, durations, and --version cleanly", () => {
     expect(parseArgs(["--version"]).mode).toBe("version");

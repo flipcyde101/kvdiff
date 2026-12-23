@@ -1,8 +1,6 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { describe, expect, it } from "vitest";
 import { auditLocalLogs } from "../src/audit/logs.js";
+import { useLogDir } from "./helpers/audit-logs.js";
 
 /**
  * Seventh review, N10: Codex reports cache writes inside `input_tokens`. The offline auditor kept
@@ -11,17 +9,8 @@ import { auditLocalLogs } from "../src/audit/logs.js";
  * way the live OpenAI parser does.
  */
 
-const dirs: string[] = [];
-afterEach(() => {
-  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
-});
-
-function logDir(lines: string[]): string {
-  const dir = mkdtempSync(join(tmpdir(), "kvdiff-audit-r7-"));
-  dirs.push(dir);
-  writeFileSync(join(dir, "c.jsonl"), lines.join("\n"), "utf8");
-  return dir;
-}
+const writeLog = useLogDir();
+const logDir = (lines: string[]) => writeLog(lines, "c.jsonl");
 const turnContext = (ts: string, model: string) => JSON.stringify({ timestamp: ts, type: "turn_context", payload: { model } });
 function tokenCount(ts: string, last: Record<string, number>, totalInput: number): string {
   return JSON.stringify({

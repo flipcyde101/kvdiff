@@ -8,21 +8,7 @@ import { KvStore } from "../src/store.js";
 import { createProxyServer } from "../src/proxy/server.js";
 import { extractConversationFingerprint, promptCacheKeyId } from "../src/diff/thread.js";
 import type { ProviderKind, TurnRecord } from "../src/types.js";
-
-function startMockUpstream(handler: http.RequestListener): Promise<{ server: http.Server; url: string }> {
-  return new Promise((resolve) => {
-    const server = http.createServer(handler);
-    server.listen(0, "127.0.0.1", () => {
-      const addr = server.address();
-      if (!addr || typeof addr === "string") throw new Error("bad addr");
-      resolve({ server, url: `http://127.0.0.1:${addr.port}` });
-    });
-  });
-}
-
-function closeServer(server: http.Server): Promise<void> {
-  return new Promise((resolve) => server.close(() => resolve()));
-}
+import { closeServer, startMockUpstream } from "./helpers/http.js";
 
 function readJson(req: http.IncomingMessage): Promise<Record<string, unknown>> {
   return new Promise((resolve) => {

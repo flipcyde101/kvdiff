@@ -1,52 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { diagnoseCacheBreak } from "../src/diff/diagnose.js";
-import type { BaselineRelation, ProviderKind, TokenUsage, TurnRecord } from "../src/types.js";
 import { keptPad, prose } from "./helpers/compaction-sizes.js";
+import { baselineTurn as prev, diagnoseNext as diagnose } from "./helpers/turn-records.js";
 
 /**
  * R02/R04 (third review): COMPACTED removes a turn from breaks and losses, so it needs strong
  * structural evidence. Anything weaker keeps ordinary miss accounting, with at most a note.
  */
-
-function prev(
-  provider: ProviderKind,
-  model: string,
-  body: unknown,
-  usage: TokenUsage,
-  relation: BaselineRelation | "none" = "predecessor"
-): TurnRecord {
-  return {
-    id: 1,
-    sessionId: "s",
-    turnIndex: 3,
-    timestampMs: 1_700_000_000_000,
-    requestStartedMs: 1_700_000_000_000 - 300,
-    provider,
-    endpoint: "/v1/x",
-    model,
-    statusCode: 200,
-    latencyMs: 300,
-    healed: false,
-    healChanges: [],
-    usage,
-    costUsd: 0.1,
-    diagnosis: { kind: "NONE", byteOffset: null, jsonPath: null, prevSnippet: "", currSnippet: "", summary: "ok", wastedUsd: 0, cacheHitRate: 0.9 },
-    rawRequestBody: JSON.stringify(body),
-    ...(relation !== "none" ? { baselineRelation: relation } : {}),
-  };
-}
-
-function diagnose(provider: ProviderKind, model: string, p: TurnRecord, curr: unknown, usage: TokenUsage) {
-  return diagnoseCacheBreak({
-    provider,
-    prevTurn: p,
-    currBody: Buffer.from(JSON.stringify(curr), "utf8"),
-    currModel: model,
-    currTimestampMs: p.timestampMs + 20_000,
-    currRequestStartMs: p.timestampMs + 19_000,
-    currUsage: usage,
-  });
-}
 
 const model = "claude-sonnet-4-5";
 const system = [{ type: "text", text: "You are Claude Code, an interactive CLI coding agent.", cache_control: { type: "ephemeral" } }];

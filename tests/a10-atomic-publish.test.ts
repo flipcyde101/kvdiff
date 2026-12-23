@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { main } from "../src/cli.js";
 import { defaultShareExportIo, exportShareReport, type ShareExportIo } from "../src/report/export.js";
-import type { SessionSummary, TurnSummary } from "../src/types.js";
+import { tempDir as newDir, useCleanups } from "./helpers/cleanup.js";
+import { caught, errno, opts, report } from "./helpers/export-fixtures.js";
 
 /*
  * A10 / 7A02 (round 7): a report file is published in one atomic step or not at all.
@@ -15,29 +15,12 @@ import type { SessionSummary, TurnSummary } from "../src/types.js";
  * Now it refuses (`publish_unsupported`) before the destination is created.
  */
 
-const session = { id: "s", label: "s", command: null, healed: false, createdAtMs: Date.UTC(2026, 11, 18), turnCount: 0 } as unknown as SessionSummary;
-const report = { session, turns: [] as TurnSummary[] };
-const opts = (outPath: string, force: boolean, io?: ShareExportIo) => ({ format: "md" as const, outPath, force, includeExcerpts: false, version: "9.9.9", io });
-
-const cleanups: Array<() => void> = [];
+// Registered first, so it runs last: mocks stay in place while the cleanups run.
 afterEach(() => {
-  while (cleanups.length > 0) cleanups.pop()!();
   vi.restoreAllMocks();
 });
-function tempDir(): string {
-  const dir = mkdtempSync(join(tmpdir(), "kvdiff-a10-"));
-  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
-  return dir;
-}
-const errno = (code: string, what = "op") => Object.assign(new Error(`${code}: ${what}`), { code });
-function caught(f: () => unknown): { code?: string; message: string; details?: Record<string, unknown> } {
-  try {
-    f();
-  } catch (e) {
-    return e as { code?: string; message: string; details?: Record<string, unknown> };
-  }
-  throw new Error("expected a failure");
-}
+const cleanups = useCleanups();
+const tempDir = () => newDir(cleanups, "a10");
 
 /** An io without hard links that records which paths were created or written directly. */
 function noLinks(code: string): { io: ShareExportIo; created: string[]; links: number } {

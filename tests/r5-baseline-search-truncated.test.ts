@@ -1,72 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { inspectorLocation } from "../ui/src/labels.js";
 import { buildShareModel, renderHtml, renderMarkdown } from "../src/report/share.js";
-import type { CacheDiagnosis, SessionSummary, TurnSummary } from "../src/types.js";
-
-function session(over: Partial<SessionSummary> = {}): SessionSummary {
-  return {
-    id: "s",
-    label: "s",
-    command: null,
-    healed: false,
-    createdAtMs: Date.UTC(2026, 11, 18),
-    turnCount: 4,
-    avgCacheHitRate: 0.9,
-    weightedCacheHitRate: 0.9,
-    hitRateTurnCount: 3,
-    totalCostUsd: 1,
-    knownCostUsd: 1,
-    pricedTurnCount: 4,
-    localTurnCount: 0,
-    unpricedTurnCount: 0,
-    unpricedByReason: { unpriced: 0, unmeasured: 0, legacy: 0 },
-    priceCoverage: 1,
-    totalWastedUsd: 0.3767,
-    knownWastedUsd: 0.3767,
-    unpricedWasteTurnCount: 0,
-    totalWastedTokens: 109_200,
-    totalWastedMs: 0,
-    breakCount: 1,
-    compactionCount: 1,
-    compactionRecacheUsd: 0.0164,
-    compactionRecacheTokens: 4_000,
-    cacheReadCostUsd: null,
-    cacheWriteCostUsd: null,
-    uncachedInputCostUsd: null,
-    ...over,
-  };
-}
-
-function turn(turnIndex: number, d: Partial<CacheDiagnosis>, over: Partial<TurnSummary> = {}): TurnSummary {
-  return {
-    id: turnIndex,
-    sessionId: "s",
-    turnIndex,
-    timestampMs: Date.UTC(2026, 11, 18) + turnIndex * 60_000,
-    provider: "openai",
-    endpoint: "/v1/responses",
-    model: "gpt-5.4",
-    statusCode: 200,
-    latencyMs: 100,
-    healed: false,
-    healChanges: [],
-    usage: { inputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 1, totalPromptTokens: 1 },
-    costUsd: 0.01,
-    costStatus: "priced",
-    ...over,
-    diagnosis: {
-      kind: "NONE",
-      byteOffset: null,
-      jsonPath: null,
-      prevSnippet: "",
-      currSnippet: "",
-      summary: "",
-      wastedUsd: 0,
-      cacheHitRate: 0.9,
-      ...d,
-    },
-  };
-}
+import type { SessionSummary, TurnSummary } from "../src/types.js";
+import { compactedSession as session, openAiTurn as turn } from "./helpers/share-fixtures.js";
 
 const build = (s: SessionSummary, turns: TurnSummary[]) =>
   buildShareModel({ session: s, turns }, { includeExcerpts: false, version: "9.9.9" });

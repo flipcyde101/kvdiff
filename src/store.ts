@@ -674,85 +674,50 @@ export class KvStore {
     const existing = new Set(cols.map((c) => c.name));
     const version = Number((this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version);
     this.migrationHook?.("schema");
-    if (!existing.has("raw_request_body_gz")) {
-      this.db.exec("ALTER TABLE turns ADD COLUMN raw_request_body_gz BLOB;");
-    }
-    if (!existing.has("explicit_key")) {
-      this.db.exec("ALTER TABLE turns ADD COLUMN explicit_key TEXT;");
-    }
-    if (!existing.has("first_user_hash")) {
-      this.db.exec("ALTER TABLE turns ADD COLUMN first_user_hash TEXT;");
-    }
-    if (!existing.has("system_hash")) {
-      this.db.exec("ALTER TABLE turns ADD COLUMN system_hash TEXT;");
-    }
-    if (!existing.has("message_count")) {
-      this.db.exec("ALTER TABLE turns ADD COLUMN message_count INTEGER NOT NULL DEFAULT 0;");
-    }
-    if (!existing.has("cache_read_cost_usd")) {
-      this.db.exec("ALTER TABLE turns ADD COLUMN cache_read_cost_usd REAL NOT NULL DEFAULT 0;");
-    }
-    if (!existing.has("cache_write_cost_usd")) {
-      this.db.exec("ALTER TABLE turns ADD COLUMN cache_write_cost_usd REAL NOT NULL DEFAULT 0;");
-    }
-    if (!existing.has("uncached_input_cost_usd")) {
-      this.db.exec("ALTER TABLE turns ADD COLUMN uncached_input_cost_usd REAL NOT NULL DEFAULT 0;");
-    }
-    if (!existing.has("cost_status")) {
+    /** Add a column a database from an older version does not have; true when it was missing. */
+    const addColumn = (name: string, type: string): boolean => {
+      if (existing.has(name)) return false;
+      this.db.exec(`ALTER TABLE turns ADD COLUMN ${name} ${type};`);
+      return true;
+    };
+    addColumn("raw_request_body_gz", "BLOB");
+    addColumn("explicit_key", "TEXT");
+    addColumn("first_user_hash", "TEXT");
+    addColumn("system_hash", "TEXT");
+    addColumn("message_count", "INTEGER NOT NULL DEFAULT 0");
+    addColumn("cache_read_cost_usd", "REAL NOT NULL DEFAULT 0");
+    addColumn("cache_write_cost_usd", "REAL NOT NULL DEFAULT 0");
+    addColumn("uncached_input_cost_usd", "REAL NOT NULL DEFAULT 0");
+    if (addColumn("cost_status", "TEXT")) {
       // Rows recorded before cost status were priced by an older, unverified rate table, and rows from
       // 0.1.x got zero-filled cost components above. Their dollars are reported as unavailable (legacy),
       // not as $0. Local inference was a real $0 then too.
-      this.db.exec("ALTER TABLE turns ADD COLUMN cost_status TEXT;");
       this.db.exec(
         "UPDATE turns SET cost_status = CASE WHEN provider = 'local-openai' THEN 'local' ELSE 'legacy' END WHERE cost_status IS NULL;"
       );
     }
     // Lineage (kvdiff 0.2): provider response IDs, Responses API parents and request start times.
     // Nullable, so rows from older versions stay valid; they order by completion time instead.
-    if (!existing.has("response_id")) {
-      this.db.exec("ALTER TABLE turns ADD COLUMN response_id TEXT;");
-    }
-    if (!existing.has("previous_response_id")) {
-      this.db.exec("ALTER TABLE turns ADD COLUMN previous_response_id TEXT;");
-    }
-    if (!existing.has("request_started_ms")) {
-      this.db.exec("ALTER TABLE turns ADD COLUMN request_started_ms INTEGER;");
-    }
-    if (!existing.has("body_status")) {
-      this.db.exec("ALTER TABLE turns ADD COLUMN body_status TEXT;");
-    }
+    addColumn("response_id", "TEXT");
+    addColumn("previous_response_id", "TEXT");
+    addColumn("request_started_ms", "INTEGER");
+    addColumn("body_status", "TEXT");
     // The cache lifetime the turn's prefix was written with, so an expiry can be judged after its body is gone.
-    if (!existing.has("cache_ttl_min_ms")) {
-      this.db.exec("ALTER TABLE turns ADD COLUMN cache_ttl_min_ms INTEGER;");
-    }
-    if (!existing.has("cache_ttl_max_ms")) {
-      this.db.exec("ALTER TABLE turns ADD COLUMN cache_ttl_max_ms INTEGER;");
-    }
-    if (!existing.has("generation_status")) {
-      // NULL on older rows reads as complete on a 2xx response, else provider_error (see GenerationStatus).
-      this.db.exec("ALTER TABLE turns ADD COLUMN generation_status TEXT;");
-    }
-    if (!existing.has("cost_uncertain")) {
-      // The assumptions a known cost rests on (e.g. contradictory cache-write counters); NULL on older rows.
-      this.db.exec("ALTER TABLE turns ADD COLUMN cost_uncertain TEXT;");
-    }
-    if (!existing.has("fp_version")) {
-      // Fingerprint algorithm a row was written with (FINGERPRINT_VERSION). NULL: written by an older
-      // build (before or after this migration), so recomputed from its body on the next open.
-      this.db.exec("ALTER TABLE turns ADD COLUMN fp_version INTEGER;");
-    }
-    if (!existing.has("history_hashes")) {
-      // Versioned per-message prefix hashes (see encodeHistory) that prove ancestry between turns.
-      this.db.exec("ALTER TABLE turns ADD COLUMN history_hashes TEXT;");
-    }
-    if (!existing.has("cost_version")) {
-      // Cost and measurement semantics (COST_VERSION). NULL: written by an older build, re-evaluated once.
-      this.db.exec("ALTER TABLE turns ADD COLUMN cost_version INTEGER;");
-    }
-    if (!existing.has("excerpt_unverified")) {
-      // 1: the diagnosis keeps excerpts whose source turn was never recorded (see EXCERPT_UNVERIFIED_JSON).
-      this.db.exec("ALTER TABLE turns ADD COLUMN excerpt_unverified INTEGER;");
-    }
+    addColumn("cache_ttl_min_ms", "INTEGER");
+    addColumn("cache_ttl_max_ms", "INTEGER");
+    // NULL on older rows reads as complete on a 2xx response, else provider_error (see GenerationStatus).
+    addColumn("generation_status", "TEXT");
+    // The assumptions a known cost rests on (e.g. contradictory cache-write counters); NULL on older rows.
+    addColumn("cost_uncertain", "TEXT");
+    // Fingerprint algorithm a row was written with (FINGERPRINT_VERSION). NULL: written by an older
+    // build (before or after this migration), so recomputed from its body on the next open.
+    addColumn("fp_version", "INTEGER");
+    // Versioned per-message prefix hashes (see encodeHistory) that prove ancestry between turns.
+    addColumn("history_hashes", "TEXT");
+    // Cost and measurement semantics (COST_VERSION). NULL: written by an older build, re-evaluated once.
+    addColumn("cost_version", "INTEGER");
+    // 1: the diagnosis keeps excerpts whose source turn was never recorded (see EXCERPT_UNVERIFIED_JSON).
+    addColumn("excerpt_unverified", "INTEGER");
     // Partial indexes keep the every-open passes below to the rows they still have to fix.
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_turns_fp_pending ON turns (id) WHERE fp_version IS NULL;
@@ -2916,7 +2881,7 @@ function chooseAncestor(candidates: AncestryCandidate[], fp: ConversationFingerp
   const ancestors = known.filter((c) => c.cmp!.ancestor);
   if (ancestors.length === 0) return null;
   // Longest proven ancestor; among equal lengths the newest (list order).
-  const bestAncestor = ancestors.reduce((best, c) => (c.cmp!.length > best.cmp!.length ? c : best));
+  const bestAncestor = ancestors.reduce((best, c) => (c.cmp!.length > best.cmp!.length ? c : best), ancestors[0]);
   const others = known.filter((c) => !c.cmp!.ancestor);
   const bestShared = others.reduce((max, c) => Math.max(max, c.cmp!.shared), 0);
   if (bestShared <= bestAncestor.cmp!.length) return { id: bestAncestor.id, relation: "ancestor" };

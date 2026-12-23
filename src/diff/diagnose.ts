@@ -16,6 +16,7 @@ import { detectCompaction, type CompactionShape } from "./compaction.js";
 import { costStatusFor, estimateCost, isCostAvailable } from "../pricing.js";
 import { cacheMeasured, COUNTER_LABEL, effectivePromptTokens, missingCounters } from "../usage.js";
 import { ceilFixed } from "../report/measure-labels.js";
+import { compareCodeUnits } from "../strings.js";
 
 type PrefixService = NonNullable<CompactionFacts["prefixService"]>;
 
@@ -110,8 +111,8 @@ function sameMultisetDifferentOrder(a: string[], b: string[]): boolean {
     }
   }
   if (!different) return false;
-  const sortedA = [...a].sort();
-  const sortedB = [...b].sort();
+  const sortedA = [...a].sort(compareCodeUnits);
+  const sortedB = [...b].sort(compareCodeUnits);
   return sortedA.every((v, idx) => v === sortedB[idx]);
 }
 

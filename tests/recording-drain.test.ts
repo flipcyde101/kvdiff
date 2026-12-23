@@ -5,16 +5,8 @@ import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { KvStore } from "../src/store.js";
 import { createProxyServer } from "../src/proxy/server.js";
-import { main } from "../src/cli.js";
 import { closeServer, deferred, readBody, startMockUpstream, withTimeout } from "./helpers/http.js";
-
-const frame = (obj: unknown) => `event: ${(obj as { type: string }).type}\ndata: ${JSON.stringify(obj)}\n\n`;
-const sse = (cacheRead: number, input: number) =>
-  [
-    frame({ type: "message_start", message: { usage: { input_tokens: input, cache_read_input_tokens: cacheRead, cache_creation_input_tokens: 0, output_tokens: 1 } } }),
-    frame({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 3 } }),
-    frame({ type: "message_stop" }),
-  ].join("");
+import { anthropicStream as sse, clientProgram, sseFrame as frame, wrappedRun } from "./helpers/wrapped-run.js";
 
 const ticks = async (n: number) => {
   for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r));
@@ -121,47 +113,13 @@ describe("M9: pending turn recordings are drained before results are read", () =
 
     const dir = mkdtempSync(join(tmpdir(), "kvdiff-drain-"));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
-    const child = `
-      const http = require("node:http");
-      const base = new URL(process.env.ANTHROPIC_BASE_URL);
-      const send = (messages) => new Promise((resolve, reject) => {
-        const req = http.request({ host: base.hostname, port: base.port, method: "POST", path: "/v1/messages",
-          headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" } }, (res) => {
-          res.on("data", () => {});
-          res.on("end", resolve);
-        });
-        req.on("error", reject);
-        req.end(JSON.stringify({ model: "claude-sonnet-4-5", stream: true, system: "sys", messages }));
-      });
-      (async () => {
-        await send([{ role: "user", content: "hello" }]);
-        await send([{ role: "user", content: "hello" }, { role: "assistant", content: "ok" }, { role: "user", content: "more" }]);
-        process.exit(0);
-      })().catch(() => process.exit(1));
-    `;
-
-    const stderr: string[] = [];
-    vi.spyOn(process.stderr, "write").mockImplementation(((chunk: string | Uint8Array) => {
-      stderr.push(String(chunk));
-      return true;
-    }) as typeof process.stderr.write);
-    const prevExit = process.exitCode;
-    cleanups.push(() => {
-      process.exitCode = prevExit;
-    });
-
-    await withTimeout(
-      main(
-        ["--db", join(dir, "kv.db"), "--upstream-anthropic", upstream.url, "--min-hit-rate", "80", "--", process.execPath, "-e", child],
-        { ...process.env, KVDIFF_HOME: dir, ANTHROPIC_BASE_URL: "" }
-      ),
-      30_000,
-      "the wrapped run"
-    );
-    const code = process.exitCode;
-    process.exitCode = prevExit;
-    expect(code, stderr.join("")).toBe(0);
-    expect(stderr.join("")).not.toContain("insufficient data");
+    const program = clientProgram(`
+      await send([{ role: "user", content: "hello" }]);
+      await send([{ role: "user", content: "hello" }, { role: "assistant", content: "ok" }, { role: "user", content: "more" }]);
+    `);
+    const { code, stderr } = await wrappedRun(cleanups, dir, upstream.url, ["--min-hit-rate", "80"], program);
+    expect(code, stderr).toBe(0);
+    expect(stderr).not.toContain("insufficient data");
 
     const store = new KvStore(join(dir, "kv.db"));
     cleanups.push(() => store.close());
@@ -220,46 +178,14 @@ describe("M9: pending turn recordings are drained before results are read", () =
     cleanups.push(() => closeServer(upstream.server));
     const dir = mkdtempSync(join(tmpdir(), "kvdiff-n3-"));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
-    const child = `
-      const http = require("node:http");
-      const base = new URL(process.env.ANTHROPIC_BASE_URL);
-      const send = (messages) => new Promise((resolve, reject) => {
-        const req = http.request({ host: base.hostname, port: base.port, method: "POST", path: "/v1/messages",
-          headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" } }, (res) => {
-          res.on("data", () => {});
-          res.on("end", resolve);
-        });
-        req.on("error", reject);
-        req.end(JSON.stringify({ model: "claude-sonnet-4-5", stream: true, system: "sys", messages }));
-      });
-      (async () => {
-        const u = { role: "user", content: "hello" };
-        await send([u]);
-        await send([u, { role: "assistant", content: "ok" }, { role: "user", content: "more" }]);
-        await send([u, { role: "assistant", content: "ok" }, { role: "user", content: "more" }, { role: "assistant", content: "ok" }, { role: "user", content: "again" }]);
-        process.exit(0);
-      })().catch(() => process.exit(1));
-    `;
-    const stderr: string[] = [];
-    vi.spyOn(process.stderr, "write").mockImplementation(((chunk: string | Uint8Array) => {
-      stderr.push(String(chunk));
-      return true;
-    }) as typeof process.stderr.write);
-    const prevExit = process.exitCode;
-    cleanups.push(() => {
-      process.exitCode = prevExit;
-    });
-    await withTimeout(
-      main(
-        ["--db", join(dir, "kv.db"), "--upstream-anthropic", upstream.url, "--fail-on-break", "--min-hit-rate", "80", "--", process.execPath, "-e", child],
-        { ...process.env, KVDIFF_HOME: dir, ANTHROPIC_BASE_URL: "" }
-      ),
-      30_000,
-      "the wrapped run"
-    );
-    const code = process.exitCode;
-    process.exitCode = prevExit;
-    expect(code, stderr.join("")).toBe(3);
-    expect(stderr.join("")).toMatch(/insufficient data: .*1 successful response\(s\) could not be read/);
+    const program = clientProgram(`
+      const u = { role: "user", content: "hello" };
+      await send([u]);
+      await send([u, { role: "assistant", content: "ok" }, { role: "user", content: "more" }]);
+      await send([u, { role: "assistant", content: "ok" }, { role: "user", content: "more" }, { role: "assistant", content: "ok" }, { role: "user", content: "again" }]);
+    `);
+    const { code, stderr } = await wrappedRun(cleanups, dir, upstream.url, ["--fail-on-break", "--min-hit-rate", "80"], program);
+    expect(code, stderr).toBe(3);
+    expect(stderr).toMatch(/insufficient data: .*1 successful response\(s\) could not be read/);
   }, 40_000);
 });
