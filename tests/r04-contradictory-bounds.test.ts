@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { diagnoseCacheBreak } from "../src/diff/diagnose.js";
 import { detectCompaction } from "../src/diff/compaction.js";
 import type { TokenUsage, TurnRecord } from "../src/types.js";
+import { body, claude, history, summary, usage } from "./helpers/recorded-compaction.js";
 
 /**
  * Astra R04 (ninth round): the kept part's token bound and the new items' byte bound are both upper
@@ -9,18 +10,6 @@ import type { TokenUsage, TurnRecord } from "../src/types.js";
  * assumptions failed, so cache reads that reach the kept bound prove nothing: the compaction is not
  * confirmed (service unknown, loss unmeasured). Checked before any service conclusion.
  */
-
-const claude = "claude-sonnet-4-5";
-const CC_OPENING = "This session is being continued from a previous conversation that ran out of context. The conversation is summarized below: ";
-const summary = { role: "user", content: `${CC_OPENING}a per-event lock now serializes the webhook deliveries.` };
-const history = (n: number) =>
-  Array.from({ length: n }, (_, i) => ({ role: i % 2 === 0 ? "user" : "assistant", content: i === 0 ? "Fix the duplicate charge race." : `Step ${i}: ran the tests again.` }));
-const usage = (read: number, total: number): TokenUsage => ({
-  inputTokens: 10, cacheReadTokens: read, cacheWriteTokens: total - read - 10, outputTokens: 50, totalPromptTokens: total,
-});
-const system = "You are an expert TypeScript systems engineer working on the checkout-service monorepo.";
-const tools = [{ name: "bash_exec", description: "Execute a shell command in the workspace.", input_schema: { type: "object" } }];
-const body = (messages: unknown[]) => ({ model: claude, system, tools, messages });
 
 function prev(b: unknown, u: TokenUsage): TurnRecord {
   return {
