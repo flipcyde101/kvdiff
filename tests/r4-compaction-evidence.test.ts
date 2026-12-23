@@ -1,47 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { diagnoseCacheBreak } from "../src/diff/diagnose.js";
 import { detectCompaction } from "../src/diff/compaction.js";
-import type { BaselineRelation, ProviderKind, TokenUsage, TurnRecord } from "../src/types.js";
+import type { ProviderKind, TokenUsage, TurnRecord } from "../src/types.js";
 import { keptPad } from "./helpers/compaction-sizes.js";
+import { baselineTurn as prev, diagnoseNext as diagnose } from "./helpers/turn-records.js";
 
 /**
  * Fourth review, R02/R04/D07/H4/M12: a compaction is confirmed only on strong structure, partial
  * prefix loss is never folded into the exemption, and a healthy hit never claims a counted miss.
  */
-
-function prev(provider: ProviderKind, model: string, body: unknown, usage: TokenUsage, relation: BaselineRelation = "predecessor"): TurnRecord {
-  return {
-    id: 1,
-    sessionId: "s",
-    turnIndex: 3,
-    timestampMs: 1_700_000_000_000,
-    requestStartedMs: 1_700_000_000_000 - 300,
-    provider,
-    endpoint: "/v1/x",
-    model,
-    statusCode: 200,
-    latencyMs: 300,
-    healed: false,
-    healChanges: [],
-    usage,
-    costUsd: 0.1,
-    diagnosis: { kind: "NONE", byteOffset: null, jsonPath: null, prevSnippet: "", currSnippet: "", summary: "ok", wastedUsd: 0, cacheHitRate: 0.9 },
-    rawRequestBody: JSON.stringify(body),
-    baselineRelation: relation,
-  };
-}
-
-function diagnose(provider: ProviderKind, model: string, p: TurnRecord, curr: unknown, usage: TokenUsage) {
-  return diagnoseCacheBreak({
-    provider,
-    prevTurn: p,
-    currBody: Buffer.from(JSON.stringify(curr), "utf8"),
-    currModel: model,
-    currTimestampMs: p.timestampMs + 20_000,
-    currRequestStartMs: p.timestampMs + 19_000,
-    currUsage: usage,
-  });
-}
 
 const model = "claude-sonnet-4-5";
 const system = [{ type: "text", text: "You are Claude Code, an interactive CLI coding agent.", cache_control: { type: "ephemeral" } }];

@@ -1,79 +1,14 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { KvStore } from "../src/store.js";
-import { evaluateCiGates } from "../src/cli.js";
-import { formatExitSummary, formatTurnLine } from "../src/launcher/hud.js";
-import type { CacheBreakKind, CacheDiagnosis, GenerationStatus, ProviderKind, TokenUsage, TurnRecord } from "../src/types.js";
+import { openStore, useCleanups } from "./helpers/cleanup.js";
+import { turnToRecord as turn } from "./helpers/turn-records.js";
 
-const cleanups: Array<() => void> = [];
-afterEach(() => {
-  while (cleanups.length > 0) cleanups.pop()!();
-});
-
-function memStore(): KvStore {
-  const store = new KvStore(":memory:");
-  cleanups.push(() => store.close());
-  return store;
-}
-
-const usage = (prompt: number, read: number, extra: Partial<TokenUsage> = {}): TokenUsage => ({
-  inputTokens: prompt - read,
-  cacheReadTokens: read,
-  cacheWriteTokens: 0,
-  outputTokens: 100,
-  totalPromptTokens: prompt,
-  usageAvailable: true,
-  reported: { prompt: true, cacheRead: true, cacheWrite: true, output: true },
-  ...extra,
-});
-
-function turn(
-  sessionId: string,
-  turnIndex: number,
-  opts: {
-    provider?: ProviderKind;
-    model?: string;
-    usage?: TokenUsage;
-    kind?: CacheBreakKind;
-    wastedUsd?: number | null;
-    wastedTokens?: number;
-    generationStatus?: GenerationStatus;
-    diagnosis?: Partial<CacheDiagnosis>;
-  } = {}
-): Omit<TurnRecord, "id"> {
-  const u = opts.usage ?? usage(10_000, turnIndex === 1 ? 0 : 9_000);
-  return {
-    sessionId,
-    turnIndex,
-    timestampMs: 1_766_000_000_000 + turnIndex * 1_000,
-    provider: opts.provider ?? "openai",
-    endpoint: "/v1/chat/completions",
-    model: opts.model ?? "gpt-5.4",
-    statusCode: 200,
-    latencyMs: 30,
-    healed: false,
-    healChanges: [],
-    usage: u,
-    costUsd: null,
-    generationStatus: opts.generationStatus,
-    diagnosis: {
-      kind: opts.kind ?? (turnIndex === 1 ? "FIRST_TURN" : "NONE"),
-      byteOffset: null,
-      jsonPath: null,
-      prevSnippet: "",
-      currSnippet: "",
-      summary: "",
-      wastedUsd: opts.wastedUsd === undefined ? 0 : opts.wastedUsd,
-      wastedTokens: opts.wastedTokens ?? 0,
-      cacheHitRate: u.totalPromptTokens > 0 ? u.cacheReadTokens / u.totalPromptTokens : 0,
-      ...opts.diagnosis,
-    },
-    rawRequestBody: `{"messages":[{"role":"user","content":"${turnIndex}"}]}`,
-  };
-}
+const cleanups = useCleanups();
+const memStore = () => openStore(cleanups, ":memory:");
 
 describe("N02: a dollar loss without a recorded token loss is not known waste", () => {
   it("withholds a historical paid loss whose diagnosis has no wastedTokens", () => {
