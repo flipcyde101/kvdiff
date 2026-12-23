@@ -1,9 +1,9 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { describe, expect, it } from "vitest";
+import { chmodSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { defaultShareExportIo, exportShareReport, type ShareExportIo } from "../src/report/export.js";
-import type { SessionSummary, TurnSummary } from "../src/types.js";
+import { tempDir as newDir, useCleanups } from "./helpers/cleanup.js";
+import { opts, report } from "./helpers/export-fixtures.js";
 
 /*
  * Round 4: report file publication.
@@ -15,19 +15,8 @@ import type { SessionSummary, TurnSummary } from "../src/types.js";
  * B07: only a temporary file this call created is ever removed; a name collision is retried.
  */
 
-const session = { id: "s", label: "s", command: null, healed: false, createdAtMs: Date.UTC(2026, 11, 18), turnCount: 0 } as unknown as SessionSummary;
-const report = { session, turns: [] as TurnSummary[] };
-const opts = (outPath: string, force: boolean, io?: ShareExportIo) => ({ format: "md" as const, outPath, force, includeExcerpts: false, version: "9.9.9", io });
-
-const cleanups: Array<() => void> = [];
-afterEach(() => {
-  while (cleanups.length > 0) cleanups.pop()!();
-});
-function tempDir(): string {
-  const dir = mkdtempSync(join(tmpdir(), "kvdiff-r4-export-"));
-  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
-  return dir;
-}
+const cleanups = useCleanups();
+const tempDir = () => newDir(cleanups, "r4-export");
 
 const posix = process.platform !== "win32";
 
