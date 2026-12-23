@@ -16,7 +16,7 @@ import {
   type JsonObjectSpans,
   type JsonSpan,
 } from "./json-spans.js";
-import { compareCodeUnits } from "../strings.js";
+import { compareCodeUnits, stripTrailingSlashes } from "../strings.js";
 
 /*
  * Request healing is LOSSLESS by construction: it never re-serializes a request.
@@ -177,7 +177,7 @@ function reorderPlain(buf: Buffer, arr: JsonArraySpans): Buffer | null {
  */
 export function acceptsPromptCacheKey(provider: ProviderKind, pathname: string): boolean {
   if (provider !== "openai") return false;
-  const clean = pathname.replace(/\/+$/, "");
+  const clean = stripTrailingSlashes(pathname);
   return /(?:^|\/)(?:chat\/completions|responses)$/i.test(clean);
 }
 
@@ -201,7 +201,7 @@ export type HealOperation =
 
 /** Operation for a provider generation route (already matched as a generation endpoint), or null. */
 export function healOperationForRoute(provider: ProviderKind, generationPath: string): HealOperation | null {
-  const clean = generationPath.replace(/\/+$/, "");
+  const clean = stripTrailingSlashes(generationPath);
   if (provider === "anthropic") return /^\/v1\/messages$/.test(clean) ? "anthropic.messages" : null;
   if (provider === "gemini") return /:(?:generateContent|streamGenerateContent)$/.test(clean) ? "gemini.generateContent" : null;
   if (/(?:^|\/)chat\/completions$/.test(clean)) return "openai.chat";

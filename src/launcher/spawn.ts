@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { constants as osConstants } from "node:os";
 import { dirname, extname, join, resolve } from "node:path";
+import { stripTrailingSlashes } from "../strings.js";
 
 export interface RunWrappedOptions {
   command: string[];
@@ -15,7 +16,7 @@ export function buildProxyEnv(
   sessionId: string,
   baseEnv: NodeJS.ProcessEnv = process.env
 ): NodeJS.ProcessEnv {
-  const cleanUrl = proxyUrl.replace(/\/+$/, "");
+  const cleanUrl = stripTrailingSlashes(proxyUrl);
   return {
     ...baseEnv,
     ANTHROPIC_BASE_URL: cleanUrl,
