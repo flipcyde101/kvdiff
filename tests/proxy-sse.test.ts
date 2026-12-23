@@ -1,33 +1,13 @@
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect } from "vitest";
 import http from "node:http";
 import { gzipSync } from "node:zlib";
 import { KvStore } from "../src/store.js";
 import { createProxyServer } from "../src/proxy/server.js";
-
-function startMockUpstream(handler: http.RequestListener): Promise<{ server: http.Server; url: string }> {
-  return new Promise((resolve) => {
-    const server = http.createServer(handler);
-    server.listen(0, "127.0.0.1", () => {
-      const addr = server.address();
-      if (!addr || typeof addr === "string") throw new Error("bad addr");
-      resolve({ server, url: `http://127.0.0.1:${addr.port}` });
-    });
-  });
-}
-
-function closeServer(server: http.Server): Promise<void> {
-  return new Promise((resolve) => server.close(() => resolve()));
-}
+import { useCleanups } from "./helpers/cleanup.js";
+import { closeServer, startMockUpstream } from "./helpers/http.js";
 
 describe("Zero-Mutation Streaming SSE Proxy & API", () => {
-  const cleanups: Array<() => Promise<void>> = [];
-
-  afterEach(async () => {
-    while (cleanups.length > 0) {
-      const fn = cleanups.pop()!;
-      await fn();
-    }
-  });
+  const cleanups = useCleanups();
 
   it("preserves exact raw request bytes and OAuth/beta headers in default passthrough mode (Review Focus #1)", async () => {
     let seenHeaders: http.IncomingHttpHeaders = {};

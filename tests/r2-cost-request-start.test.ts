@@ -1,25 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import http from "node:http";
 import { KvStore } from "../src/store.js";
 import { createProxyServer } from "../src/proxy/server.js";
 import type { TurnRecord } from "../src/types.js";
+import { closeServer, startMockUpstream } from "./helpers/http.js";
 
 // A live turn is priced once, by the store, at the moment its request reached kvdiff. A dated
 // price change that lands while the request is in flight must not reach the recorded cost, and
 // the cost and its uncertainty flags must come from the same estimate.
-
-function startMockUpstream(handler: http.RequestListener): Promise<{ server: http.Server; url: string }> {
-  return new Promise((resolve) => {
-    const server = http.createServer(handler);
-    server.listen(0, "127.0.0.1", () => {
-      const addr = server.address();
-      if (!addr || typeof addr === "string") throw new Error("bad addr");
-      resolve({ server, url: `http://127.0.0.1:${addr.port}` });
-    });
-  });
-}
-
-const closeServer = (server: http.Server) => new Promise<void>((resolve) => server.close(() => resolve()));
 
 describe("live turns are priced at request start by one code path", () => {
   const cleanups: Array<() => Promise<void> | void> = [];
