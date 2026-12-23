@@ -4,11 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { KvStore } from "../src/store.js";
-import { openStore, useCleanups } from "./helpers/cleanup.js";
+import { memoryStore, useCleanups } from "./helpers/cleanup.js";
 import { turnToRecord as turn } from "./helpers/turn-records.js";
 
 const cleanups = useCleanups();
-const memStore = () => openStore(cleanups, ":memory:");
+const memStore = () => memoryStore(cleanups);
 
 describe("N02: a dollar loss without a recorded token loss is not known waste", () => {
   it("withholds a historical paid loss whose diagnosis has no wastedTokens", () => {

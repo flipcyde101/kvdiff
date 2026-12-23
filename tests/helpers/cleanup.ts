@@ -22,7 +22,14 @@ export function tempDir(cleanups: Cleanups, name: string): string {
   return dir;
 }
 
-/** The store at `path`, closed after the test if the test did not close it. */
+/** An in-memory store, closed after the test. The test fails if closing it does. */
+export function memoryStore(cleanups: Cleanups): KvStore {
+  const store = new KvStore(":memory:");
+  cleanups.push(() => store.close());
+  return store;
+}
+
+/** The store at `path`, for a test that may close it itself: a close that fails afterwards is ignored. */
 export function openStore(cleanups: Cleanups, path: string): KvStore {
   const store = new KvStore(path);
   cleanups.push(() => {

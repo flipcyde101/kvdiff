@@ -3,11 +3,11 @@ import { KvStore } from "../src/store.js";
 import { evaluateCiGates } from "../src/cli.js";
 import { formatExitSummary, formatTurnLine } from "../src/launcher/hud.js";
 import type { TokenUsage } from "../src/types.js";
-import { openStore, useCleanups } from "./helpers/cleanup.js";
+import { memoryStore, useCleanups } from "./helpers/cleanup.js";
 import { reportedUsage as usage, turnToRecord as turn } from "./helpers/turn-records.js";
 
 const cleanups = useCleanups();
-const memStore = () => openStore(cleanups, ":memory:");
+const memStore = () => memoryStore(cleanups);
 
 describe("N04: failed or unterminated generations are not measurements", () => {
   function session(): KvStore {
