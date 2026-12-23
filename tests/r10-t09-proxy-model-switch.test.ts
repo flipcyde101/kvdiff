@@ -1,36 +1,12 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { createProxyServer } from "../src/proxy/server.js";
-import { KvStore } from "../src/store.js";
-import { closeServer, readBody, startMockUpstream } from "./helpers/http.js";
+import { describe, expect, it } from "vitest";
+import { useHealProxy } from "./helpers/heal-proxy.js";
 
 /**
  * Neon T09 (proxy side): a Gemini request names its model in the URL, so a model switch is checked
  * against the baseline turn's recorded model: no pin across it.
  */
 
-const cleanups: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  vi.restoreAllMocks();
-  while (cleanups.length > 0) await cleanups.pop()!();
-});
-
-async function setup(flags: Record<string, unknown>, response: string) {
-  const seen: Buffer[] = [];
-  const upstream = await startMockUpstream(async (req, res) => {
-    seen.push(await readBody(req));
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(response);
-  });
-  cleanups.push(() => closeServer(upstream.server));
-  const store = new KvStore(":memory:");
-  cleanups.push(() => store.close());
-  vi.spyOn(process.stderr, "write").mockImplementation((() => true) as typeof process.stderr.write);
-  const proxy = await createProxyServer({
-    store, port: 0, heal: false, defaultSessionId: "s", upstreamOpenAi: upstream.url, upstreamGemini: upstream.url, ...flags,
-  });
-  cleanups.push(() => proxy.close({ drainTimeoutMs: 500 }));
-  return { proxy, store, seen };
-}
+const setup = useHealProxy();
 
 describe("T09: no Gemini pin across a model switch", () => {
   const OK = (model: string) =>
