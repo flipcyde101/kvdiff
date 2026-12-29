@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  Coding agents resend the whole conversation every turn. Change one byte near the start and everything after it loses the cache discount. <b>kvdiff shows you which byte changed, why, and what it cost.</b>
+  <b>Catch prompt-cache regressions before you ship an agent change.</b> kvdiff compares requests locally and shows the first differing byte and JSON path alongside reported cache usage and estimated costs when pricing is available.
 </p>
 
 <p align="center">
@@ -15,8 +15,10 @@
 
 ```bash
 npx @drod915/kvdiff --demo       # sample session, no API key
-npx @drod915/kvdiff -- claude    # wrap your agent: claude, codex or gemini
+npx @drod915/kvdiff --no-store-body -- claude    # wrap a live agent without saving request bodies
 ```
+
+[Audit an existing Claude Code or Codex log offline](#audit-a-session-offline) · [Reproduce a CI failure without an API key](#reproduce-a-ci-failure-without-an-api-key)
 
 <p align="center">
   <a href="https://flipcyde101.github.io/kvdiff/"><b>Try it in your browser</b></a> &nbsp;·&nbsp;
@@ -69,6 +71,23 @@ Claude Code `/usage`, VS Code and the Anthropic and OpenAI APIs now explain many
 - `--no-store-body` keeps prompt text off disk.
 
 [Safety and privacy in full](./docs/guide.md#safety--privacy-guarantees)
+
+## Audit a session offline
+
+From the repository root, try the [three synthetic requests](./demo/cache-audit.jsonl) with Node 24 or newer.
+The first run of `npx` may download kvdiff. The audit itself runs locally.
+
+```bash
+npx @drod915/kvdiff audit-logs --path ./demo/cache-audit.jsonl
+```
+
+Turn two reads 20,000 cached tokens. Thirty seconds later the same model reads zero.
+Look for one `RAPID_SAME_MODEL_MISS`. Replace the sample path with one local Claude Code
+or Codex session file to investigate your own usage. Add `--json` for automation.
+
+These counters flag sessions worth investigating. To see what changed, reproduce the
+interaction through the live wrapper. A provider can also lose cache reuse when the
+request prefix stays the same. Keep original session logs private.
 
 ## Go further
 
