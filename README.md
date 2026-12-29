@@ -77,6 +77,22 @@ Claude Code `/usage`, VS Code and the Anthropic and OpenAI APIs now explain many
 - [Fail a CI run](./docs/guide.md#what-kvdiff-catches) when the cache breaks: `--fail-on-break`, `--min-hit-rate`
 - [Roadmap](./docs/guide.md#roadmap) and [changelog](./CHANGELOG.md)
 
+### Reproduce a CI failure without an API key
+
+After building this checkout, run `node demo/cache-ci.mjs` with Node 24 or newer.
+The example sends three requests through the real CLI to a loopback server. On turn three,
+the agent reverses two tools. The server simulates a cache hit when the tool order stays
+the same. The example checks the order received, the recorded usage and the CI exit code.
+
+| Run | Turn 3 | `--fail-on-break` |
+| --- | --- | --- |
+| Original | `TOOL_REORDER` at `$.tools[0].function.name` | 2 |
+| With `--heal` from the first turn | Stable order | 0 |
+
+The example exits successfully only when it sees both outcomes. It uses temporary databases
+with `--no-store-body` and removes them on exit. The mock tests one OpenAI-compatible request
+shape. Real cache reuse depends on the provider.
+
 ## Development
 
 ```bash
