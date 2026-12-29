@@ -22,7 +22,7 @@
 </div>
 <div class="hero">
 <div class="intro">
-<div class="cw-kicker">kvdiff &nbsp;/&nbsp; v0.2.1 &nbsp;·&nbsp; Open source</div>
+<div class="cw-kicker">kvdiff &nbsp;/&nbsp; v0.2.2 &nbsp;·&nbsp; Open source</div>
 <h1>Find the byte<br>that broke<br>your <em>cache.</em></h1>
 <p>Compare agent requests locally. Find the first changed JSON field and test the fix in CI.</p>
 <div class="actions"><a class="primary" href="#lab">Try the demo <span aria-hidden="true">↓</span></a><a href="#films"><span aria-hidden="true" class="play">▷</span> Watch the videos</a></div>
@@ -52,11 +52,13 @@
 <div id="tape"></div>
 <p id="counters" hidden></p>
 <p id="note"></p>
+<div id="moves" hidden></div>
 <a class="cw-route" href="https://github.com/flipcyde101/kvdiff#reproduce-a-ci-failure-without-an-api-key">Get the CI example on GitHub</a>
+<p><a href="sample-report.txt">Preview the redacted MCP report</a> · Synthetic Markdown sample</p>
 </div></div>
 <details id="compare">
 <summary>Compare two of your own requests</summary>
-<p>Use sanitized JSON objects only. This page compares them in memory. Leave out private logs, credentials and real prompts. Limit 256 KiB per request.</p>
+<p>Use sanitized JSON objects only. This page compares them in memory. Leave out private logs, credentials and real prompts. Limit 256 KiB per request. Sorting is optional. If either request uses an unsupported format, the comparison keeps both originals.</p>
 <div class="pair"><label>Previous request<textarea id="before" autocomplete="off" spellcheck="false" placeholder='{"model":"demo","input":"a"}'></textarea></label><label>Next request<textarea id="after" autocomplete="off" spellcheck="false" placeholder='{"model":"demo","input":"b"}'></textarea></label></div>
 <div class="actions compare-controls"><label for="provider">Sort tools</label><select id="provider"><option value="">Off</option><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="gemini">Gemini</option></select><button type="button" id="diff" class="primary">Compare</button><button type="button" id="clear">Clear</button></div>
 <div role="status" id="custom"></div>
@@ -87,5 +89,5 @@
 <pre>npx @drod915/kvdiff --no-store-body --fail-on-break -- codex</pre>
 <div class="actions"><a class="primary" href="https://github.com/flipcyde101/kvdiff">View on GitHub <span aria-hidden="true">↗</span></a><a href="https://github.com/flipcyde101/kvdiff/blob/main/docs/guide.md">Read the guide ↗</a></div>
 </section>
-<footer class="cw-row"><span class="cw-meta">CydeWork Labs &nbsp;/&nbsp; kvdiff v0.2.1</span><a href="https://github.com/flipcyde101/kvdiff/blob/main/LICENSE">MIT license</a></footer>
+<footer class="cw-row"><span class="cw-meta">CydeWork Labs &nbsp;/&nbsp; kvdiff v0.2.2</span><a href="https://github.com/flipcyde101/kvdiff/blob/main/LICENSE">MIT license</a></footer>
 </main></body></html>

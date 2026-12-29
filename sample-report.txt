@@ -1,0 +1,27 @@
+Synthetic MCP session · simulated usage and costs
+
+### kvdiff cache report · anthropic · claude-sonnet-4-5
+
+> Redacted share. Left out: prompt and response text, diff excerpts, request bodies, the command, file paths, hostnames and keys. Model names are shown only when they are recognised public names. JSON paths keep indexes and known schema keys only.
+
+| Session | |
+|---|---|
+| Provider | anthropic |
+| Model | claude-sonnet-4-5 |
+| Turns | 17 over 5 min |
+| Cache hit rate | **88%** token-weighted over 16 turns after warm-up |
+| Cache breaks | **1** |
+| Context compactions | 1 (expected, not counted as breaks) |
+| Spend | \$1.56 |
+| Lost to misses | **\$0.3767** |
+| Compaction re-cache | at most \$0.0165 (expected, not counted in Lost to misses) |
+
+**Breaks by kind:** Tool order changed ×1 (\$0.3767, 109,200 tok)
+
+| Turn | What broke | Byte | JSON path | Re-read | Cost |
+|---:|---|---:|---|---:|---|
+| 14 | Tool order changed | 1,670 | `$.tools[9].name` | 109,200 tok | \$0.3767 |
+
+**Request healing (--heal):** turn 15: reordered 15 tool definitions by name · turn 16: reordered 15 tool definitions by name
+
+<sub>Prices as of 2026-12-22 · kvdiff v0.2.2 · Made with [kvdiff](https://github.com/flipcyde101/kvdiff) by CydeWork Labs · [github.com/flipcyde101/kvdiff](https://github.com/flipcyde101/kvdiff)</sub>
