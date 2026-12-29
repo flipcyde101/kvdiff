@@ -1,6 +1,6 @@
 # kvdiff Pages
 
-From the project root, run `npm ci --ignore-scripts` with Node 24 or newer, then `npm run build:site`. The static output in `dist/site` works from the project subdirectory on GitHub Pages. Keep the CLI build separate.
+From the project root, run `npm ci --ignore-scripts` with Node 24 or newer, then `npm run build:site`. The static output in `dist/site` works from the project subdirectory on GitHub Pages. The npm package includes only the CLI, its source map, the local UI and package documentation. Check the file list with `npm pack --dry-run` after building both targets.
 
 The build uses the synthetic CLI sessions to check the expected MCP and Gemini offsets. The browser bundle includes the shared byte comparison, JSON path and tool sorting code. Its small UTF-8 adapter covers the operations used by these modules. The page never needs a provider key. Use sanitized samples even on a local machine.
 
