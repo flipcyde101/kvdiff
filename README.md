@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://flipcyde101.github.io/kvdiff/"><img src="./docs/images/banner.webp" width="100%" alt="kvdiff by CydeWork Labs. Find the byte that broke your cache. One orange tool plate lifts from a stack."></a>
+  <a href="https://flipcyde101.github.io/kvdiff/"><img src="https://raw.githubusercontent.com/flipcyde101/kvdiff/38026b8bb24cf604c2dd03f338f37bb391123426/docs/images/banner.webp" width="100%" alt="kvdiff by CydeWork Labs. Find the byte that broke your cache. One orange tool plate lifts from a stack."></a>
 </p>
 
 <p align="center">
@@ -10,21 +10,21 @@
 <p align="center">
   <a href="https://www.npmjs.com/package/@drod915/kvdiff"><img src="https://img.shields.io/npm/v/%40drod915%2Fkvdiff?label=npm&color=ff4b30" alt="npm version"></a>
   <a href="https://github.com/flipcyde101/kvdiff/actions/workflows/ci.yml"><img src="https://github.com/flipcyde101/kvdiff/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
-  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-e6e6e8" alt="License: MIT"></a>
+  <a href="https://github.com/flipcyde101/kvdiff/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-e6e6e8" alt="License: MIT"></a>
   <a href="https://nodejs.org"><img src="https://img.shields.io/badge/node-24%2B-e6e6e8" alt="Node 24 or newer"></a>
 </p>
 
 <p align="center">
   <a href="https://flipcyde101.github.io/kvdiff/#lab"><b>Try the interactive demo</b></a> &nbsp;·&nbsp;
-  <a href="#audit-a-session-offline">Audit a log</a> &nbsp;·&nbsp;
-  <a href="#reproduce-a-ci-failure-without-an-api-key">Test in CI</a> &nbsp;·&nbsp;
-  <a href="./docs/guide.md"><b>Guide</b></a> &nbsp;·&nbsp;
-  <a href="./docs/faq.md"><b>FAQ</b></a>
+  <a href="https://github.com/flipcyde101/kvdiff#audit-a-session-offline">Audit a log</a> &nbsp;·&nbsp;
+  <a href="https://github.com/flipcyde101/kvdiff#reproduce-a-ci-failure-without-an-api-key">Test in CI</a> &nbsp;·&nbsp;
+  <a href="https://github.com/flipcyde101/kvdiff/blob/main/docs/guide.md"><b>Guide</b></a> &nbsp;·&nbsp;
+  <a href="https://github.com/flipcyde101/kvdiff/blob/main/docs/faq.md"><b>FAQ</b></a>
 </p>
 
 ## See it in under a minute
 
-| [![Same tools, new order](./docs/images/reorder.webp)](https://flipcyde101.github.io/kvdiff/#reorder) | [![Where did the hit go?](./docs/images/audit.webp)](https://flipcyde101.github.io/kvdiff/#audit) |
+| [![Same tools, new order](https://raw.githubusercontent.com/flipcyde101/kvdiff/38026b8bb24cf604c2dd03f338f37bb391123426/docs/images/reorder.webp)](https://flipcyde101.github.io/kvdiff/#reorder) | [![Where did the hit go?](https://raw.githubusercontent.com/flipcyde101/kvdiff/38026b8bb24cf604c2dd03f338f37bb391123426/docs/images/audit.webp)](https://flipcyde101.github.io/kvdiff/#audit) |
 | --- | --- |
 | **[Catch a tool reorder · 28s](https://flipcyde101.github.io/kvdiff/#reorder)** | **[Read a cache audit · 25s](https://flipcyde101.github.io/kvdiff/#audit)** |
 | A mock provider receives the same tools in a different order. See the CI check fail at byte 66, then pass with sorting enabled. | A synthetic session drops from 20,000 cached tokens to zero in 30 seconds. Learn what to investigate next. |
@@ -47,8 +47,8 @@ npx @drod915/kvdiff --no-store-body -- claude
 
 <p align="center">
   <picture>
-    <source media="(max-width: 600px)" srcset="https://raw.githubusercontent.com/flipcyde101/kvdiff/3ee9b4b2539f79b981a57a40a7acb46c1b7f9b54/docs/images/inspector-phone.png">
-    <img src="./docs/images/inspector.png" width="100%" alt="The kvdiff inspector on turn 14: tool order changed at $.tools[9].name, byte 1,670. Cache hit 0%, 109,200 tokens re-read, $0.3767 lost. The text before and after the change is shown.">
+    <source media="(max-width: 600px)" srcset="https://raw.githubusercontent.com/flipcyde101/kvdiff/38026b8bb24cf604c2dd03f338f37bb391123426/docs/images/inspector-phone.png">
+    <img src="https://raw.githubusercontent.com/flipcyde101/kvdiff/38026b8bb24cf604c2dd03f338f37bb391123426/docs/images/inspector.png" width="100%" alt="The kvdiff inspector on turn 14: tool order changed at $.tools[9].name, byte 1,670. Cache hit 0%, 109,200 tokens re-read, $0.3767 lost. The text before and after the change is shown.">
   </picture>
   <br>
   <sub>The local inspector with the simulated session from <code>--demo</code>. Its hit rates and costs are illustrative.</sub>
@@ -62,7 +62,7 @@ npx @drod915/kvdiff --no-store-body -- claude
 | **Tools reordered** | **0 of 1,542** | **65.2 s** |
 | Tools reordered, with `--heal` | 1,517 of 1,542 | 1.8 s |
 
-<sub>Measured December 4, 2026 with kvdiff 0.1.2. This run used one model and one CPU configuration. Reuse depends on the backend and workload. <a href="./docs/guide.md#local-llamacpp--vllm">All eight measurements</a>.</sub>
+<sub>Measured December 4, 2026 with kvdiff 0.1.2. This run used one model and one CPU configuration. Reuse depends on the backend and workload. <a href="https://github.com/flipcyde101/kvdiff/blob/main/docs/guide.md#local-llamacpp--vllm">All eight measurements</a>.</sub>
 
 `--heal` sorts tool definitions before the request leaves your machine. It doesn't change Claude Code's requests yet; finding and pricing their breaks works today.
 
@@ -76,11 +76,11 @@ npx @drod915/kvdiff --no-store-body -- claude
 | `HISTORY_MUTATED` | An earlier message was edited or dropped |
 | `TTL_EXPIRED` | The timing and matching prefix suggest that a cache entry expired |
 
-[All ten kinds, each with its fix](./docs/guide.md#what-kvdiff-catches)
+[All ten kinds, each with its fix](https://github.com/flipcyde101/kvdiff/blob/main/docs/guide.md#what-kvdiff-catches)
 
 ## Do you need it?
 
-Claude Code `/usage`, VS Code and the Anthropic and OpenAI APIs explain many cache misses. Use kvdiff when you need the exact byte and JSON path, a cost estimate or a repeatable check across providers. A byte difference alone cannot establish the cause of a provider miss. [Compare the available tools](./docs/guide.md#honest-comparison).
+Claude Code `/usage`, VS Code and the Anthropic and OpenAI APIs explain many cache misses. Use kvdiff when you need the exact byte and JSON path, a cost estimate or a repeatable check across providers. A byte difference alone cannot establish the cause of a provider miss. [Compare the available tools](https://github.com/flipcyde101/kvdiff/blob/main/docs/guide.md#honest-comparison).
 
 ## It stays on your machine
 
@@ -88,11 +88,11 @@ Claude Code `/usage`, VS Code and the Anthropic and OpenAI APIs explain many cac
 - Forwards your request bytes unchanged unless you pass a `--heal` flag.
 - `--no-store-body` keeps prompt text off disk.
 
-[Safety and privacy in full](./docs/guide.md#safety--privacy-guarantees)
+[Safety and privacy in full](https://github.com/flipcyde101/kvdiff/blob/main/docs/guide.md#safety--privacy-guarantees)
 
 ## Audit a session offline
 
-From the repository root, try the [three synthetic requests](./demo/cache-audit.jsonl) with Node 24 or newer.
+From the repository root, try the [three synthetic requests](https://github.com/flipcyde101/kvdiff/blob/main/demo/cache-audit.jsonl) with Node 24 or newer.
 The first run of `npx` may download kvdiff. The audit itself runs locally.
 
 ```bash
@@ -109,15 +109,32 @@ request prefix stays the same. Keep original session logs private.
 
 ## Go further
 
-- [Run it as a standing proxy](./docs/guide.md#quick-start) for an IDE, or in front of [llama.cpp or vLLM](./docs/guide.md#local-llamacpp--vllm)
-- [Share a redacted report](./docs/guide.md#share-a-report) as Markdown or one HTML page
-- [Fail a CI run](./docs/guide.md#what-kvdiff-catches) when the cache breaks: `--fail-on-break`, `--min-hit-rate`
-- [Roadmap](./docs/guide.md#roadmap) and [changelog](./CHANGELOG.md)
+- [Run it as a standing proxy](https://github.com/flipcyde101/kvdiff/blob/main/docs/guide.md#quick-start) for an IDE, or in front of [llama.cpp or vLLM](https://github.com/flipcyde101/kvdiff/blob/main/docs/guide.md#local-llamacpp--vllm)
+- [Share a redacted report](https://github.com/flipcyde101/kvdiff/blob/main/docs/guide.md#share-a-report) as Markdown or one HTML page
+- [Fail a CI run](https://github.com/flipcyde101/kvdiff/blob/main/docs/guide.md#what-kvdiff-catches) when the cache breaks: `--fail-on-break`, `--min-hit-rate`
+- [Roadmap](https://github.com/flipcyde101/kvdiff/blob/main/docs/guide.md#roadmap) and [changelog](https://github.com/flipcyde101/kvdiff/blob/main/CHANGELOG.md)
 
 ### Reproduce a CI failure without an API key
 
-After building this checkout, run `node demo/cache-ci.mjs` with Node 24 or newer.
-The example sends three requests through the real CLI to a loopback server. On turn three,
+With Node 24 or newer, run the examples in a scratch directory. Both ship with the npm package.
+
+```bash
+npm install --ignore-scripts --no-save @drod915/kvdiff@0.2.2
+node node_modules/@drod915/kvdiff/demo/cache-ci.mjs
+node node_modules/@drod915/kvdiff/dist/cli.js audit-logs --path node_modules/@drod915/kvdiff/demo/cache-audit.jsonl
+```
+
+For GitHub Actions, add these steps to a job with Node 24. The check verifies that the
+detector and repair work on a controlled input. Use your own sanitized agent fixture
+to test changes in your application.
+
+```yaml
+- run: npm install --prefix .kvdiff-ci --ignore-scripts --no-save @drod915/kvdiff@0.2.2
+- run: node .kvdiff-ci/node_modules/@drod915/kvdiff/demo/cache-ci.mjs
+```
+
+From a built checkout, run `node demo/cache-ci.mjs`. Each trial sends three requests
+through the real CLI to a loopback server. On turn three,
 the agent reverses two tools. The server simulates a cache hit when the tool order stays
 the same. The example checks the order received, the recorded usage and the CI exit code.
 
@@ -129,6 +146,10 @@ the same. The example checks the order received, the recorded usage and the CI e
 The example exits successfully only when it sees both outcomes. It uses temporary databases
 with `--no-store-body` and removes them on exit. The mock tests one OpenAI-compatible request
 shape. Real cache reuse depends on the provider.
+
+[Preview a redacted Markdown report](https://flipcyde101.github.io/kvdiff/sample-report.txt)
+from a separate simulated MCP session. Review provider and model names, timing, JSON paths,
+usage and cost estimates before you share a report. Keep raw excerpts private.
 
 ## Development
 
@@ -143,4 +164,4 @@ npm test
 
 Found a break kvdiff misses or explains badly? [Open an issue](https://github.com/flipcyde101/kvdiff/issues). If it found one for you, a star helps the next person find it.
 
-[MIT license](./LICENSE)
+[MIT license](https://github.com/flipcyde101/kvdiff/blob/main/LICENSE)

@@ -3,18 +3,17 @@ import { execFileSync, spawn } from "node:child_process";
 import http from "node:http";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import pkg from "../package.json" with { type: "json" };
 
 describe("built dist/cli.js smoke check", () => {
-  it("declares the bin path without a ./ prefix, which npm 11 publish drops from the manifest", async () => {
-    const { readFileSync } = await import("node:fs");
-    const pkg = JSON.parse(readFileSync(resolve(process.cwd(), "package.json"), "utf8")) as { bin: Record<string, string> };
+  it("declares the bin path without a ./ prefix, which npm 11 publish drops from the manifest", () => {
     expect(pkg.bin.kvdiff).toBe("dist/cli.js");
   });
 
   it("runs node dist/cli.js --help cleanly under Node 24 without node:sqlite resolution errors", () => {
     const cliPath = resolve(process.cwd(), "dist", "cli.js");
     const out = execFileSync(process.execPath, [cliPath, "--help"], { encoding: "utf8" });
-    expect(out).toContain("kvdiff v0.2.1");
+    expect(out).toContain(`kvdiff v${pkg.version}`);
     expect(out).toContain("--demo");
     expect(out).toContain("--heal");
     expect(out).toContain("--upstream-gemini");

@@ -4,6 +4,18 @@ All notable changes to kvdiff are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-29
+
+### Added
+
+- Run a synthetic tool reorder through the CLI and compare the failing CI check with an opt-in repair. The npm package includes the offline audit log and the loopback example.
+- Explore the first changed byte, tool positions, a simulated MCP report and two captioned videos in the [interactive demo](https://flipcyde101.github.io/kvdiff/).
+
+### Changed
+
+- Build the demo and check its diagnoses in CI on Linux, macOS and Windows. Verify that sorting preserves tool schemas and that default Markdown and HTML reports omit synthetic tool data.
+- Keep the web demo and production media out of the npm tarball. Refresh the GitHub and npm artwork, package description and documentation links.
+
 ## [0.2.1] - 2026-12-22
 
 ### Added
@@ -226,7 +238,8 @@ First public release.
 - Local storage in `node:sqlite` with no native addons.
 - `kvdiff --demo`: seeded sessions that need no API keys.
 
-[Unreleased]: https://github.com/flipcyde101/kvdiff/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/flipcyde101/kvdiff/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/flipcyde101/kvdiff/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/flipcyde101/kvdiff/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/flipcyde101/kvdiff/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/flipcyde101/kvdiff/releases/tag/v0.1.2

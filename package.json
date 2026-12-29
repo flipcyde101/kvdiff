@@ -1,13 +1,13 @@
 {
   "name": "@drod915/kvdiff",
-  "version": "0.2.1",
-  "description": "Zero-code local proxy that pinpoints the exact byte breaking your LLM prompt cache (Anthropic, OpenAI, Gemini/Antigravity, llama.cpp/vLLM), tallies wasted $, and auto-heals prefixes live.",
+  "version": "0.2.2",
+  "description": "Find the first byte that changed in an AI agent prompt, audit cache usage offline and catch regressions in CI. Supports OpenAI, Anthropic, Gemini, llama.cpp and vLLM.",
   "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/flipcyde101/kvdiff.git"
   },
-  "homepage": "https://github.com/flipcyde101/kvdiff#readme",
+  "homepage": "https://flipcyde101.github.io/kvdiff/",
   "bugs": {
     "url": "https://github.com/flipcyde101/kvdiff/issues"
   },
@@ -22,6 +22,8 @@
     "dist/cli.js",
     "dist/cli.js.map",
     "dist/ui",
+    "demo/cache-ci.mjs",
+    "demo/cache-audit.jsonl",
     "README.md",
     "LICENSE"
   ],
@@ -37,6 +39,9 @@
   "keywords": [
     "llm",
     "prompt-cache",
+    "prompt-caching",
+    "mcp",
+    "ci",
     "kv-cache",
     "anthropic",
     "openai",
