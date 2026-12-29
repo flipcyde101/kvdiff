@@ -43,6 +43,19 @@ function showBytes(label, bytes, at) {
   $("tape").append(element("span",label),row);
 }
 
+// Show positions for the named synthetic tools only. Never echo user-supplied values.
+function describeMoves(label, original, sorted) {
+  const names = JSON.parse(original).tools.map(toolName);
+  const moves = [];
+  JSON.parse(sorted.toString()).tools.forEach((tool, i) => {
+    const name = toolName(tool);
+    const from = names.indexOf(name);
+    if (from !== i) moves.push(name + " " + (from + 1) + " → " + (i + 1));
+  });
+  if (moves.length) $("moves").append(element("strong", label + " · " + moves.length + " tools moved"),
+    element("p", moves.join(" · ")));
+}
+
 function reset() {
   provider=$("sample").value;
   [left,right]=examples[provider];
@@ -81,7 +94,16 @@ function draw(focus) {
   const sample=JSON.parse(right);
   if (order.length) sample.tools=order;
   else list.append(element("li",sample.systemInstruction.parts[0].text));
-  const r=compare(left, JSON.stringify(sample), $("heal").checked ? provider : "");
+  const next=JSON.stringify(sample);
+  const r=compare(left, next, $("heal").checked ? provider : "");
+  const moves=$("moves");
+  moves.replaceChildren();
+  if ($("heal").checked && order.length) {
+    for (const [label, raw, sorted] of [["Previous",left,r.prev],["Next",next,r.next]]) {
+      if (raw!==sorted.toString()) describeMoves(label, raw, sorted);
+    }
+  }
+  moves.hidden=!moves.childElementCount;
   const stable=r.at===null || r.path.startsWith("$.messages") || r.path.startsWith("$.contents");
   const time=provider==="gemini";
   const title=stable ? (time?"Time unchanged":"Tools match") : "Byte "+r.at.toLocaleString("en-US");
@@ -141,7 +163,8 @@ $("diff").onclick=()=>{
   }
   try {
     const {at,path,notes}=compare(...requests,$("provider").value);
-    $("custom").textContent=(at===null?"Identical bytes.":"First change at byte "+at+" · "+path)+" "+notes;
+    const reason=at===null?"Identical bytes. If cache usage fell, the cause is unknown.":"First change at byte "+at+" · "+path;
+    $("custom").textContent=reason+" "+notes;
   } catch {
     $("custom").textContent="Could not compare this pair. Try a smaller example with sorting off.";
   }

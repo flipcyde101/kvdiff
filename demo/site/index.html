@@ -52,12 +52,13 @@
 <div id="tape"></div>
 <p id="counters" hidden></p>
 <p id="note"></p>
+<div id="moves" hidden></div>
 <a class="cw-route" href="https://github.com/flipcyde101/kvdiff#reproduce-a-ci-failure-without-an-api-key">Get the CI example on GitHub</a>
 <p><a href="sample-report.txt">Preview the redacted MCP report</a> · Synthetic Markdown sample</p>
 </div></div>
 <details id="compare">
 <summary>Compare two of your own requests</summary>
-<p>Use sanitized JSON objects only. This page compares them in memory. Leave out private logs, credentials and real prompts. Limit 256 KiB per request.</p>
+<p>Use sanitized JSON objects only. This page compares them in memory. Leave out private logs, credentials and real prompts. Limit 256 KiB per request. Sorting is optional. If either request uses an unsupported format, the comparison keeps both originals.</p>
 <div class="pair"><label>Previous request<textarea id="before" autocomplete="off" spellcheck="false" placeholder='{"model":"demo","input":"a"}'></textarea></label><label>Next request<textarea id="after" autocomplete="off" spellcheck="false" placeholder='{"model":"demo","input":"b"}'></textarea></label></div>
 <div class="actions compare-controls"><label for="provider">Sort tools</label><select id="provider"><option value="">Off</option><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="gemini">Gemini</option></select><button type="button" id="diff" class="primary">Compare</button><button type="button" id="clear">Clear</button></div>
 <div role="status" id="custom"></div>
