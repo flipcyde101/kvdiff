@@ -9,7 +9,10 @@ import { dirname, join, resolve } from "node:path";
 
 const host = "127.0.0.1";
 const tools = ["read_file", "write_file"].map(name => ({
-  type: "function", function: { name, parameters: { type: "object", properties: {} } },
+  type: "function", function: {
+    name, description: "Synthetic operation " + name,
+    parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+  },
 }));
 
 async function agent() {
@@ -59,7 +62,10 @@ async function check(cli, dir, heal) {
         assert.ok(body.length + chunk.length <= 100_000);
         body += chunk;
       }
-      orders.push(JSON.parse(body).tools.map(tool => tool.function.name).join(","));
+      const received = JSON.parse(body).tools;
+      // A stable list must also preserve each tool's description and schema.
+      assert.deepEqual(received, orders.length === 2 && !heal ? tools.toReversed() : tools);
+      orders.push(received.map(tool => tool.function.name).join(","));
     } catch {
       res.writeHead(400).end();
       return;
@@ -91,7 +97,7 @@ async function check(cli, dir, heal) {
     assert.equal(diagnosis.kind, heal ? "NONE" : "TOOL_REORDER");
     if (!heal) {
       assert.equal(diagnosis.jsonPath, "$.tools[0].function.name");
-      assert.ok(Number.isInteger(diagnosis.byteOffset) && diagnosis.byteOffset >= 0);
+      assert.equal(diagnosis.byteOffset, 66);
     }
     assert.deepEqual(Object.keys(breaksByKind), heal ? [] : ["TOOL_REORDER"]);
     assert.equal(trial.code, heal ? 0 : 2);

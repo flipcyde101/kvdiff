@@ -8,22 +8,43 @@ import assert from "node:assert/strict";
 const out = resolve("dist/site");
 const { version } = JSON.parse(readFileSync("package.json", "utf8"));
 mkdirSync(out, { recursive: true });
-await build({ entryPoints: ["src/demo/fixture.ts"], platform: "node", format: "esm",
-  outfile: "dist/site-fixture.mjs", bundle: true });
-const { seedDemoSession } = await import(pathToFileURL(resolve("dist/site-fixture.mjs")));
-const turns = new Map();
-seedDemoSession({
-  createSession() {},
-  recordTurn(turn) { turns.set(turn.provider + turn.turnIndex, turn); },
-  getLastTurn(id) { return [...turns.values()].findLast(t => t.sessionId === id) ?? null; }
+await build({
+  stdin: { resolveDir: process.cwd(), contents: `
+    export { seedDemoSession } from "./src/demo/fixture.ts";
+    export { KvStore } from "./src/store.ts";
+    export { buildShareModel, renderMarkdown } from "./src/report/share.ts";
+  ` },
+  platform: "node", format: "esm", outfile: "dist/site-fixture.mjs", bundle: true,
 });
+const { seedDemoSession, KvStore, buildShareModel, renderMarkdown } =
+  await import(pathToFileURL(resolve("dist/site-fixture.mjs")));
 const cases = {};
-for (const [provider, i, offset] of [["anthropic", 14, 1670], ["gemini", 4, 94]]) {
-  const before = turns.get(provider + (i - 1)), after = turns.get(provider + i);
-  assert.equal(after.diagnosis.byteOffset, offset);
-  cases[provider] = [before.rawRequestBody, after.rawRequestBody, {
-    reads: after.usage.cacheReadTokens, estimate: after.diagnosis.wastedUsd,
-  }];
+const store = new KvStore(":memory:");
+try {
+  const mcp = seedDemoSession(store);
+  for (const [id, i, kind, offset] of [
+    [mcp, 14, "TOOL_REORDER", 1670],
+    ["demo-antigravity-gemini", 4, "VOLATILE_SYSTEM", 94],
+  ]) {
+    const turns = store.getSessionTurns(id);
+    const before = turns.find(t => t.turnIndex === i - 1), after = turns.find(t => t.turnIndex === i);
+    assert.equal(after.diagnosis.kind, kind);
+    assert.equal(after.diagnosis.byteOffset, offset);
+    cases[after.provider] = [before.rawRequestBody, after.rawRequestBody, {
+      reads: after.usage.cacheReadTokens, estimate: after.diagnosis.wastedUsd,
+    }];
+  }
+  const { summary: session, turns } = store.getSessionSnapshot(mcp);
+  const model = buildShareModel({ session, turns }, { version, includeExcerpts: false });
+  assert.equal(model.redacted, true);
+  assert.equal(model.excerptCount, 0);
+  // A simulated run has no real calendar date. Keep repeated builds identical.
+  const report = renderMarkdown({ ...model, day: null });
+  assert.match(report, /Tool order changed/);
+  assert.doesNotMatch(report, /checkout-service|checkout-refactor|expert TypeScript systems engineer/);
+  writeFileSync(out + "/sample-report.txt", "Synthetic MCP session · simulated usage and costs\n\n" + report);
+} finally {
+  store.close();
 }
 await build({ entryPoints: ["demo/site/lab.js"], platform: "browser", target: "es2022",
   outfile: out + "/lab.js", format: "iife", bundle: true, minify: true,

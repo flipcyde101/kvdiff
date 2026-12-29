@@ -20,6 +20,8 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm run typecheck
       - run: npm run build
+      - run: node demo/cache-ci.mjs
+      - run: npm run build:site
       - run: npm test
       - run: node dist/cli.js --help
       - run: npm pack --dry-run
