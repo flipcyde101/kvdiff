@@ -3,11 +3,11 @@ import preact from "@preact/preset-vite";
 import { resolve } from "node:path";
 
 export default defineConfig({
-  root: resolve(__dirname),
+  root: import.meta.dirname,
   base: "/",
   plugins: [preact()],
   build: {
-    outDir: resolve(__dirname, "../dist/ui"),
+    outDir: resolve(import.meta.dirname, "../dist/ui"),
     emptyOutDir: true,
     sourcemap: false,
   },
