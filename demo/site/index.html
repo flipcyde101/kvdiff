@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'none'; object-src 'none'; connect-src 'none'; form-action 'none'; frame-src 'none'">
+<meta name="referrer" content="no-referrer">
+<title>kvdiff — Find the first changed byte | CydeWork Labs</title>
+<meta name="description" content="Reorder two tools and inspect the first changed byte. Test prompt-cache regressions locally with kvdiff, an open-source tool for AI agents.">
+<link rel="icon" href="mark.svg">
+<link rel="stylesheet" href="cydework.css">
+<link rel="stylesheet" href="site.css">
+<script defer src="lab.js"></script>
+</head>
+<body>
+<a class="skip" href="#lab">Skip to the demo</a>
+<main class="cw-shell">
+<header class="cw-mast">
+<div class="cw-top">
+<a class="cw-wordmark" href="https://www.cydeworklabs.com/"><img src="mark.svg" width="36" height="37" alt=""><span>CydeWork <b>Labs</b></span></a>
+<nav aria-label="Project"><a href="#lab">Demo</a><a href="#films">Videos</a><a class="cw-route" href="https://github.com/flipcyde101/kvdiff">GitHub</a></nav>
+</div>
+<div class="hero">
+<div class="intro">
+<div class="cw-kicker">kvdiff &nbsp;/&nbsp; v@VERSION@ &nbsp;·&nbsp; Open source</div>
+<h1>Find the byte<br>that broke<br>your <em>cache.</em></h1>
+<p>Compare agent requests locally. Find the first changed JSON field and test the fix in CI.</p>
+<div class="actions"><a class="primary" href="#lab">Try the demo <span aria-hidden="true">↓</span></a><a href="#films"><span aria-hidden="true" class="play">▷</span> Watch the videos</a></div>
+</div>
+<figure><img src="plates.webp" fetchpriority="high" width="1536" height="1126" alt="One orange tool plate lifted out of a graphite stack."><figcaption class="cw-meta">Fig. 01 &nbsp; / &nbsp; Tool order</figcaption></figure>
+</div>
+<div class="install"><code id="command">npx @drod915/kvdiff --demo</code><button id="copy" type="button">Copy command</button><span>Node 24+ &nbsp; / &nbsp; No API key</span></div>
+<p id="copy-status" role="status"></p>
+</header>
+<section id="lab">
+<div class="cw-kicker">01 &nbsp;/&nbsp; Interactive demo</div>
+<h2>Move one tool.</h2>
+<p>Change a synthetic request and compare it with the original. The byte offset starts at zero. All comparisons happen in your browser.</p>
+<noscript>Enable JavaScript to compare requests or download the CLI example below.</noscript>
+<div class="lab">
+<div class="left">
+<label for="sample" class="cw-meta">Example</label>
+<select id="sample"><option value="openai">OpenAI · Two tools</option><option value="anthropic">Claude · MCP reconnect</option><option value="gemini">Gemini · Timestamp</option></select>
+<div class="actions controls"><button type="button" id="change" class="primary">Swap tools</button><button type="button" id="shuffle">Shuffle</button><button type="button" id="reset">Reset</button></div>
+<ol id="order" aria-label="Next request tool order"></ol>
+<label id="switch"><input type="checkbox" id="heal"> Sort both requests with <code>--heal</code></label>
+</div>
+<div class="right">
+<div class="cw-meta">First difference &nbsp;/&nbsp; UTF-8</div>
+<div role="status" aria-atomic="true" id="result"></div>
+<div id="position"><progress max="1" value="1" aria-label="Matching prefix as a fraction of the shorter request"></progress><small></small></div>
+<div id="tape"></div>
+<p id="counters" hidden></p>
+<p id="note"></p>
+<div id="moves" hidden></div>
+<a class="cw-route" href="https://github.com/flipcyde101/kvdiff#reproduce-a-ci-failure-without-an-api-key">Get the CI example on GitHub</a>
+<p><a href="sample-report.txt">Preview the redacted MCP report</a> · Synthetic Markdown sample</p>
+</div></div>
+<details id="compare">
+<summary>Compare two of your own requests</summary>
+<p>Use sanitized JSON objects only. This page compares them in memory. Leave out private logs, credentials and real prompts. Limit 256 KiB per request. Sorting is optional. If either request uses an unsupported format, the comparison keeps both originals.</p>
+<div class="pair"><label>Previous request<textarea id="before" autocomplete="off" spellcheck="false" placeholder='{"model":"demo","input":"a"}'></textarea></label><label>Next request<textarea id="after" autocomplete="off" spellcheck="false" placeholder='{"model":"demo","input":"b"}'></textarea></label></div>
+<div class="actions compare-controls"><label for="provider">Sort tools</label><select id="provider"><option value="">Off</option><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="gemini">Gemini</option></select><button type="button" id="diff" class="primary">Compare</button><button type="button" id="clear">Clear</button></div>
+<div role="status" id="custom"></div>
+</details>
+</section>
+<section id="films">
+<div class="cw-kicker">02 &nbsp;/&nbsp; Demo films</div>
+<h2>From a miss to a test.</h2>
+<div class="pair films">
+<article id="reorder"><h3>Catch a tool reorder</h3>
+<video controls playsinline preload="none" poster="films/reorder.webp" src="films/reorder.mp4" aria-label="Catch a tool reorder"><track kind="captions" src="films/reorder.vtt" srclang="en" label="English"></video>
+<p role="status" hidden>Video unavailable. <button type="button">Retry</button> or use the transcript.</p>
+<div class="cw-meta">01 &nbsp; / &nbsp; 00:28 &nbsp; / &nbsp; Simulated provider</div>
+<details><summary>Transcript</summary><p>Two tools. Same names. Same permissions. So why did the cache miss? Watch the third request. Write file moves ahead of read file. kvdiff finds the first change at byte 66, inside the tool name. In this simulation, the check fails with exit code two. Start again with sorting enabled. Both requests now send the same tool order. The check passes. Try it locally, without an API key.</p></details></article>
+<article id="audit"><h3>Read a cache audit</h3>
+<video controls playsinline preload="none" poster="films/audit.webp" src="films/audit.mp4" aria-label="Read a cache audit"><track kind="captions" src="films/audit.vtt" srclang="en" label="English"></video>
+<p role="status" hidden>Video unavailable. <button type="button">Retry</button> or use the transcript.</p>
+<div class="cw-meta">02 &nbsp; / &nbsp; 00:25 &nbsp; / &nbsp; Synthetic log</div>
+<details><summary>Transcript</summary><p>A cache hit rate can hide a surprising miss. Open the sample log and run the offline audit. The second request reads twenty thousand tokens from cache. Thirty seconds later, the same model reads zero. That's a clue. The counters alone can't tell us what changed. Reproduce the request locally, and compare the first differing byte. Keep the original logs private.</p></details></article>
+</div>
+<p>Original 3D illustrations and synthetic narration. Reproduce the examples with the <a download href="cache-audit.jsonl">sample audit log</a> and the <a href="https://github.com/flipcyde101/kvdiff/tree/main/demo">demo source</a>.</p>
+</section>
+<section id="cli"><div class="cw-kicker">03 &nbsp;/&nbsp; Run locally</div>
+<h2>Make it repeatable.</h2>
+<p>Start with the downloaded sample. The CLI flags a rapid loss of reuse. A live comparison can show what changed in a request. Provider routing and eviction may still be unknown.</p>
+<pre>npx @drod915/kvdiff audit-logs --path ./cache-audit.jsonl</pre>
+<p>With a supported agent, <code>--no-store-body</code> keeps request bodies out of the kvdiff database. Normal provider charges may apply. Sorting tools is opt-in and skips unsupported formats.</p>
+<pre>npx @drod915/kvdiff --no-store-body --fail-on-break -- codex</pre>
+<div class="actions"><a class="primary" href="https://github.com/flipcyde101/kvdiff">View on GitHub <span aria-hidden="true">↗</span></a><a href="https://github.com/flipcyde101/kvdiff/blob/main/docs/guide.md">Read the guide ↗</a></div>
+</section>
+<footer class="cw-row"><span class="cw-meta">CydeWork Labs &nbsp;/&nbsp; kvdiff v@VERSION@</span><a href="https://github.com/flipcyde101/kvdiff/blob/main/LICENSE">MIT license</a></footer>
+</main></body></html>

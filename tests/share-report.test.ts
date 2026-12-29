@@ -18,6 +18,8 @@ import type { CacheBreakKind, CacheDiagnosis, TurnRecord } from "../src/types.js
 const M = {
   prompt: "PRIVMARK_PROMPT_7a1",
   response: "PRIVMARK_RESPONSE_2b9",
+  toolDescription: "PRIVMARK_TOOL_DESC_db4",
+  toolArgument: "PRIVMARK_TOOL_ARG_ce8",
   prevSnip: "PRIVMARK_PREVSNIP_c40",
   currSnip: "PRIVMARK_CURRSNIP_d55",
   command: "PRIVMARK_COMMAND_e12",
@@ -63,7 +65,15 @@ function turn(sessionId: string, turnIndex: number, d: CacheDiagnosis, extra: Pa
     usage: { inputTokens: 1000, cacheReadTokens: 9000, cacheWriteTokens: 0, outputTokens: 50, totalPromptTokens: 10_000 },
     costUsd: null,
     diagnosis: d,
-    rawRequestBody: JSON.stringify({ model: "claude-sonnet-5-5", messages: [{ role: "user", content: M.prompt }], note: M.response }),
+    rawRequestBody: JSON.stringify({
+      model: "claude-sonnet-5-5",
+      tools: [{ name: "lookup", description: M.toolDescription, input_schema: { type: "object" } }],
+      messages: [
+        { role: "user", content: M.prompt },
+        { role: "assistant", content: [{ type: "tool_use", id: "1", name: "lookup", input: { query: M.toolArgument } }] },
+      ],
+      note: M.response,
+    }),
     ...extra,
   };
 }
