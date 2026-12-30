@@ -14,6 +14,10 @@ const MAX_SSE_BUFFER_CHARS = 4 * 1024 * 1024;
 export class SseTeeParser {
   private readonly decoder = new StringDecoder("utf8");
   private buffer = "";
+  /** Lines of the frame being read; a blank line dispatches it. */
+  private frameLines: string[] = [];
+  /** No decoded text seen yet, so a leading BOM is still to be stripped. */
+  private atStreamStart = true;
   private readonly events: unknown[] = [];
   private readonly onEvent?: (event: unknown) => void;
   private readonly onDone?: () => void;
@@ -24,37 +28,69 @@ export class SseTeeParser {
   }
 
   push(chunk: Buffer): void {
-    this.buffer += this.decoder.write(chunk);
-    this.drainCompleteFrames();
-    if (this.buffer.length > MAX_SSE_BUFFER_CHARS) {
+    this.append(this.decoder.write(chunk));
+    this.drainCompleteFrames(false);
+    const pending = this.buffer.length + this.frameLines.reduce((n, line) => n + line.length + 1, 0);
+    if (pending > MAX_SSE_BUFFER_CHARS) {
       // Guard against unbounded memory growth on malformed streams without blank-line separators
+      this.frameLines = [];
       this.buffer = this.buffer.slice(-65_536);
     }
   }
 
   finish(): unknown[] {
-    this.buffer += this.decoder.end();
-    this.drainCompleteFrames();
-    if (this.buffer.trim().length > 0) {
-      this.parseFrame(this.buffer);
+    this.append(this.decoder.end());
+    this.drainCompleteFrames(true);
+    if (this.buffer.length > 0) {
+      this.frameLines.push(this.buffer);
       this.buffer = "";
+    }
+    if (this.frameLines.length > 0) {
+      this.parseFrame(this.frameLines);
+      this.frameLines = [];
     }
     return this.events;
   }
 
-  private drainCompleteFrames(): void {
-    let match: RegExpExecArray | null;
-    const sep = /\r?\n\r?\n/;
-    while ((match = sep.exec(this.buffer)) !== null) {
-      const frame = this.buffer.slice(0, match.index);
-      this.buffer = this.buffer.slice(match.index + match[0].length);
-      this.parseFrame(frame);
+  private append(text: string): void {
+    if (this.atStreamStart && text.length > 0) {
+      this.atStreamStart = false;
+      // The SSE format is UTF-8 and a leading byte order mark is ignored; left in
+      // place it would hide the first frame's `data:` field name.
+      if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+    }
+    this.buffer += text;
+  }
+
+  /**
+   * Consume every complete line. A line ends at CRLF, LF or a lone CR (all three
+   * are SSE line terminators, and upstreams and intermediaries use each of them);
+   * a blank line dispatches the frame. A CR at the very end of the buffered text
+   * is held back unless finishing, because the next chunk may start with the LF
+   * of a CRLF pair, which is one terminator rather than a blank line.
+   */
+  private drainCompleteFrames(finishing: boolean): void {
+    for (;;) {
+      const cr = this.buffer.indexOf("\r");
+      const lf = this.buffer.indexOf("\n");
+      const idx = cr === -1 ? lf : lf === -1 ? cr : Math.min(cr, lf);
+      if (idx === -1) return;
+      if (this.buffer[idx] === "\r" && idx === this.buffer.length - 1 && !finishing) return;
+      const line = this.buffer.slice(0, idx);
+      const width = this.buffer[idx] === "\r" && this.buffer[idx + 1] === "\n" ? 2 : 1;
+      this.buffer = this.buffer.slice(idx + width);
+      if (line === "") {
+        this.parseFrame(this.frameLines);
+        this.frameLines = [];
+      } else {
+        this.frameLines.push(line);
+      }
     }
   }
 
-  private parseFrame(frame: string): void {
+  private parseFrame(frame: string[]): void {
     const dataLines: string[] = [];
-    for (const line of frame.split(/\r?\n/)) {
+    for (const line of frame) {
       if (line.startsWith("data:")) {
         dataLines.push(line.slice(5).trimStart());
       }
