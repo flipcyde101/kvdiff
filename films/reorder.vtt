@@ -1,25 +1,25 @@
 WEBVTT
 
-00:00:00.333 --> 00:00:05.033
-Two tools. Same names. Same
-permissions. So why did the cache miss?
+00:00:00.133 --> 00:00:05.467
+Two tools. Same names. Same permissions.
+So why did the cache miss?
 
-00:00:05.267 --> 00:00:09.333
-Watch the third request. Write file
-moves ahead of read file.
+00:00:05.600 --> 00:00:09.667
+Watch the third request.
+Write file moves ahead of read file.
 
-00:00:09.567 --> 00:00:14.367
-kvdiff finds the first change at byte
-66, inside the tool name.
+00:00:09.800 --> 00:00:15.000
+kvdiff finds the first change
+at byte 66, inside the tool name.
 
-00:00:14.600 --> 00:00:18.000
+00:00:15.133 --> 00:00:18.600
 In this simulation, the check fails
 with exit code two.
 
-00:00:18.233 --> 00:00:23.167
-Start again with sorting enabled. Both
-requests now send the same tool order.
+00:00:18.733 --> 00:00:23.633
+Start again with sorting enabled.
+Both requests now send the same tool order.
 
-00:00:23.400 --> 00:00:27.100
+00:00:23.767 --> 00:00:27.600
 The check passes. Try it locally,
 without an API key.

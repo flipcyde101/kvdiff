@@ -1,28 +1,28 @@
 WEBVTT
 
-00:00:00.333 --> 00:00:03.133
-A cache hit rate can hide a surprising
-miss.
+00:00:00.133 --> 00:00:03.267
+A cache hit rate can hide
+a surprising miss.
 
-00:00:03.367 --> 00:00:06.367
-Open the sample log and run the offline
-audit.
+00:00:03.400 --> 00:00:06.333
+Open the sample log
+and run the offline audit.
 
-00:00:06.600 --> 00:00:10.167
-The second request reads twenty
-thousand tokens from cache.
+00:00:06.467 --> 00:00:10.300
+The second request reads
+twenty thousand tokens from cache.
 
-00:00:10.400 --> 00:00:13.633
-Thirty seconds later, the same model
-reads zero.
+00:00:10.433 --> 00:00:13.900
+Thirty seconds later,
+the same model reads zero.
 
-00:00:13.867 --> 00:00:17.700
-That's a clue. The counters alone can't
-tell us what changed.
+00:00:14.033 --> 00:00:18.100
+That's a clue. The counters alone
+can't tell us what changed.
 
-00:00:17.933 --> 00:00:22.133
-Reproduce the request locally, and
-compare the first differing byte.
+00:00:18.233 --> 00:00:22.467
+Reproduce the request locally,
+and compare the first differing byte.
 
-00:00:22.367 --> 00:00:24.367
+00:00:22.600 --> 00:00:24.633
 Keep the original logs private.
