@@ -1,11 +1,10 @@
 <p align="center">
-  <a href="https://flipcyde101.github.io/kvdiff/"><img src="https://raw.githubusercontent.com/flipcyde101/kvdiff/38026b8bb24cf604c2dd03f338f37bb391123426/docs/images/banner.webp" width="100%" alt="kvdiff by CydeWork Labs. Find the byte that broke your cache. One orange tool plate lifts from a stack."></a>
+  <a href="https://flipcyde101.github.io/kvdiff/#lab"><img src="https://raw.githubusercontent.com/flipcyde101/kvdiff/main/docs/images/first-byte.webp" width="100%" alt="kvdiff by CydeWork Labs. Find the first changed byte."></a>
 </p>
 
-<p align="center">
-  <b>Catch prompt-cache regressions before you ship an AI agent.</b><br>
-  Compare requests locally. See the first changed byte, its JSON path and the provider’s reported cache usage.
-</p>
+**[Try the interactive demo](https://flipcyde101.github.io/kvdiff/#lab)** · Swap two tools in a sample request. Find the first changed byte and its JSON path, then sort the tools and compare again. The example runs in your browser without an API key.
+
+kvdiff compares AI requests locally so you can catch prompt changes in CI. It measures byte differences and shows cache usage when a provider reports it. A change can suggest why a cache hit disappeared. Confirm the cause with provider data and treat costs as estimates.
 
 <p align="center">
   <a href="https://www.npmjs.com/package/@drod915/kvdiff"><img src="https://img.shields.io/npm/v/%40drod915%2Fkvdiff?label=npm&color=ff4b30" alt="npm version"></a>
@@ -15,7 +14,6 @@
 </p>
 
 <p align="center">
-  <a href="https://flipcyde101.github.io/kvdiff/#lab"><b>Try the interactive demo</b></a> &nbsp;·&nbsp;
   <a href="https://github.com/flipcyde101/kvdiff#audit-a-session-offline">Audit a log</a> &nbsp;·&nbsp;
   <a href="https://github.com/flipcyde101/kvdiff#reproduce-a-ci-failure-without-an-api-key">Test in CI</a> &nbsp;·&nbsp;
   <a href="https://github.com/flipcyde101/kvdiff/blob/main/docs/guide.md"><b>Guide</b></a> &nbsp;·&nbsp;
