@@ -6,7 +6,6 @@ import json
 import sqlite3
 import time
 from contextlib import ExitStack
-from decimal import Decimal, ROUND_HALF_UP
 from math import ceil
 from pathlib import Path
 from statistics import median
@@ -25,7 +24,10 @@ def check(ok, message):
 
 
 def ms(ns):
-    return str((Decimal(ns) / 1000000).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    # Pair medians can land on half a nanosecond. Round ties away from zero.
+    hundredths = (int(abs(ns) * 2) + 10000) // 20000
+    sign = "-" if ns < 0 and hundredths else ""
+    return f"{sign}{hundredths // 100}.{hundredths % 100:02d}"
 
 
 def stats(values):
