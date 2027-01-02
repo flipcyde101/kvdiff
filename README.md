@@ -1,11 +1,10 @@
 <p align="center">
-  <a href="https://flipcyde101.github.io/kvdiff/"><img src="https://raw.githubusercontent.com/flipcyde101/kvdiff/38026b8bb24cf604c2dd03f338f37bb391123426/docs/images/banner.webp" width="100%" alt="kvdiff by CydeWork Labs. Find the byte that broke your cache. One orange tool plate lifts from a stack."></a>
+  <a href="https://flipcyde101.github.io/kvdiff/#lab"><img src="https://raw.githubusercontent.com/flipcyde101/kvdiff/main/docs/images/first-byte.webp" width="100%" alt="kvdiff by CydeWork Labs. Find the first changed byte."></a>
 </p>
 
-<p align="center">
-  <b>Catch prompt-cache regressions before you ship an AI agent.</b><br>
-  Compare requests locally. See the first changed byte, its JSON path and the provider’s reported cache usage.
-</p>
+**[Try the interactive demo](https://flipcyde101.github.io/kvdiff/#lab)** · Swap two tools in a sample request. Find the first changed byte and its JSON path, then sort the tools and compare again. The example runs in your browser without an API key.
+
+kvdiff compares AI requests locally so you can catch prompt changes in CI. It measures byte differences and shows cache usage when a provider reports it. A change can suggest why a cache hit disappeared. Confirm the cause with provider data and treat costs as estimates.
 
 <p align="center">
   <a href="https://www.npmjs.com/package/@drod915/kvdiff"><img src="https://img.shields.io/npm/v/%40drod915%2Fkvdiff?label=npm&color=ff4b30" alt="npm version"></a>
@@ -15,9 +14,9 @@
 </p>
 
 <p align="center">
-  <a href="https://flipcyde101.github.io/kvdiff/#lab"><b>Try the interactive demo</b></a> &nbsp;·&nbsp;
   <a href="https://github.com/flipcyde101/kvdiff#audit-a-session-offline">Audit a log</a> &nbsp;·&nbsp;
   <a href="https://github.com/flipcyde101/kvdiff#reproduce-a-ci-failure-without-an-api-key">Test in CI</a> &nbsp;·&nbsp;
+  <a href="https://github.com/flipcyde101/kvdiff#local-proxy-overhead"><b>Proxy overhead</b></a> &nbsp;·&nbsp;
   <a href="https://github.com/flipcyde101/kvdiff/blob/main/docs/guide.md"><b>Guide</b></a> &nbsp;·&nbsp;
   <a href="https://github.com/flipcyde101/kvdiff/blob/main/docs/faq.md"><b>FAQ</b></a>
 </p>
@@ -65,6 +64,23 @@ npx @drod915/kvdiff --no-store-body -- claude
 <sub>Measured December 4, 2026 with kvdiff 0.1.2. This run used one model and one CPU configuration. Reuse depends on the backend and workload. <a href="https://github.com/flipcyde101/kvdiff/blob/main/docs/guide.md#local-llamacpp--vllm">All eight measurements</a>.</sub>
 
 `--heal` sorts tool definitions before the request leaves your machine. It doesn't change Claude Code's requests yet; finding and pricing their breaks works today.
+
+## Local proxy overhead
+
+**Median added latency was 0.55–0.90 ms per request** with `kvdiff serve --upstream-local` v0.2.1. It didn't rise steadily as the log grew. At 50,000 turns the median was **0.77 ms**, but the largest paired delay reached **27.80 ms**.
+
+Each timing cell shows **median / p95 / max in milliseconds** across 100 pairs. Δ is proxy minus direct within each pair. The last column shows the median Δ for each 50-pair run.
+
+| Starting turns by run | Store bytes at first start | Direct | Proxy | Paired Δ | Run 1 / 2 median Δ |
+|---|---:|---:|---:|---:|---:|
+| 0 / 50 | 131,656 | 6.12 / 6.77 / 6.98 | 7.01 / 7.77 / 16.43 | 0.90 / 1.69 / 9.86 | 0.90 / 0.91 |
+| 1,000 / 1,050 | 5,557,992 | 7.03 / 7.81 / 8.56 | 7.86 / 9.19 / 9.70 | 0.81 / 2.09 / 2.50 | 0.79 / 0.81 |
+| 10,000 / 10,050 | 18,317,152 | 6.19 / 6.96 / 7.49 | 6.76 / 7.44 / 22.03 | 0.55 / 1.29 / 15.47 | 0.42 / 0.56 |
+| 50,000 / 50,050 | 75,526,128 | 7.35 / 8.85 / 11.20 | 8.13 / 9.32 / 35.30 | 0.77 / 2.10 / 27.80 | 0.64 / 0.90 |
+
+One Windows laptop, RTX 3050 Laptop GPU, llama.cpp and Qwen2.5-0.5B-Instruct Q4_K_M. We repeated a cached prompt with no tools and one output token in a single session. Streaming, longer prompts and concurrent clients may behave differently.
+
+[Reproduce the test](https://github.com/flipcyde101/kvdiff/tree/main/benchmarks/local-proxy) · [Inspect all 400 pairs](https://github.com/flipcyde101/kvdiff/blob/main/benchmarks/local-proxy/pairs.csv)
 
 ## What it catches
 
